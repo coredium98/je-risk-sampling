@@ -15,6 +15,10 @@ dependencies = [
     "scikit-learn==1.9.1",
     "lightgbm==4.7.0",
     "optuna==5.1.0",
+    # mlflow 3.18.0's sqlite store uses lazy="noload" (mlflow/store/tracking/dbmodels/models.py),
+    # which SQLAlchemy 2.1 deprecates with a warning that fails `pytest -W error`.
+    # Remove this pin once mlflow stops using lazy="noload".
+    "sqlalchemy==2.0.58",
 ]
 
 [project.optional-dependencies]
