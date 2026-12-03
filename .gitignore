@@ -14,7 +14,7 @@ htmlcov/
 .env
 
 # Data and tracking artifacts
-data/
+/data/
 *.csv
 !tests/fixtures/*.csv
 mlruns/
