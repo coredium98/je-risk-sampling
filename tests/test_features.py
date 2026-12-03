@@ -1,5 +1,5 @@
 import pytest
-from conftest import make_entry
+from helpers import make_entry
 
 from jerisk.features.build import (
     ReferenceStats,
@@ -109,3 +109,10 @@ def test_entry_labels(sample_ledger):
 
 def test_reference_json_roundtrip(ref):
     assert ReferenceStats.from_json(ref.to_json()) == ref
+
+
+def test_entry_without_debit_line_is_rejected(ref):
+    credit_only = make_entry()
+    credit_only["cd_flag"] = "C"
+    with pytest.raises(ValueError, match="x_1"):
+        build_entry_features(credit_only, ref, frozenset({"R"}))

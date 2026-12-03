@@ -89,12 +89,16 @@ def _percentile(amounts: pd.Series, main: pd.Series, ref: ReferenceStats) -> pd.
 def _tier_r(lines: pd.DataFrame, ref: ReferenceStats) -> pd.DataFrame:
     by_entry = lines.groupby("posting_id")
     amount = entry_amounts(lines)
+    no_debit = sorted(set(lines["posting_id"]) - set(amount.index))
+    if no_debit:
+        raise ValueError(f"entries without a debit line: {no_debit[:5]}")
     main = _main_accounts(lines).reindex(amount.index)
     ids = amount.index
     out = pd.DataFrame(index=ids)
     out["amount_total"] = amount
     out["amount_log"] = np.log1p(amount)
     out["amount_pct_in_account"] = _percentile(amount, main, ref)
+    # 0 only for non-positive totals (not expected in valid ledgers)
     out["first_digit"] = amount.map(lambda a: int(f"{a:.2f}".lstrip("0.")[0]) if a > 0 else 0)
     out["is_round_100"] = ((amount * 100).round().astype("int64") % 10_000 == 0).astype(int)
     out["n_lines"] = by_entry.size()
