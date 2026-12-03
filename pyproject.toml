@@ -42,3 +42,13 @@ pythonpath = ["tests", "frontend"]
 markers = [
     "integration: tests that need the running docker compose stack",
 ]
+# Every warning is an error (also in CI); the one ignore below is listed last so it wins.
+filterwarnings = [
+    "error",
+    # MLflow raises this UserWarning while importing mlflow.pyfunc: mlflow/types/responses.py
+    # infers a schema at import time from pydantic models whose fields are typed Any
+    # (mlflow/types/responses_helpers.py). MLflow's own suppression patches
+    # warnings.showwarning, which `-W error` bypasses. Verified on mlflow 3.14 to 3.18.
+    # Decision by Zacharie on 2026-12-03. Remove when tests/test_dependency_warnings.py fails.
+    "ignore:.*Any type hint is inferred as AnyType:UserWarning:mlflow.types.type_hints",
+]
