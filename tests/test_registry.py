@@ -1,3 +1,6 @@
+import subprocess
+from pathlib import Path
+
 import mlflow
 import numpy as np
 import pandas as pd
@@ -108,6 +111,7 @@ def test_registered_never_leaky(mlflow_tmp):
     training_flow(FIXTURE, n_trials=N_TRIALS)
     v = client().get_model_version_by_alias(REGISTERED_MODEL, PRODUCTION_ALIAS)
     assert client().get_run(v.run_id).data.tags.get("leaky") != "true"
+    assert client().get_run(v.run_id).data.tags["leaky"] == "false"  # the tag must exist
 
 
 # --- additional tests ---------------------------------------------------------------------
@@ -184,6 +188,11 @@ def test_promotion_decision(candidate, current, random_rate, promoted, reason):
     assert promotion_decision(candidate, current, random_rate) == (promoted, reason)
 
 
+def test_promotion_requires_the_same_holdout():
+    assert promotion_decision(0.9, 0.3, 0.01, same_holdout=False) == (False, "holdout mismatch")
+    assert promotion_decision(0.9, None, 0.01, same_holdout=False) == (True, "first version")
+
+
 def test_risk_model_never_packages_tier_j(tiny_parts):
     train, _ = tiny_parts
     with pytest.raises(ValueError, match="J"):
@@ -205,3 +214,116 @@ def test_risk_model_uses_the_training_reference(tiny_parts):
     train, _ = tiny_parts
     model = fit_risk_model(train, "lgbm", "R", {"n_estimators": 5}, seed=42)
     assert model.reference == fit_reference(train)
+
+
+# --- fix round 1: input contract, holdout check, bundled code ----------------------------
+
+
+@pytest.fixture(scope="module")
+def rt_model(tiny_parts):
+    """An RT model, so dates and accounts both feed the score."""
+    return fit_risk_model(tiny_parts[0], "lgbm", "RT", {"n_estimators": 50}, seed=42)
+
+
+def _score(model, lines):
+    return model.predict(None, lines)
+
+
+def test_string_accounts_score_like_integer_accounts(rt_model, packaged_tiny, holdout_lines):
+    as_text = holdout_lines.assign(gl_account=holdout_lines["gl_account"].astype(str))
+    pd.testing.assert_frame_equal(_score(rt_model, as_text), _score(rt_model, holdout_lines))
+    pd.testing.assert_frame_equal(
+        packaged_tiny.predict(as_text), packaged_tiny.predict(holdout_lines)
+    )
+
+
+def test_iso_string_dates_score_like_datetimes(rt_model, holdout_lines):
+    as_text = holdout_lines.copy()
+    for column in ("posting_date", "document_date", "entered_date"):
+        as_text[column] = as_text[column].dt.strftime("%Y-%m-%dT%H:%M:%S")
+    pd.testing.assert_frame_equal(_score(rt_model, as_text), _score(rt_model, holdout_lines))
+
+
+def test_numeric_strings_score_like_numbers(rt_model, holdout_lines):
+    as_text = holdout_lines.assign(
+        amount=holdout_lines["amount"].astype(str), tax_rate=holdout_lines["tax_rate"].astype(str)
+    )
+    pd.testing.assert_frame_equal(_score(rt_model, as_text), _score(rt_model, holdout_lines))
+
+
+def _with_first_value(lines: pd.DataFrame, column: str, value) -> pd.DataFrame:
+    changed = lines.copy()
+    changed[column] = changed[column].astype(object)
+    changed.iloc[0, changed.columns.get_loc(column)] = value
+    return changed
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("gl_account", "abc"),
+        ("gl_account", "1000.5"),
+        ("gl_account", 1000.5),
+        ("gl_account", None),
+        ("amount", "abc"),
+        ("amount", float("nan")),
+        ("tax_rate", "abc"),
+        ("cd_flag", "X"),
+        ("cd_flag", None),
+        ("entered_date", "not a date"),
+        ("posting_date", None),
+        ("document_date", "2024-13-45"),
+    ],
+)
+def test_bad_values_raise_naming_the_column(rt_model, holdout_lines, column, value):
+    with pytest.raises(ValueError, match=column):
+        _score(rt_model, _with_first_value(holdout_lines, column, value))
+
+
+def test_timezone_aware_dates_are_rejected(rt_model, holdout_lines):
+    aware = holdout_lines.assign(entered_date=holdout_lines["entered_date"].dt.tz_localize("UTC"))
+    with pytest.raises(ValueError, match="entered_date"):
+        _score(rt_model, aware)
+
+
+def test_empty_input_returns_an_empty_frame(rt_model, packaged_tiny, holdout_lines):
+    for out in (
+        _score(rt_model, holdout_lines.iloc[0:0]),
+        packaged_tiny.predict(holdout_lines.iloc[0:0]),
+    ):
+        assert list(out.columns) == ["posting_id", "score"] and out.empty
+
+
+def test_different_holdout_is_not_promoted(mlflow_tmp):
+    first = training_flow(FIXTURE, n_trials=N_TRIALS)
+    client().set_tag(first.run_id, "holdout_hash", "forged")
+    second = training_flow(FIXTURE, n_trials=N_TRIALS)
+    assert not second.promoted and second.reason == "holdout mismatch"
+    assert client().get_run(second.run_id).data.tags["promotion_reason"] == "holdout mismatch"
+    alias = client().get_model_version_by_alias(REGISTERED_MODEL, PRODUCTION_ALIAS)
+    assert str(alias.version) == first.version
+
+
+def test_model_carries_its_feature_code(tiny_flow):
+    root = Path(
+        mlflow.artifacts.download_artifacts(f"models:/{REGISTERED_MODEL}@{PRODUCTION_ALIAS}")
+    )
+    assert (root / "code" / "jerisk" / "features" / "build.py").is_file()
+    assert (root / "code" / "jerisk" / "training" / "risk_model.py").is_file()
+
+
+def test_run_is_tagged_with_the_git_commit(tiny_flow):
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+        cwd=Path(__file__).parent,
+    ).stdout.strip()
+    assert client().get_run(tiny_flow.run_id).data.tags["git_commit"] == head
+
+
+def test_prefect_home_is_temporary(prefect_harness):
+    from prefect.settings import get_current_settings
+
+    assert Path(get_current_settings().home) == prefect_harness

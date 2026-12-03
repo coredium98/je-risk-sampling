@@ -23,9 +23,14 @@ def ref(sample_ledger: pd.DataFrame):
 
 
 @pytest.fixture(scope="session")
-def prefect_harness():
-    """Temporary Prefect API and database for tests that run a Prefect flow."""
+def prefect_harness(tmp_path_factory):
+    """Temporary Prefect API, database and ``PREFECT_HOME`` for tests that run a Prefect flow.
+
+    ``PREFECT_HOME`` points at a temporary directory so tests never touch ``~/.prefect``.
+    """
+    from prefect.settings import PREFECT_HOME, temporary_settings
     from prefect.testing.utilities import prefect_test_harness
 
-    with prefect_test_harness():
-        yield
+    home = tmp_path_factory.mktemp("prefect-home")
+    with temporary_settings(updates={PREFECT_HOME: home}), prefect_test_harness():
+        yield home
