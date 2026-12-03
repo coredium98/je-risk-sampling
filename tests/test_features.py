@@ -170,3 +170,27 @@ def test_entry_without_debit_line_is_rejected(ref):
     credit_only["cd_flag"] = "C"
     with pytest.raises(ValueError, match="x_1"):
         build_entry_features(credit_only, ref, frozenset({"R"}))
+
+
+@pytest.mark.parametrize("tiers", [("R", "T"), ["R", "T"], {"R", "T"}])
+def test_tiers_accept_any_collection_of_names(ref, sample_ledger, tiers):
+    expected = build_entry_features(sample_ledger, ref, frozenset({"R", "T"}))
+    pd.testing.assert_frame_equal(build_entry_features(sample_ledger, ref, tiers), expected)
+
+
+def test_tiers_as_plain_string_raise_type_error(ref, sample_ledger):
+    # a string would otherwise be read character by character: "RT" -> {"R", "T"}
+    with pytest.raises(TypeError, match="collection of tier names"):
+        build_entry_features(sample_ledger, ref, "RT")
+
+
+@pytest.mark.parametrize(
+    ("tiers", "message"),
+    [
+        (frozenset(), "at least one tier"),
+        ({"R", "X"}, r"unknown tiers: \['X'\]"),
+    ],
+)
+def test_tiers_invalid_raise_clear_error(ref, sample_ledger, tiers, message):
+    with pytest.raises(ValueError, match=message):
+        build_entry_features(sample_ledger, ref, tiers)
