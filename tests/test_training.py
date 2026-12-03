@@ -5,7 +5,15 @@ import pandas as pd
 import pytest
 
 from jerisk.data.split import entry_ids_hash, holdout_split, split_by_year
-from jerisk.training.flow import EXPERIMENT_NAME, _fit_score, matrix_table, run_experiments
+from jerisk.training import flow
+from jerisk.training.flow import (
+    EXPERIMENT_NAME,
+    _fit_score,
+    fold_features,
+    make_folds,
+    matrix_table,
+    run_experiments,
+)
 from jerisk.training.models import (
     IFOREST_GRID,
     ExperimentResult,
@@ -33,9 +41,23 @@ def mlflow_uri(tmp_path_factory):
 
 
 @pytest.fixture(scope="module")
-def experiments_tiny(tiny_split, mlflow_uri):
+def reference_fits():
+    """Sets of entries every ``fit_reference`` call saw while the tiny matrix ran."""
+    return []
+
+
+@pytest.fixture(scope="module")
+def experiments_tiny(tiny_split, mlflow_uri, reference_fits):
     train, holdout, _ = tiny_split
-    return run_experiments(train, holdout, n_trials=N_TRIALS)
+    real = flow.fit_reference
+
+    def spy(lines):
+        reference_fits.append(frozenset(lines["posting_id"]))
+        return real(lines)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(flow, "fit_reference", spy)
+        return run_experiments(train, holdout, n_trials=N_TRIALS)
 
 
 def test_full_matrix_present(experiments_tiny):
@@ -75,7 +97,7 @@ def test_baselines(experiments_tiny, tiny_split):
     _, holdout, _ = tiny_split
     labels = holdout.groupby("posting_id")["label"].max()
     assert random.holdout_topk_hit_rate == pytest.approx(labels.mean())
-    assert random.holdout_pr_auc == pytest.approx(labels.mean())
+    assert random.holdout_pr_auc == pytest.approx(labels.mean())  # no-skill PR reference level
     assert random.holdout_topk_recall == pytest.approx(3 / len(labels))  # K = 3 of 303
 
 
@@ -311,3 +333,67 @@ def test_fit_score_rejects_an_unknown_family():
     y = pd.Series([0, 1, 0, 1])
     with pytest.raises(ValueError, match="family"):
         _fit_score("lgmb", x, y, x, {}, 42)
+
+
+def _fold0(train):
+    labels = train.groupby("posting_id")["label"].max().sort_index()
+    return make_folds(labels, seed=42)[0]
+
+
+def test_fold_features_treat_validation_only_account_and_user_as_unknown(tiny_split):
+    train, _, _ = tiny_split
+    fit_ids, val_ids = _fold0(train)
+    target = val_ids[0]
+    lines = train.copy()
+    debit = lines.index[(lines["posting_id"] == target) & (lines["cd_flag"] == "D")]
+    lines.loc[debit, "gl_account"] = 9999  # account seen only in the validation fold
+    lines.loc[lines["posting_id"] == target, "user"] = "ValidationOnlyUser"
+    x_fit, x_val = fold_features(lines, fit_ids, val_ids, "R")
+    assert "account_9999" not in x_val.columns and "user_ValidationOnlyUser" not in x_val.columns
+    assert x_val.loc[target, "account_unknown"] == 1
+    assert x_val.loc[target, "user_unknown"] == 1
+    assert list(x_fit.columns) == list(x_val.columns)
+    assert list(x_fit.index) == list(fit_ids) and list(x_val.index) == list(val_ids)
+
+
+def test_fold_features_do_not_depend_on_validation_rows(tiny_split):
+    train, _, _ = tiny_split
+    fit_ids, val_ids = _fold0(train)
+    target, others = val_ids[0], val_ids[1:]
+    _, x_val = fold_features(train, fit_ids, val_ids, "R")
+    changed = train.copy()
+    other_rows = changed["posting_id"].isin(others)
+    changed.loc[other_rows, "amount"] = changed.loc[other_rows, "amount"] * 10
+    _, x_val_changed = fold_features(changed, fit_ids, val_ids, "R")
+    assert x_val_changed.loc[target, "amount_pct_in_account"] == pytest.approx(
+        x_val.loc[target, "amount_pct_in_account"]
+    )
+    assert x_val_changed.loc[target].equals(x_val.loc[target])
+
+
+def test_cv_fits_one_reference_per_fold_on_fitting_entries_only(
+    experiments_tiny, tiny_split, reference_fits
+):
+    train, _, _ = tiny_split
+    labels = train.groupby("posting_id")["label"].max().sort_index()
+    expected = {frozenset(labels.index)} | {
+        frozenset(fit) for fit, _ in make_folds(labels, seed=42)
+    }
+    assert set(reference_fits) == expected
+
+
+def test_run_experiments_rejects_overlapping_entries_before_any_run(tiny_split, mlflow_uri):
+    train, holdout, _ = tiny_split
+    shared = sorted(holdout["posting_id"].unique())[:6]
+    leaked = pd.concat([train, holdout[holdout["posting_id"].isin(shared)]])
+    before = _experiment_run_count()
+    with pytest.raises(ValueError, match="overlap") as excinfo:
+        run_experiments(leaked, holdout, n_trials=1)
+    assert _experiment_run_count() == before
+    message = str(excinfo.value)
+    assert sum(pid in message for pid in shared) == 5
+
+
+def test_random_baseline_pr_auc_is_labelled_as_no_skill_reference(experiments_tiny):
+    run = mlflow.MlflowClient().get_run(experiments_tiny["baseline_random"].run_id)
+    assert "no-skill" in run.data.tags["pr_auc_definition"]
