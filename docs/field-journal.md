@@ -34,5 +34,7 @@ Command: `python -m jerisk.training.flow --n-trials 20` (seed 42; 2023 training 
 | lgbm_RTJ | lgbm | RTJ | true | 0.6707 | 0.7734 | 0.6667 | 0.8000 | 0.7938 |
 
 - Each ML family had 20 distinct configurations per tier set (checked in MLflow); iforest's `contamination` is fixed at "auto" because it only sets the predict() threshold and does not affect the ranking.
+![MLflow comparison of the eight Task 4a runs (CV and holdout metrics)](img/task4a-mlflow-comparison.jpg)
+
 - Selected model (CV top-K hit rate, ties by CV PR-AUC, non-leaky ML runs only): **lgbm_RT**.
 - The R → RT → RTJ gap is a sensitivity analysis of how much the models relearn the rules behind the labels, not proof that they detect real anomalies.
