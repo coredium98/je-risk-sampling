@@ -39,7 +39,7 @@ Command: `python -m jerisk.training.flow --n-trials 20` (seed 42; 2023 training 
 
 ![MLflow comparison of the eight Task 4a runs (CV and holdout metrics)](img/task4a-mlflow-comparison.jpg)
 
-The screenshot above predates the per-fold reference fix; it shows the previous run's numbers and will be retaken.
+The screenshot above was taken from the per-fold reference rerun (the run recorded in this table).
 
 - Selected model (CV top-K hit rate, ties by CV PR-AUC, non-leaky ML runs only): **lgbm_RT**.
 - The R → RT → RTJ gap is a sensitivity analysis of how much the models relearn the rules behind the labels, not proof that they detect real anomalies.
