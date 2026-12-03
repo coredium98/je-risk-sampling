@@ -4,6 +4,7 @@ Tiers R and T use ``TRAINING_COLUMNS`` only, so an entry arriving through the AP
 """
 
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 import numpy as np
@@ -163,9 +164,18 @@ def _tier_j(lines: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_entry_features(
-    lines: pd.DataFrame, ref: ReferenceStats, tiers: frozenset[str]
+    lines: pd.DataFrame, ref: ReferenceStats, tiers: Iterable[str]
 ) -> pd.DataFrame:
-    """Entry-level feature table indexed by ``posting_id`` for the requested tiers."""
+    """Entry-level feature table indexed by ``posting_id`` for the requested tiers.
+
+    ``tiers`` is any collection of tier names ("R", "T", "J"). A plain string is rejected:
+    "RT" would otherwise be read character by character.
+    """
+    if isinstance(tiers, str):
+        raise TypeError(f"tiers must be a collection of tier names, not the string {tiers!r}")
+    tiers = frozenset(tiers)
+    if not tiers:
+        raise ValueError("expected at least one tier among 'R', 'T', 'J'")
     unknown = tiers - {"R", "T", "J"}
     if unknown:
         raise ValueError(f"unknown tiers: {sorted(unknown)}")
