@@ -77,11 +77,31 @@ def contract_errors(payload):
     elif sides != {"D", "C"}:
         errors.append(("entry_one_sided", "lines"))
     else:
-        debits = sum(line["amount"] for line in lines if line["cd_flag"] == "D")
-        credits = sum(line["amount"] for line in lines if line["cd_flag"] == "C")
-        if abs(debits - credits) > 0.01:
+        # Compare integer cents: amounts already passed the 2-decimal check above.
+        debits = sum(round(line["amount"] * 100) for line in lines if line["cd_flag"] == "D")
+        credits = sum(round(line["amount"] * 100) for line in lines if line["cd_flag"] == "C")
+        if abs(debits - credits) > 1:
             errors.append(("entry_unbalanced", "lines"))
     return errors
+
+
+def _entry(debits, credits):
+    lines = [{"gl_account": 1000, "amount": a, "cd_flag": "D"} for a in debits]
+    lines += [{"gl_account": 2000, "amount": a, "cd_flag": "C"} for a in credits]
+    return {"lines": lines}
+
+
+@pytest.mark.parametrize(
+    ("debits", "credits", "expected"),
+    [
+        ([1.01], [1.00], []),  # one cent: within the 0.01 tolerance (plan Task 6)
+        ([0.10, 0.20], [0.30], []),  # sum of floats is 0.30000000000000004
+        ([0.10, 0.20], [0.29], []),  # one cent after float summation
+        ([1.02], [1.00], [("entry_unbalanced", "lines")]),  # two cents: rejected
+    ],
+)
+def test_stub_balance_tolerance_in_cents(debits, credits, expected):
+    assert contract_errors(_entry(debits, credits)) == expected
 
 
 @pytest.fixture
@@ -168,7 +188,9 @@ def test_unknown_error_code_falls_back_to_field_invalid():
     def handler(request):
         if request.url.path == "/health":
             return ready_health()
-        body = {"errors": [{"code": "brand_new_code", "field": "user", "message": "Amount must be"}]}
+        body = {
+            "errors": [{"code": "brand_new_code", "field": "user", "message": "Amount must be"}]
+        }
         return httpx.Response(422, json=body)
 
     html = post_form(make_app(handler), VALID_FORM).text
@@ -180,8 +202,15 @@ def test_message_text_from_api_is_never_used():
     def handler(request):
         if request.url.path == "/health":
             return ready_health()
-        body = {"errors": [{"code": "amount_not_positive", "field": "lines.0.amount",
-                            "message": "SERVER WORDING"}]}
+        body = {
+            "errors": [
+                {
+                    "code": "amount_not_positive",
+                    "field": "lines.0.amount",
+                    "message": "SERVER WORDING",
+                }
+            ]
+        }
         return httpx.Response(422, json=body)
 
     html = post_form(make_app(handler), VALID_FORM).text
@@ -289,6 +318,7 @@ UNAVAILABLE = "The scoring service is unavailable, please retry"
         {"score": 0.5, "band": ["low"]},
         {"score": 0.5, "band": "medium"},
         {"score": 2, "band": "high"},
+        {"score": 10**309, "band": "high"},
         {"score": -0.1, "band": "low"},
         {"score": "nan", "band": "low"},
         {"score": True, "band": "low"},
@@ -313,7 +343,9 @@ def test_310_digit_account_is_sent_to_the_api_not_a_server_error(app_with_contra
         if request.url.path == "/health":
             return ready_health()
         seen.append(json.loads(request.content))
-        body = {"errors": [{"code": "field_invalid", "field": "lines.0.gl_account", "message": "x"}]}
+        body = {
+            "errors": [{"code": "field_invalid", "field": "lines.0.gl_account", "message": "x"}]
+        }
         return httpx.Response(422, json=body)
 
     form = make_form(("9" * 310, "100", "D", "0"), ("200000", "100", "C", "0"))

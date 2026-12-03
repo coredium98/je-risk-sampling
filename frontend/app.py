@@ -88,7 +88,9 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
     def valid_result(body: dict) -> dict:
         value, band = body["score"], body["band"]
         is_number = isinstance(value, int | float) and not isinstance(value, bool)
-        if not is_number or not math.isfinite(value) or not 0 <= value <= 1:
+        # Range first: 0 <= int <= 1 is exact for any int, while math.isfinite(10**309)
+        # raises OverflowError converting it to float.
+        if not is_number or not 0 <= value <= 1 or not math.isfinite(value):
             raise ServiceUnavailable
         if not isinstance(band, str) or band not in BAND_LABELS:
             raise ServiceUnavailable
