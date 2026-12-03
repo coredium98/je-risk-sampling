@@ -7,6 +7,7 @@ ERROR_CODES = frozenset(
     {
         "amount_not_positive",
         "amount_too_large",
+        "amount_too_precise",
         "amount_not_numeric",
         "line_field_missing",
         "too_few_lines",
@@ -21,6 +22,7 @@ _DEBIT_AND_CREDIT = "An entry needs at least one debit and one credit line"
 ERROR_MESSAGES: dict[str, str] = {
     "amount_not_positive": "Amount must be greater than 0",
     "amount_too_large": "Amount must be at most 10,000,000",
+    "amount_too_precise": "Amount can have at most 2 decimals",
     "amount_not_numeric": "Amount must be a number",
     "line_field_missing": "Every line needs an account and a debit/credit side",
     "too_few_lines": _DEBIT_AND_CREDIT,

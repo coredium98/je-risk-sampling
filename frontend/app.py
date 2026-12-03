@@ -32,8 +32,11 @@ def _number(raw: str, cast):
         value = cast(raw)
     except ValueError:
         return raw
-    # nan/inf cannot be sent as JSON; let the API report them as not numeric
-    return value if math.isfinite(value) else raw
+    # nan/inf cannot be sent as JSON; let the API report them as not numeric.
+    # Integers (accounts) can be arbitrarily long: pass them through for the API to validate.
+    if isinstance(value, float) and not math.isfinite(value):
+        return raw
+    return value
 
 
 def read_form(form) -> tuple[dict, list[dict]]:
@@ -70,12 +73,26 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
     base_url = api_url or os.environ.get("API_URL", DEFAULT_API_URL)
     http = httpx.Client(base_url=base_url, timeout=TIMEOUT_SECONDS, transport=transport)
 
-    def api_ready() -> bool:
+    def check_health() -> None:
+        """Return when ready; warming only for 200 + not_ready, anything else odd is unavailable."""
         try:
             response = http.get("/health")
-            return response.status_code == 200 and response.json().get("status") == "ready"
+            status = response.json().get("status") if response.status_code == 200 else None
         except (httpx.HTTPError, ValueError, AttributeError):
             raise ServiceUnavailable from None
+        if status == "not_ready":
+            raise ModelNotReady
+        if status != "ready":
+            raise ServiceUnavailable
+
+    def valid_result(body: dict) -> dict:
+        value, band = body["score"], body["band"]
+        is_number = isinstance(value, int | float) and not isinstance(value, bool)
+        if not is_number or not math.isfinite(value) or not 0 <= value <= 1:
+            raise ServiceUnavailable
+        if not isinstance(band, str) or band not in BAND_LABELS:
+            raise ServiceUnavailable
+        return {"score": float(value), "band": band, "model_version": body.get("model_version")}
 
     def score(payload: dict) -> tuple[dict | None, list[dict]]:
         try:
@@ -87,11 +104,7 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
         try:
             body = response.json()
             if response.status_code == 200:
-                return {
-                    "score": float(body["score"]),
-                    "band": body["band"],
-                    "model_version": body.get("model_version"),
-                }, []
+                return valid_result(body), []
             if response.status_code == 422:
                 found = [
                     (e.get("code"), str(e.get("field", "")))
@@ -130,8 +143,7 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
         if request.method == "POST":
             context["header"], context["lines"] = read_form(request.form)
         try:
-            if not api_ready():
-                raise ModelNotReady
+            check_health()
             if request.method == "POST":
                 payload = build_payload(context["header"], context["lines"])
                 result, raw_errors = score(payload)

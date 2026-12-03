@@ -1,6 +1,7 @@
 """Frontend tests, run against stub APIs (httpx.MockTransport): no network, no jerisk import."""
 
 import json
+import re
 
 import httpx
 import pytest
@@ -32,6 +33,8 @@ def make_form(*lines, **overrides):
 VALID_FORM = make_form(("400000", "100.00", "D", "0"), ("200000", "100.00", "C", "0"))
 NEG_AMOUNT_FORM = make_form(("400000", "-5", "D", "0"), ("200000", "-5", "C", "0"))
 HUGE_AMOUNT_FORM = make_form(("400000", "10000001", "D", "0"), ("200000", "10000001", "C", "0"))
+TINY_AMOUNT_FORM = make_form(("400000", "0.001", "D", "0"), ("200000", "0.001", "C", "0"))
+PRECISE_AMOUNT_FORM = make_form(("400000", "10.123", "D", "0"), ("200000", "10.123", "C", "0"))
 ONE_LINE_FORM = make_form(("400000", "100", "D", "0"))
 UNBALANCED_FORM = make_form(("400000", "100", "D", "0"), ("200000", "90", "C", "0"))
 
@@ -60,8 +63,10 @@ def contract_errors(payload):
         amount = line["amount"]
         if isinstance(amount, str):
             errors.append(("amount_not_numeric", f"lines.{i}.amount"))
-        elif amount <= 0:
+        elif amount < 0.01:
             errors.append(("amount_not_positive", f"lines.{i}.amount"))
+        elif round(amount, 2) != amount:
+            errors.append(("amount_too_precise", f"lines.{i}.amount"))
         elif amount > 10_000_000:
             errors.append(("amount_too_large", f"lines.{i}.amount"))
     if errors:
@@ -74,7 +79,7 @@ def contract_errors(payload):
     else:
         debits = sum(line["amount"] for line in lines if line["cd_flag"] == "D")
         credits = sum(line["amount"] for line in lines if line["cd_flag"] == "C")
-        if abs(debits - credits) > 0.005:
+        if abs(debits - credits) > 0.01:
             errors.append(("entry_unbalanced", "lines"))
     return errors
 
@@ -135,19 +140,28 @@ def test_shows_score_and_band(app_with_api_stub):
     }
 
 
+def message_after(html, anchor, message):
+    """True when `message` is the error paragraph rendered right after the `anchor` markup."""
+    pattern = re.escape(anchor) + r'[^>]*>\s*<p class="error" id="err-[^"]+" role="alert">'
+    return re.search(pattern + re.escape(message) + "</p>", html) is not None
+
+
 @pytest.mark.parametrize(
-    "form,message",
+    "form,anchor,message",
     [
-        (NEG_AMOUNT_FORM, "Amount must be greater than 0"),
-        (HUGE_AMOUNT_FORM, "Amount must be at most 10,000,000"),
-        (ONE_LINE_FORM, "An entry needs at least one debit and one credit line"),
-        (UNBALANCED_FORM, "Debits and credits must balance"),
+        (NEG_AMOUNT_FORM, 'id="amount_0"', "Amount must be greater than 0"),
+        (NEG_AMOUNT_FORM, 'id="amount_1"', "Amount must be greater than 0"),
+        (HUGE_AMOUNT_FORM, 'id="amount_0"', "Amount must be at most 10,000,000"),
+        (TINY_AMOUNT_FORM, 'id="amount_0"', "Amount must be greater than 0"),
+        (PRECISE_AMOUNT_FORM, 'id="amount_0"', "Amount can have at most 2 decimals"),
+        (ONE_LINE_FORM, "<h2>Lines</h2", "An entry needs at least one debit and one credit line"),
+        (UNBALANCED_FORM, "<h2>Lines</h2", "Debits and credits must balance"),
     ],
 )
-def test_shows_field_error(app_with_contract_stub, form, message):
+def test_shows_field_error_next_to_its_control(app_with_contract_stub, form, anchor, message):
     html = post_form(app_with_contract_stub, form).text
-    assert message in html and "Traceback" not in html
-    assert "Risk score" not in html
+    assert "Traceback" not in html and "Risk score" not in html
+    assert message_after(html, anchor, message), (anchor, message)
 
 
 def test_unknown_error_code_falls_back_to_field_invalid():
@@ -217,7 +231,8 @@ def test_initial_form_has_debit_and_credit_lines_and_add_button(app_with_api_stu
 
 def test_error_messages_cover_exactly_the_error_codes():
     assert set(ERROR_MESSAGES) == set(ERROR_CODES)
-    assert len(ERROR_CODES) == 8
+    assert len(ERROR_CODES) == 9
+    assert ERROR_MESSAGES["amount_too_precise"] == "Amount can have at most 2 decimals"
 
 
 @pytest.mark.parametrize("raw", ["nan", "inf", "-inf", "1e999"])
@@ -254,3 +269,73 @@ def test_model_version_line_omitted_when_null():
 
     html = post_form(make_app(handler), VALID_FORM).text
     assert "Low risk" in html and "Model version" not in html
+
+
+def score_api(body, status=200):
+    def handler(request):
+        if request.url.path == "/health":
+            return ready_health()
+        return httpx.Response(status, json=body)
+
+    return make_app(handler)
+
+
+UNAVAILABLE = "The scoring service is unavailable, please retry"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"score": 0.5, "band": ["low"]},
+        {"score": 0.5, "band": "medium"},
+        {"score": 2, "band": "high"},
+        {"score": -0.1, "band": "low"},
+        {"score": "nan", "band": "low"},
+        {"score": True, "band": "low"},
+        {"score": None, "band": "low"},
+        {"band": "low"},
+        {"score": 0.5},
+        [],
+    ],
+)
+def test_malformed_success_response_shows_unavailable_banner(body):
+    response = post_form(score_api(body), VALID_FORM)
+    assert response.status_code == 200
+    assert UNAVAILABLE in response.text
+    assert 'id="result-title"' not in response.text
+    assert not re.search(r"\d%", response.text.split("<main")[1].split("<form")[0])
+
+
+def test_310_digit_account_is_sent_to_the_api_not_a_server_error(app_with_contract_stub):
+    seen = []
+
+    def handler(request):
+        if request.url.path == "/health":
+            return ready_health()
+        seen.append(json.loads(request.content))
+        body = {"errors": [{"code": "field_invalid", "field": "lines.0.gl_account", "message": "x"}]}
+        return httpx.Response(422, json=body)
+
+    form = make_form(("9" * 310, "100", "D", "0"), ("200000", "100", "C", "0"))
+    response = post_form(make_app(handler), form)
+    assert response.status_code == 200
+    assert seen[0]["lines"][0]["gl_account"] == int("9" * 310)
+    assert message_after(response.text, 'id="gl_account_0"', "Please check this field")
+
+
+@pytest.mark.parametrize(
+    "health",
+    [
+        httpx.Response(500, json={"status": "ready"}),
+        httpx.Response(503, json={"status": "not_ready"}),
+        httpx.Response(200, json={}),
+        httpx.Response(200, json={"status": "booting"}),
+        httpx.Response(200, json=["ready"]),
+        httpx.Response(200, text="not json"),
+    ],
+)
+def test_bad_health_is_unavailable_not_warming(health):
+    app = make_app(lambda request: health)
+    html = client(app).get("/").text
+    assert UNAVAILABLE in html
+    assert "Model warming up" not in html and "disabled" not in html
