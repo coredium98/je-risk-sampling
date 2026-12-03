@@ -30,6 +30,7 @@ from jerisk.evaluation.topk import (
 )
 from jerisk.features.build import ReferenceStats, build_entry_features, entry_labels, fit_reference
 from jerisk.training.models import (
+    IFOREST_GRID,
     ML_FAMILIES,
     ExperimentResult,
     data_sha,
@@ -196,8 +197,10 @@ def _fit_score(
     """Fit one configuration and return risk scores indexed like ``x_score``."""
     if family == "iforest":
         values = iforest_scores(x_fit, x_score, params, seed)
-    else:
+    elif family == "lgbm":
         values = lgbm_scores(x_fit, y_fit, x_score, params, seed)
+    else:
+        raise ValueError(f"unknown model family: {family!r}")
     return pd.Series(values, index=x_score.index)
 
 
@@ -275,6 +278,9 @@ def run_experiments(
     """
     if n_trials < 1:
         raise ValueError("n_trials must be at least 1")
+    # Checked before any MLflow run is created, so a too-large budget leaves no partial matrix.
+    if n_trials > len(IFOREST_GRID):
+        raise ValueError(f"n_trials={n_trials} exceeds the {len(IFOREST_GRID)}-config iforest grid")
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     ctx = _Context(train_lines, holdout_lines, seed)
     mlflow.set_experiment(EXPERIMENT_NAME)

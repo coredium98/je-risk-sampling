@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 
 from jerisk.data.split import entry_ids_hash, holdout_split, split_by_year
-from jerisk.training.flow import EXPERIMENT_NAME, run_experiments
+from jerisk.training.flow import EXPERIMENT_NAME, _fit_score, matrix_table, run_experiments
 from jerisk.training.models import (
     IFOREST_GRID,
     ExperimentResult,
@@ -205,7 +205,17 @@ def _param_set(params: dict) -> frozenset:
     return frozenset((k, str(v)) for k, v in params.items())
 
 
+def _ranking_set(params: dict) -> frozenset:
+    """Parameters that change the ``score_samples`` ranking (``contamination`` does not)."""
+    return _param_set({k: v for k, v in params.items() if k != "contamination"})
+
+
 def test_iforest_nested_runs_have_distinct_configurations(experiments_tiny):
+    """MLflow-level check at the fixture budget (n_trials=2).
+
+    The old grid only repeated rankings after 12 trials, so this test alone could not catch it;
+    ``test_first_13_iforest_draws_have_distinct_rankings`` covers that defect at unit level.
+    """
     experiment = mlflow.get_experiment_by_name(EXPERIMENT_NAME)
     client = mlflow.MlflowClient()
     for tiers in ("R", "RT", "RTJ"):
@@ -234,7 +244,7 @@ def test_iforest_grid_only_varies_ranking_settings():
 @pytest.mark.parametrize("k", [1, 2, 20, len(IFOREST_GRID)])
 def test_iforest_draw_is_distinct_and_reproducible(k):
     draw = iforest_configs(k, seed=42)
-    assert len({_param_set(c) for c in draw}) == k
+    assert len({_ranking_set(c) for c in draw}) == k
     assert draw == iforest_configs(k, seed=42)
 
 
@@ -247,3 +257,57 @@ def test_iforest_draw_covers_the_grid_not_its_first_rows():
 def test_iforest_draw_rejects_a_budget_larger_than_the_grid():
     with pytest.raises(ValueError):
         iforest_configs(len(IFOREST_GRID) + 1, seed=42)
+
+
+@pytest.mark.parametrize("seed", [0, 42])
+def test_first_13_iforest_draws_have_distinct_rankings(seed):
+    # The old grid (contamination outermost, 12 ranking-relevant rows) fails this at draw 13.
+    draw = iforest_configs(13, seed=seed)
+    assert len({_ranking_set(c) for c in draw}) == 13
+
+
+def _experiment_run_count() -> int:
+    experiment = mlflow.get_experiment_by_name(EXPERIMENT_NAME)
+    if experiment is None:
+        return 0
+    return len(mlflow.MlflowClient().search_runs([experiment.experiment_id], max_results=1000))
+
+
+def test_run_experiments_rejects_a_budget_above_the_iforest_grid_before_any_run(
+    tiny_split, mlflow_uri
+):
+    train, holdout, _ = tiny_split
+    before = _experiment_run_count()
+    with pytest.raises(ValueError, match="grid"):
+        run_experiments(train, holdout, n_trials=len(IFOREST_GRID) + 1)
+    assert _experiment_run_count() == before
+
+
+def test_matrix_table_formats_one_row():
+    result = ExperimentResult(
+        name="lgbm_RT",
+        family="lgbm",
+        tiers="RT",
+        run_id="abc",
+        leaky=False,
+        cv_topk_hit_rate=0.59514,
+        holdout_topk_hit_rate=0.6078,
+        holdout_topk_recall=0.72941,
+        holdout_pr_auc=0.64949,
+        cv_pr_auc=0.68366,
+    )
+    assert matrix_table({"lgbm_RT": result}).splitlines() == [
+        (
+            "| name | family | tiers | leaky | cv_topk_hit_rate | cv_pr_auc "
+            "| holdout_topk_hit_rate | holdout_topk_recall | holdout_pr_auc |"
+        ),
+        "|---|---|---|---|---|---|---|---|---|",
+        "| lgbm_RT | lgbm | RT | false | 0.5951 | 0.6837 | 0.6078 | 0.7294 | 0.6495 |",
+    ]
+
+
+def test_fit_score_rejects_an_unknown_family():
+    x = pd.DataFrame({"a": [0.0, 1.0, 2.0, 3.0]})
+    y = pd.Series([0, 1, 0, 1])
+    with pytest.raises(ValueError, match="family"):
+        _fit_score("lgmb", x, y, x, {}, 42)
