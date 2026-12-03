@@ -38,7 +38,7 @@ Every rejection raises `DataValidationError` with a stable `code` attribute and 
 
 | Code | Rule | Why, for an auditor |
 | --- | --- | --- |
-| `amount_invalid` | Amount between 0.01 and 10,000,000, at most 2 decimals | The sign lives in `cd_flag`, so a zero or negative amount is malformed, not unusual. Cents-only is the owner's decision for money in this project. |
+| `amount_invalid` | Amount between 0.01 and 10,000,000, at most 2 decimals | The sign lives in `cd_flag`, so a zero or negative amount is malformed, not unusual. Cents-only is the project's money contract (plan revision 5), confirmed by Zacharie for this data contract. |
 | `cd_flag_invalid` | Only `D` or `C` | A line with no side cannot be summed. |
 | `entry_one_sided` | Each entry has at least one `D` and one `C` | Double entry: a one-sided entry is not an entry. |
 | `entry_unbalanced` | Per entry, \|debits - credits\| at most 0.01 (integer cents) | Debits equal credits within each entry (JofA 2021; JofA 2007). |
