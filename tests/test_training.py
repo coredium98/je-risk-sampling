@@ -1,0 +1,184 @@
+import dataclasses
+
+import mlflow
+import pandas as pd
+import pytest
+
+from jerisk.data.split import entry_ids_hash, holdout_split, split_by_year
+from jerisk.training.flow import EXPERIMENT_NAME, run_experiments
+from jerisk.training.models import ExperimentResult, data_sha, select_best
+
+N_TRIALS = 2
+
+
+@pytest.fixture(scope="module")
+def tiny_split(sample_ledger):
+    return holdout_split(split_by_year(sample_ledger)[0])
+
+
+@pytest.fixture(scope="module")
+def mlflow_uri(tmp_path_factory):
+    root = tmp_path_factory.mktemp("mlflow")
+    uri = f"sqlite:///{root}/mlflow.db"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("MLFLOW_TRACKING_URI", uri)
+        mp.chdir(root)  # any default relative artifact directory lands under tmp_path
+        yield uri
+
+
+@pytest.fixture(scope="module")
+def experiments_tiny(tiny_split, mlflow_uri):
+    train, holdout, _ = tiny_split
+    return run_experiments(train, holdout, n_trials=N_TRIALS)
+
+
+def test_full_matrix_present(experiments_tiny):
+    expected = {"baseline_random", "baseline_jet"} | {
+        f"{f}_{t}" for f in ("iforest", "lgbm") for t in ("R", "RT", "RTJ")
+    }
+    assert set(experiments_tiny) == expected
+
+
+def test_rtj_tagged_leaky(experiments_tiny):
+    rtj = [r for r in experiments_tiny.values() if r.tiers == "RTJ"]
+    assert len(rtj) == 2 and all(r.leaky for r in rtj)
+
+
+def test_selection_ignores_holdout_and_leaky(experiments_tiny):
+    best = select_best(experiments_tiny)
+    assert not best.leaky and best.family in ("iforest", "lgbm")
+    assert best == max(
+        (r for r in experiments_tiny.values() if not r.leaky and r.family != "baseline"),
+        key=lambda r: r.cv_topk_hit_rate,
+    )
+
+
+def test_only_rtj_runs_are_leaky(experiments_tiny):
+    for result in experiments_tiny.values():
+        assert result.leaky == ("J" in result.tiers)
+
+
+def test_baselines(experiments_tiny, tiny_split):
+    random, jet = experiments_tiny["baseline_random"], experiments_tiny["baseline_jet"]
+    assert (random.family, random.tiers, jet.family, jet.tiers) == (
+        "baseline",
+        "none",
+        "baseline",
+        "RT",
+    )
+    _, holdout, _ = tiny_split
+    labels = holdout.groupby("posting_id")["label"].max()
+    assert random.holdout_topk_hit_rate == pytest.approx(labels.mean())
+    assert random.holdout_pr_auc == pytest.approx(labels.mean())
+    assert random.holdout_topk_recall == pytest.approx(3 / len(labels))  # K = 3 of 303
+
+
+def test_every_top_level_run_logs_tags_params_and_metrics(experiments_tiny, tiny_split):
+    train, holdout, holdout_hash = tiny_split
+    expected_sha = data_sha(pd.concat([train, holdout]))
+    client = mlflow.MlflowClient()
+    metrics = {
+        "cv_topk_hit_rate",
+        "cv_pr_auc",
+        "holdout_topk_hit_rate",
+        "holdout_topk_recall",
+        "holdout_pr_auc",
+    }
+    for name, result in experiments_tiny.items():
+        run = client.get_run(result.run_id)
+        assert run.info.run_name == name
+        assert run.data.tags["holdout_hash"] == holdout_hash
+        assert run.data.tags["data_sha"] == expected_sha
+        assert run.data.tags["leaky"] == str(result.leaky).lower()
+        assert metrics <= set(run.data.metrics)
+        assert run.data.params["family"] == result.family
+        assert run.data.params["tiers"] == result.tiers
+        assert run.data.metrics["cv_topk_hit_rate"] == pytest.approx(result.cv_topk_hit_rate)
+        assert run.data.metrics["holdout_pr_auc"] == pytest.approx(result.holdout_pr_auc)
+
+
+def test_each_ml_run_has_one_nested_run_per_trial(experiments_tiny):
+    experiment = mlflow.get_experiment_by_name(EXPERIMENT_NAME)
+    client = mlflow.MlflowClient()
+    for result in experiments_tiny.values():
+        children = client.search_runs(
+            [experiment.experiment_id],
+            filter_string=f"tags.mlflow.parentRunId = '{result.run_id}'",
+        )
+        expected = 0 if result.family == "baseline" else N_TRIALS
+        assert len(children) == expected
+        for child in children:
+            assert {"cv_topk_hit_rate", "cv_pr_auc"} <= set(child.data.metrics)
+            assert not any(m.startswith("holdout") for m in child.data.metrics)
+
+
+def test_holdout_metrics_are_probabilities(experiments_tiny):
+    for result in experiments_tiny.values():
+        for field in ("cv_topk_hit_rate", "cv_pr_auc", "holdout_topk_hit_rate"):
+            assert 0.0 <= getattr(result, field) <= 1.0
+        assert 0.0 <= result.holdout_topk_recall <= 1.0
+        assert 0.0 < result.holdout_pr_auc <= 1.0
+
+
+def _result(name, family, tiers, cv, cv_pr, holdout):
+    return ExperimentResult(
+        name=name,
+        family=family,
+        tiers=tiers,
+        run_id=name,
+        leaky="J" in tiers,
+        cv_topk_hit_rate=cv,
+        holdout_topk_hit_rate=holdout,
+        holdout_topk_recall=holdout,
+        holdout_pr_auc=holdout,
+        cv_pr_auc=cv_pr,
+    )
+
+
+def test_select_best_never_looks_at_the_holdout():
+    results = {
+        "baseline_jet": _result("baseline_jet", "baseline", "RT", 0.9, 0.9, 0.9),
+        "lgbm_RTJ": _result("lgbm_RTJ", "lgbm", "RTJ", 0.8, 0.8, 0.8),
+        "lgbm_R": _result("lgbm_R", "lgbm", "R", 0.5, 0.2, 0.1),
+        "iforest_RT": _result("iforest_RT", "iforest", "RT", 0.4, 0.9, 0.7),
+    }
+    assert select_best(results).name == "lgbm_R"
+    flipped = {
+        k: dataclasses.replace(r, holdout_topk_hit_rate=1 - r.holdout_topk_hit_rate)
+        for k, r in results.items()
+    }
+    assert select_best(flipped).name == "lgbm_R"
+
+
+def test_select_best_breaks_ties_by_cv_pr_auc():
+    results = {
+        "lgbm_R": _result("lgbm_R", "lgbm", "R", 0.5, 0.2, 0.9),
+        "iforest_RT": _result("iforest_RT", "iforest", "RT", 0.5, 0.3, 0.1),
+    }
+    assert select_best(results).name == "iforest_RT"
+
+
+def test_select_best_requires_a_non_leaky_ml_run():
+    results = {"lgbm_RTJ": _result("lgbm_RTJ", "lgbm", "RTJ", 0.8, 0.8, 0.8)}
+    with pytest.raises(ValueError):
+        select_best(results)
+
+
+def test_data_sha_is_order_independent(sample_ledger):
+    shuffled = sample_ledger.sample(frac=1.0, random_state=0).reset_index(drop=True)
+    assert data_sha(shuffled) == data_sha(sample_ledger)
+    assert data_sha(sample_ledger[list(reversed(sample_ledger.columns))]) == data_sha(sample_ledger)
+    changed = sample_ledger.copy()
+    changed.loc[0, "amount"] += 1
+    assert data_sha(changed) != data_sha(sample_ledger)
+
+
+def test_entry_ids_hash_matches_holdout_split(tiny_split):
+    _, holdout, holdout_hash = tiny_split
+    assert entry_ids_hash(holdout["posting_id"]) == holdout_hash
+
+
+def test_run_experiments_rejects_zero_trials(tiny_split, mlflow_uri):
+    train, holdout, _ = tiny_split
+    with pytest.raises(ValueError):
+        run_experiments(train, holdout, n_trials=0)
