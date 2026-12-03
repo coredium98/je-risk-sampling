@@ -48,7 +48,11 @@ filterwarnings = [
     # MLflow raises this UserWarning while importing mlflow.pyfunc: mlflow/types/responses.py
     # infers a schema at import time from pydantic models whose fields are typed Any
     # (mlflow/types/responses_helpers.py). MLflow's own suppression patches
-    # warnings.showwarning, which `-W error` bypasses. Verified on mlflow 3.14 to 3.18.
+    # warnings.showwarning, which `-W error` bypasses. Seen on mlflow 3.14.0, 3.16.1, 3.17.2 and
+    # 3.18.0 (each installed and imported with -W error on 2026-12-03). Scope: the message,
+    # category and module (a prefix match on the module name) are narrow, but the trigger site is
+    # not, so the same warning would also be ignored if our own code reached
+    # mlflow.types.type_hints, for example a PythonModel.predict typed with Any.
     # Decision by Zacharie on 2026-12-03. Remove when tests/test_dependency_warnings.py fails.
     "ignore:.*Any type hint is inferred as AnyType:UserWarning:mlflow.types.type_hints",
 ]

@@ -25,7 +25,12 @@ def _import_pyfunc(setup: str = "") -> subprocess.CompletedProcess:
 
 
 def test_mlflow_pyfunc_import_still_warns():
-    """When this test fails, MLflow fixed the warning: remove the filter and this test."""
+    """When this test fails, read the subprocess stderr before acting.
+
+    If the import now succeeds or the AnyType warning is gone, MLflow fixed it: remove the
+    pyproject filter and this test. If another warning appears instead, it is a new dependency
+    warning to investigate; do not remove the filter for that reason.
+    """
     result = _import_pyfunc()
     assert result.returncode != 0
     assert "UserWarning" in result.stderr and MESSAGE in result.stderr
