@@ -137,13 +137,16 @@ def _local_server(respond):
     srv = socket.create_server(("127.0.0.1", 0))
 
     def run():
-        conn, _ = srv.accept()
-        with conn:
-            conn.recv(4096)
-            try:
+        # The client may be killed at any point (that is what the deadline tests do), and on
+        # macOS accept() itself then raises ECONNABORTED: every socket call is guarded, so no
+        # exception escapes the thread and turns into a -W error failure in a later test.
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                conn.recv(4096)
                 respond(conn)
-            except OSError:  # the client was killed mid-response
-                pass
+        except OSError:
+            pass
 
     thread = threading.Thread(target=run, daemon=True)
     thread.start()
@@ -151,6 +154,7 @@ def _local_server(respond):
         yield f"http://127.0.0.1:{srv.getsockname()[1]}/"
     finally:
         srv.close()
+        thread.join(timeout=15)
 
 
 def _ok(conn):
