@@ -6,6 +6,7 @@ import urllib.error
 from contextlib import contextmanager
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -325,7 +326,7 @@ def _balanced(posting_id, amount):
             "tax_rate": [0.0, 0.0],
             "ref_id": ["0", "0"],
             "text": ["Rake", "Rake"],
-            "promptly": [0, 0],
+            "promptly": [1, 1],
             "weekend": [0, 0],
             "nwh": [0, 0],
             "label": [0, 0],
@@ -375,16 +376,20 @@ def test_extract_unbalanced_fails_in_training_mode_only():
     _fails(ledger, "extract_unbalanced", "extract", mode="training")
 
 
-def test_unknown_account_fails():
+def test_unknown_account_is_an_alert_not_a_rejection():
     ledger = _balanced("a_1", 10.0)
     ledger.loc[0, "gl_account"] = 9999
-    _fails(ledger, "account_unknown", "9999")
+    ledger.loc[0, "gl_account_name"] = "Anything"  # no expected name for an unknown account
+    validate_ledger(ledger)
+    assert _alert_codes(ledger).to_dict("records") == [
+        {"posting_id": "a_1", "code": "account_unknown"}
+    ]
 
 
 def test_account_name_must_match_chart_in_full_mode():
     ledger = _balanced("n_1", 10.0)
     ledger.loc[0, "gl_account_name"] = "Something else"
-    _fails(ledger, "account_unknown", "gl_account_name")
+    _fails(ledger, "account_name_mismatch", "gl_account_name")
 
 
 def test_chart_of_accounts_matches_dib_shape():
@@ -392,11 +397,11 @@ def test_chart_of_accounts_matches_dib_shape():
     assert CHART_OF_ACCOUNTS[1600] == "Trade payables"
 
 
-def test_exact_duplicate_line_fails():
+def test_exact_duplicate_line_is_an_alert_not_a_rejection():
     ledger = _balanced("d_1", 10.0)
     dup = pd.concat([ledger, ledger.iloc[[0, 1]]], ignore_index=True)
-    # two extra identical lines keep the entry balanced, so only the duplicate rule fires
-    _fails(dup, "line_duplicate", "duplicate")
+    validate_ledger(dup)
+    assert _alert_codes(dup).to_dict("records") == [{"posting_id": "d_1", "code": "line_duplicate"}]
 
 
 @pytest.mark.parametrize(
@@ -517,6 +522,15 @@ def test_full_dib_passes_validation():
     ledger = load_ledger(DIB_CACHE)
     validate_ledger(ledger)
     validate_ledger(ledger, mode="training")
+    validate_ledger(ledger[list(TRAINING_COLUMNS)], mode="serving")
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not DIB_CACHE.exists(), reason="DIB file not cached")
+def test_full_dib_alert_counts():
+    alerts = ledger_alerts(load_ledger(DIB_CACHE))
+    counts = alerts["code"].value_counts().to_dict()
+    assert counts == {"entered_after_year_end": 336}
 
 
 # --- Task 1b fix round 1 ---------------------------------------------------------------------
@@ -590,3 +604,93 @@ def test_alerts_on_an_empty_validated_frame_are_empty(sample_ledger):
 def test_unknown_mode_is_a_caller_error(sample_ledger):
     with pytest.raises(ValueError, match="mode"):
         validate_ledger(sample_ledger, mode="other")
+
+
+# --- Task 1b: Codex review of PR #11 ----------------------------------------------------------
+
+
+def test_int8_amounts_do_not_wrap_around():
+    ledger = _balanced("w_1", 10.0)
+    ledger["amount"] = np.array([100, 36], dtype="int8")
+    _fails(ledger, "entry_unbalanced", "w_1")
+
+
+@pytest.mark.parametrize("bad", [0.009999999, 10000000.000000004])
+def test_raw_bounds_are_checked_before_rounding(bad):
+    ledger = _balanced("rb_1", 10.0)
+    ledger["amount"] = bad
+    _fails(ledger, "amount_invalid", "amount")
+
+
+def test_floating_point_noise_is_not_excess_precision():
+    ledger = _balanced("fp_1", 0.1 + 0.2)
+    validate_ledger(ledger)
+
+
+def test_integer_amounts_are_accepted():
+    ledger = _balanced("ia_1", 10.0)
+    ledger["amount"] = np.array([10, 10], dtype="int64")
+    validate_ledger(ledger)
+
+
+def test_serving_mode_needs_only_training_columns(sample_ledger):
+    validate_ledger(sample_ledger[list(TRAINING_COLUMNS)], mode="serving")
+
+
+def test_serving_mode_does_not_check_targets_or_extract_balance():
+    ledger = _three_entries_each_one_cent_off()
+    validate_ledger(ledger[list(TRAINING_COLUMNS)], mode="serving")
+    ledger["label"] = 5  # ignored in serving mode, even when present and wrong
+    validate_ledger(ledger, mode="serving")
+
+
+def test_serving_mode_applies_per_entry_rules():
+    ledger = _balanced("sv_1", 50.0)
+    ledger.loc[1, "amount"] = 50.5
+    _fails(ledger[list(TRAINING_COLUMNS)], "entry_unbalanced", "sv_1", mode="serving")
+    _fails(
+        _balanced("sv_2", 10.0)[list(TRAINING_COLUMNS)].drop(columns=["user"]),
+        "column_missing",
+        "user",
+        mode="serving",
+    )
+
+
+def test_serving_input_gets_alerts(sample_ledger):
+    serving = sample_ledger[list(TRAINING_COLUMNS)].copy()
+    serving["user"] = "Mallory"
+    assert set(ledger_alerts(serving)["code"]) >= {"user_unknown"}
+
+
+@pytest.mark.parametrize("column", ["promptly", "weekend", "nwh", "top_n", "high_cash"])
+@pytest.mark.parametrize("bad", [99, -1, 4])
+def test_jet_flags_must_be_in_their_observed_domain_in_full_mode(column, bad):
+    ledger = _balanced("fl_1", 10.0)
+    ledger.loc[0, column] = bad
+    _fails(ledger, "flag_invalid", column)
+
+
+def test_binary_jet_flags_reject_two():
+    ledger = _balanced("fl_3", 10.0)
+    ledger.loc[0, "nwh"] = 2
+    _fails(ledger, "flag_invalid", "nwh")
+
+
+def test_graded_jet_codes_accept_their_dib_values():
+    ledger = _balanced("fl_4", 10.0)
+    ledger["promptly"] = [3, 2]
+    ledger["weekend"] = [2, 1]
+    validate_ledger(ledger)
+
+
+def test_jet_flags_are_not_checked_in_training_mode():
+    ledger = _balanced("fl_2", 10.0)
+    ledger.loc[0, "weekend"] = 99
+    validate_ledger(ledger, mode="training")
+
+
+@pytest.mark.parametrize("column", ["posting_id", "ref_id"])
+def test_identifiers_must_be_strings_in_full_mode(column):
+    ledger = _balanced("id_1", 10.0).astype({column: "object"})
+    ledger[column] = [123, 123]
+    _fails(ledger, "value_type_invalid", column)
