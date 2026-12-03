@@ -28,6 +28,7 @@ from sklearn.model_selection import StratifiedKFold
 
 from jerisk.baselines.jet import fit_jet_config, jet_rule_score
 from jerisk.data.download import fetch_dib, load_ledger
+from jerisk.data.schema import validate_ledger
 from jerisk.data.split import entry_ids_hash, holdout_split, split_by_year
 from jerisk.evaluation.topk import (
     production_k,
@@ -118,7 +119,13 @@ def fold_features(
 class _Context:
     """Training and holdout data shared by every run of one matrix."""
 
-    def __init__(self, train_lines: pd.DataFrame, holdout_lines: pd.DataFrame, seed: int):
+    def __init__(
+        self,
+        train_lines: pd.DataFrame,
+        holdout_lines: pd.DataFrame,
+        seed: int,
+        run_tags: dict | None = None,
+    ):
         self.train_lines, self.holdout_lines, self.seed = train_lines, holdout_lines, seed
         # The whole-training-part reference serves only the final holdout evaluation. CV folds
         # fit their own reference on their fitting entries (``fold_features``), so validation
@@ -130,6 +137,7 @@ class _Context:
         self.tags = {
             "holdout_hash": entry_ids_hash(holdout_lines["posting_id"]),
             "data_sha": data_sha(pd.concat([train_lines, holdout_lines])),
+            **(run_tags or {}),
         }
         self._features: dict[tuple[str, str], pd.DataFrame] = {}
         self._fold_features: dict[tuple[int, str], tuple[pd.DataFrame, pd.DataFrame]] = {}
@@ -331,12 +339,24 @@ def _run_ml(ctx: _Context, family: str, tiers: str, n_trials: int) -> Experiment
 
 
 def run_experiments(
-    train_lines: pd.DataFrame, holdout_lines: pd.DataFrame, n_trials: int, seed: int = 42
+    train_lines: pd.DataFrame,
+    holdout_lines: pd.DataFrame,
+    n_trials: int,
+    seed: int = 42,
+    tier_sets: tuple[str, ...] = TIER_SETS,
+    baselines: bool = True,
+    run_tags: dict | None = None,
 ) -> dict[str, ExperimentResult]:
     """Run the full matrix into the MLflow experiment ``je-risk-sampling``.
 
     The tracking location comes from ``MLFLOW_TRACKING_URI``. Returns results keyed by run name.
+    ``tier_sets`` and ``baselines`` select part of the matrix (default: all of it), so callers
+    can train different tier sets on different training parts; ``run_tags`` are added to every
+    run of this call.
     """
+    unknown = set(tier_sets) - set(TIER_SETS)
+    if unknown:
+        raise ValueError(f"unknown tier sets: {sorted(unknown)}")
     if n_trials < 1:
         raise ValueError("n_trials must be at least 1")
     # Checked before any MLflow run is created, so a too-large budget leaves no partial matrix.
@@ -350,10 +370,10 @@ def run_experiments(
             f"train and holdout overlap on {len(shared)} posting_id(s), first 5: {shared[:5]}"
         )
     optuna.logging.set_verbosity(optuna.logging.WARNING)
-    ctx = _Context(train_lines, holdout_lines, seed)
+    ctx = _Context(train_lines, holdout_lines, seed, run_tags)
     mlflow.set_experiment(EXPERIMENT_NAME)
-    results = [_run_random(ctx), _run_jet(ctx)]
-    results += [_run_ml(ctx, f, t, n_trials) for f in ML_FAMILIES for t in TIER_SETS]
+    results = [_run_random(ctx), _run_jet(ctx)] if baselines else []
+    results += [_run_ml(ctx, f, t, n_trials) for f in ML_FAMILIES for t in tier_sets]
     return {r.name: r for r in results}
 
 
@@ -401,6 +421,29 @@ def best_params(run_id: str) -> dict:
     return chosen
 
 
+def audited_training_lines(extra: pd.DataFrame, ledger: pd.DataFrame) -> pd.DataFrame:
+    """Audited lines accepted for training, or an exception.
+
+    ``validate_ledger(mode="training")`` must pass; its ``DataValidationError`` propagates with
+    its code. Ledger alerts (``ledger_alerts``) never reject. Each entry needs a ``posting_id``
+    unused in ``ledger`` (training part, frozen holdout and 2024), so the holdout and its hash
+    stay identical; and each entry must be a 2023 entry (first-line posting year), so 2024,
+    the monitoring year, never reaches training.
+    """
+    validate_ledger(extra, mode="training")
+    reused = sorted(set(extra["posting_id"]) & set(ledger["posting_id"]))
+    if reused:
+        raise ValueError(
+            f"extra audited lines reuse {len(reused)} posting_id(s) of the ledger, "
+            f"first 5: {reused[:5]}"
+        )
+    in_2023, in_2024 = split_by_year(extra)
+    if len(in_2024):
+        ids = list(dict.fromkeys(in_2024["posting_id"]))[:5]
+        raise ValueError(f"extra audited lines must be 2023 entries; 2024 entries: {ids}")
+    return in_2023
+
+
 @dataclass(frozen=True)
 class TrainingOutcome:
     version: str  # registered version of ``je-risk``
@@ -419,17 +462,46 @@ def training_flow(
     """Matrix, selection, packaging, registration and promotion, in one Prefect flow.
 
     ``data_path`` is a DIB ledger CSV; when None the checksum-verified download is used.
-    ``extra_audited_lines`` is reserved for audited lines that pass ``validate_ledger`` and is
-    not supported yet. The tracking location comes from ``MLFLOW_TRACKING_URI``.
+    ``extra_audited_lines`` are audited 2023 ledger lines (see ``audited_training_lines``). They
+    join the training part of the tier sets without J (and the baselines) only: they carry no
+    JET flags, and the frozen holdout never changes. Every top-level run is tagged
+    ``extra_audited_entries`` (0 for the J tier sets), and runs that used them also
+    ``extra_audited_data_sha``. The tracking location comes from ``MLFLOW_TRACKING_URI``.
+
+    Single writer: run one ``training_flow`` per registered model at a time (see
+    ``register_and_promote``).
     """
-    if extra_audited_lines is not None:
-        raise NotImplementedError("extra_audited_lines needs validate_ledger (Task 1b)")
     lines = load_ledger(data_path if data_path is not None else fetch_dib(DEFAULT_CACHE_DIR))
     train, holdout, _ = holdout_split(split_by_year(lines)[0])  # frozen holdout, fixed seed
-    results = run_experiments(train, holdout, n_trials=n_trials, seed=SEED)
+    if extra_audited_lines is None:
+        fit_lines = train
+        results = run_experiments(
+            train, holdout, n_trials=n_trials, seed=SEED, run_tags={"extra_audited_entries": "0"}
+        )
+    else:
+        extra = audited_training_lines(extra_audited_lines, lines)
+        fit_lines = pd.concat([train, extra], ignore_index=True)
+        extra_tags = {
+            "extra_audited_entries": str(extra["posting_id"].nunique()),
+            "extra_audited_data_sha": data_sha(extra),
+        }
+        non_j = tuple(t for t in TIER_SETS if not is_leaky(t))
+        j_sets = tuple(t for t in TIER_SETS if is_leaky(t))
+        results = run_experiments(
+            fit_lines, holdout, n_trials=n_trials, seed=SEED, tier_sets=non_j, run_tags=extra_tags
+        )
+        results |= run_experiments(
+            train,
+            holdout,
+            n_trials=n_trials,
+            seed=SEED,
+            tier_sets=j_sets,
+            baselines=False,
+            run_tags={"extra_audited_entries": "0"},
+        )
     best = select_best(results)
-    model = fit_risk_model(train, best.family, best.tiers, best_params(best.run_id), seed=SEED)
-    bundle = build_reference_bundle(train, holdout, model)
+    model = fit_risk_model(fit_lines, best.family, best.tiers, best_params(best.run_id), SEED)
+    bundle = build_reference_bundle(fit_lines, holdout, model)
     random_rate = results["baseline_random"].holdout_topk_hit_rate
     version, promoted, reason = register_and_promote(
         best.run_id, model, bundle, holdout, random_rate
@@ -439,7 +511,7 @@ def training_flow(
         run_id=best.run_id,
         promoted=promoted,
         reason=reason,
-        training_ids=frozenset(train["posting_id"]),
+        training_ids=frozenset(fit_lines["posting_id"]),
     )
 
 

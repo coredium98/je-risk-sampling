@@ -9,7 +9,7 @@ from conftest import FIXTURE
 from helpers import make_entry
 
 import jerisk
-from jerisk.data.schema import TRAINING_COLUMNS
+from jerisk.data.schema import TRAINING_COLUMNS, DataValidationError, ledger_alerts
 from jerisk.data.split import entry_ids_hash, holdout_split, split_by_year
 from jerisk.evaluation.topk import production_k, random_baseline_hit_rate, topk_hit_rate
 from jerisk.features.build import entry_labels, fit_reference
@@ -26,7 +26,13 @@ from jerisk.registry import (
     promotion_decision,
     register_and_promote,
 )
-from jerisk.training.flow import best_params, training_flow
+from jerisk.training.flow import (
+    EXPERIMENT_NAME,
+    audited_training_lines,
+    best_params,
+    training_flow,
+)
+from jerisk.training.models import data_sha
 from jerisk.training.risk_model import RiskModel, coerce_lines, fit_risk_model
 
 N_TRIALS = 2
@@ -174,11 +180,6 @@ def test_second_version_is_gated_against_production(mlflow_tmp):
     assert second.promoted and "production" in second.reason
     alias = client().get_model_version_by_alias(REGISTERED_MODEL, PRODUCTION_ALIAS)
     assert str(alias.version) == second.version
-
-
-def test_extra_audited_lines_need_validate_ledger(mlflow_tmp, sample_ledger):
-    with pytest.raises(NotImplementedError, match="validate_ledger"):
-        training_flow(FIXTURE, extra_audited_lines=sample_ledger, n_trials=N_TRIALS)
 
 
 @pytest.mark.parametrize(
@@ -536,3 +537,92 @@ def test_codex_probes_on_the_registered_artifact(packaged_tiny, holdout_lines):
         packaged_tiny.predict(_with_first_value(holdout_lines, "gl_account", "9007199254740993"))
     with pytest.raises(ValueError, match="amount"):
         packaged_tiny.predict(_with_first_value(holdout_lines, "amount", True))
+
+
+# --- extra audited lines (Task 1b validator wired in) -------------------------------------
+
+
+def _audited(posting_id: str, **kwargs) -> pd.DataFrame:
+    return make_entry(**kwargs).assign(posting_id=posting_id)
+
+
+@pytest.fixture(scope="module")
+def extra_lines() -> pd.DataFrame:
+    """Three audited 2023 entries; the last is keyed after year-end (a ledger alert)."""
+    return pd.concat(
+        [
+            _audited("audit_1", entered="2023-05-10 10:00:00", amount=250.0),
+            _audited("audit_2", entered="2023-08-02 22:15:00", amount=9100.0),
+            _audited(
+                "audit_3",
+                entered="2024-01-03 09:00:00",
+                posting_date="2023-12-29",
+                document_date="2023-12-29",
+            ),
+        ],
+        ignore_index=True,
+    )
+
+
+def _runs_by_name(run_ids) -> dict:
+    return {client().get_run(r).info.run_name: client().get_run(r) for r in run_ids}
+
+
+def test_extra_lines_reach_only_the_non_j_training_set(mlflow_tmp, extra_lines, tiny_parts):
+    train, holdout = tiny_parts
+    assert set(ledger_alerts(extra_lines)["code"]) >= {"entered_after_year_end"}
+    outcome = training_flow(FIXTURE, extra_audited_lines=extra_lines, n_trials=N_TRIALS)
+    assert {"audit_1", "audit_2", "audit_3"} <= outcome.training_ids
+    assert outcome.training_ids == frozenset(train["posting_id"]) | {
+        "audit_1",
+        "audit_2",
+        "audit_3",
+    }
+    experiment = mlflow.get_experiment_by_name(EXPERIMENT_NAME)
+    top = client().search_runs(
+        [experiment.experiment_id], filter_string="tags.extra_audited_entries != ''"
+    )
+    runs = {r.info.run_name: r for r in top if "mlflow.parentRunId" not in r.data.tags}
+    base_sha = data_sha(pd.concat([train, holdout]))
+    with_extra = data_sha(pd.concat([train, extra_lines, holdout]))
+    assert with_extra != base_sha
+    holdout_hash = entry_ids_hash(holdout["posting_id"])
+    for name, run in runs.items():
+        tags = run.data.tags
+        assert tags["holdout_hash"] == holdout_hash  # the frozen holdout never moves
+        if "RTJ" in name:
+            assert (tags["data_sha"], tags["extra_audited_entries"]) == (base_sha, "0")
+        else:
+            assert (tags["data_sha"], tags["extra_audited_entries"]) == (with_extra, "3")
+            assert tags["extra_audited_data_sha"] == data_sha(extra_lines)
+    assert {"baseline_random", "baseline_jet", "lgbm_RT", "lgbm_RTJ"} <= set(runs)
+    bundle = load_reference_bundle(outcome.version)
+    assert {"audit_1", "audit_2", "audit_3"} <= set(bundle.reference_features.index)
+
+
+def test_invalid_extra_lines_raise_the_validator_code(mlflow_tmp, extra_lines):
+    unbalanced = extra_lines.copy()
+    unbalanced.loc[0, "amount"] = 999.0
+    with pytest.raises(DataValidationError) as raised:
+        training_flow(FIXTURE, extra_audited_lines=unbalanced, n_trials=N_TRIALS)
+    assert raised.value.code == "entry_unbalanced"
+    assert mlflow.get_experiment_by_name(EXPERIMENT_NAME) is None  # nothing was run
+
+
+def test_extra_lines_overlapping_the_ledger_are_rejected(sample_ledger, extra_lines, tiny_parts):
+    train, holdout = tiny_parts
+    for taken in (train["posting_id"].iloc[0], holdout["posting_id"].iloc[0]):
+        clash = extra_lines.assign(posting_id=extra_lines["posting_id"].replace({"audit_1": taken}))
+        with pytest.raises(ValueError, match="posting_id"):
+            audited_training_lines(clash, sample_ledger)
+
+
+def test_extra_lines_with_alerts_are_accepted(sample_ledger, extra_lines):
+    accepted = audited_training_lines(extra_lines, sample_ledger)
+    assert set(accepted["posting_id"]) == {"audit_1", "audit_2", "audit_3"}
+
+
+def test_extra_lines_must_be_2023_entries(sample_ledger, extra_lines):
+    later = pd.concat([extra_lines, _audited("audit_4", entered="2024-02-01 10:00:00")])
+    with pytest.raises(ValueError, match="2023"):
+        audited_training_lines(later, sample_ledger)
