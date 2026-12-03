@@ -5,6 +5,8 @@ from typing import Literal
 
 import numpy as np
 
+from jerisk.features.build import entry_amounts, entry_labels, leading_digit
+
 
 @dataclass(frozen=True)
 class DigitTestResult:
@@ -13,11 +15,27 @@ class DigitTestResult:
     n: int
 
 
+def clean_entry_amounts(lines):
+    """Return debit totals only for entries whose lines are all labelled normal."""
+    if not lines.label.isin([0, 1]).all():
+        raise ValueError("expected a binary label on every calibration line")
+    normal = entry_labels(lines).eq(0)
+    return entry_amounts(lines[lines.posting_id.isin(normal[normal].index)])
+
+
 def _digits(amounts):
     values = np.asarray(amounts, dtype=float)
-    if values.ndim != 1 or not np.isfinite(values).all() or (values <= 0).any():
-        raise ValueError("expected positive finite entry amounts")
-    return np.array([int(str(v).lstrip("0.")[0]) for v in values], dtype=int)
+    if (
+        values.ndim != 1
+        or not np.isfinite(values).all()
+        or (values < 0.01).any()
+        or (values > 10_000_000).any()
+    ):
+        raise ValueError("expected entry amounts between 0.01 and 10,000,000")
+    cents = np.rint(values * 100).astype("int64")
+    if not np.array_equal(values, cents / 100):
+        raise ValueError("expected entry amounts with at most two decimal places")
+    return np.fromiter(map(leading_digit, cents), dtype=int, count=len(cents))
 
 
 def _profile(digits):
@@ -57,6 +75,7 @@ def calibrate_mad_threshold(
     q: float = 0.99,
     seed=0,
 ) -> float:
+    """Calibrate on label-0 entry totals from the calibration half (clean_entry_amounts)."""
     digits = _digits(amounts_2023_holdout)
     reference = _reference(reference)
     if not len(digits) or min(window, n_windows) < 1 or not 0 <= q <= 1:
