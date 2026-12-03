@@ -8,8 +8,9 @@ import pytest
 from conftest import FIXTURE
 from helpers import make_entry
 
+import jerisk
 from jerisk.data.schema import TRAINING_COLUMNS
-from jerisk.data.split import holdout_split, split_by_year
+from jerisk.data.split import entry_ids_hash, holdout_split, split_by_year
 from jerisk.evaluation.topk import production_k, random_baseline_hit_rate, topk_hit_rate
 from jerisk.features.build import entry_labels, fit_reference
 from jerisk.registry import (
@@ -17,14 +18,16 @@ from jerisk.registry import (
     REGISTERED_MODEL,
     build_reference_bundle,
     check_packaged_parity,
+    code_digest,
     load_reference_bundle,
+    packaged_hit_rate,
     parse_digit_profile,
     promote_if_better,
     promotion_decision,
     register_and_promote,
 )
 from jerisk.training.flow import best_params, training_flow
-from jerisk.training.risk_model import RiskModel, fit_risk_model
+from jerisk.training.risk_model import RiskModel, coerce_lines, fit_risk_model
 
 N_TRIALS = 2
 
@@ -94,12 +97,10 @@ def test_scores_in_unit_interval(packaged_tiny, sample_lines):
 
 
 def test_one_feature_moves_risk(packaged_tiny):  # single raw-field change only
-    """The fixture selects lgbm_R (no time tier), so the brief's after-hours change cannot move
-    its score. The amount is the raw field it uses most (``amount_total`` has the highest split
-    importance), so the perturbation raises one entry's amount from 100 to 5,000.
-    """
-    base = make_entry(amount=100.0)
-    moved = make_entry(amount=5000.0)
+    base, moved = (
+        make_entry(entered="2024-03-06 10:00:00"),
+        make_entry(entered="2024-03-06 23:30:00"),
+    )
     assert packaged_tiny.predict(moved).score.iloc[0] > packaged_tiny.predict(base).score.iloc[0]
 
 
@@ -195,12 +196,11 @@ def test_promotion_decision(candidate, current, random_rate, promoted, code, rea
 
 
 def test_promotion_requires_the_same_holdout():
-    assert promotion_decision(0.9, 0.3, 0.01, same_holdout=False) == (
-        False,
-        "holdout_mismatch",
-        "holdout mismatch",
-    )
-    first = promotion_decision(0.9, None, 0.01, same_holdout=False)
+    mismatch = promotion_decision(0.9, 0.3, 0.01, holdout_status="mismatch")
+    assert mismatch == (False, "holdout_mismatch", "holdout mismatch")
+    unverified = promotion_decision(0.9, 0.3, 0.01, holdout_status="unverified")
+    assert unverified[:2] == (False, "holdout_unverified")
+    first = promotion_decision(0.9, None, 0.01, holdout_status="mismatch")
     assert first == (True, "first_version", "first version")
 
 
@@ -382,3 +382,157 @@ def test_packaged_parity_is_required_for_lgbm():
     with pytest.raises(ValueError, match="parity"):
         check_packaged_parity("lgbm", 0.5, 0.6078)
     check_packaged_parity("iforest", 0.5, 0.6078)  # clipping can tie entries: not enforced
+
+
+# --- fix round 3 (Codex review of #12) ----------------------------------------------------
+
+
+@pytest.fixture
+def register_fake(mlflow_tmp, rt_model, tiny_parts):
+    """Register ``rt_model`` against a hand-made Task 4a-like run with the given metadata."""
+    train, holdout = tiny_parts
+    bundle = build_reference_bundle(train, holdout, rt_model)
+    hit = packaged_hit_rate(rt_model.predict(None, holdout), holdout)
+    good_tags = {"holdout_hash": entry_ids_hash(holdout["posting_id"]), "leaky": "false"}
+    mlflow.set_experiment(
+        "fake-task4a-runs"
+    )  # never reuse an experiment id cached for another store
+
+    def register(tags=None, params=None, metric=hit, lines=holdout, drop=()):
+        run_tags = {k: v for k, v in {**good_tags, **(tags or {})}.items() if k not in drop}
+        with mlflow.start_run() as run:
+            mlflow.set_tags(run_tags)
+            mlflow.log_params({"family": "lgbm", "tiers": "RT", **(params or {})})
+            mlflow.log_metric("holdout_topk_hit_rate", metric)
+        version, promoted, reason = register_and_promote(
+            run.info.run_id, rt_model, bundle, lines, random_rate=0.0
+        )
+        return run.info.run_id, version, promoted, reason
+
+    return register
+
+
+def _versions() -> int:
+    return len(client().search_model_versions(f"name = '{REGISTERED_MODEL}'"))
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"drop": ("holdout_hash",)}, "holdout_hash"),
+        ({"tags": {"holdout_hash": ""}}, "holdout_hash"),
+        ({"tags": {"leaky": "true"}}, "leaky"),
+        ({"drop": ("leaky",)}, "leaky"),
+        ({"params": {"family": "iforest"}}, "family"),
+        ({"params": {"tiers": "R"}}, "tiers"),
+        ({"tags": {"holdout_hash": entry_ids_hash(["x_1", "x_2"])}}, "holdout"),
+    ],
+)
+def test_registration_requires_provenance(register_fake, kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        register_fake(**kwargs)
+    assert _versions() == 0
+
+
+def test_holdout_passed_must_be_the_tagged_one(register_fake, tiny_parts):
+    _, holdout = tiny_parts
+    with pytest.raises(ValueError, match="holdout"):
+        register_fake(lines=holdout.iloc[: len(holdout) // 2])
+    assert _versions() == 0
+
+
+def test_production_without_holdout_hash_is_unverified(register_fake):
+    first_run, first, _, _ = register_fake()
+    client().delete_tag(first_run, "holdout_hash")
+    run_id, _, promoted, _ = register_fake()
+    assert not promoted
+    assert client().get_run(run_id).data.tags["promotion_code"] == "holdout_unverified"
+    alias = client().get_model_version_by_alias(REGISTERED_MODEL, PRODUCTION_ALIAS)
+    assert str(alias.version) == first
+
+
+def test_gate_compares_packaged_scores_not_the_logged_metric(register_fake):
+    first_run, first, _, _ = register_fake()
+    client().log_metric(first_run, "holdout_topk_hit_rate", 1.0)  # forge production's raw value
+    run_id, _, promoted, _ = register_fake()
+    tags = client().get_run(run_id).data.tags
+    assert promoted and tags["promotion_code"] == "not_worse"
+    assert tags["gate_candidate_hit_rate"] == tags["gate_production_hit_rate"]
+    assert tags["gate_production_version"] == first
+    assert float(tags["task4a_holdout_topk_hit_rate"]) == pytest.approx(
+        float(tags["gate_candidate_hit_rate"])
+    )
+
+
+def test_iforest_tie_straddling_k_is_scored_as_served(tiny_parts):
+    """Clipping ties entries at the top; the gate uses the tie-aware hit rate of served scores."""
+    train, holdout = tiny_parts
+    params = {"n_estimators": 50, "max_samples": "auto", "max_features": 1.0}
+    model = fit_risk_model(train, "iforest", "RT", params, seed=42)
+    x = model.features(holdout)
+    raw = pd.Series(model.raw_scores(x), index=x.index)
+    k = production_k(len(raw))
+    model.bounds = (float(raw.min()), float(raw.nlargest(k + 3).iloc[-1]))  # k + 3 clip to 1
+    served = model.predict(None, holdout)
+    top = served.set_index("posting_id").score
+    assert (top == 1.0).sum() > k  # the tie at the top straddles K
+    labels = entry_labels(holdout).loc[top.index]
+    assert packaged_hit_rate(served, holdout) == pytest.approx(labels[top == 1.0].mean())
+    assert packaged_hit_rate(served, holdout) == pytest.approx(topk_hit_rate(top, labels, k))
+
+
+def test_concurrent_alias_change_is_not_overwritten(register_fake, monkeypatch):
+    first_run, first, _, _ = register_fake()
+    source = client().get_model_version(REGISTERED_MODEL, first).source
+    real_register = mlflow.register_model
+    other = {}
+
+    def interleaved(uri, name, **kwargs):
+        mine = real_register(uri, name, **kwargs)
+        # Another writer registers and promotes its own version meanwhile.
+        theirs = client().create_model_version(name, source, run_id=first_run)
+        client().set_registered_model_alias(name, PRODUCTION_ALIAS, theirs.version)
+        other["version"] = str(theirs.version)
+        return mine
+
+    monkeypatch.setattr("jerisk.registry.mlflow.register_model", interleaved)
+    run_id, _, promoted, _ = register_fake()
+    assert not promoted
+    assert client().get_run(run_id).data.tags["promotion_code"] == "alias_changed"
+    alias = client().get_model_version_by_alias(REGISTERED_MODEL, PRODUCTION_ALIAS)
+    assert str(alias.version) == other["version"]
+
+
+def test_code_digest_matches_the_bundled_code(tiny_flow):
+    uri = f"models:/{REGISTERED_MODEL}@{PRODUCTION_ALIAS}"
+    root = Path(mlflow.artifacts.download_artifacts(uri))
+    tag = client().get_run(tiny_flow.run_id).data.tags["code_digest"]
+    assert tag == code_digest(root / "code" / "jerisk")
+    assert tag == code_digest(Path(jerisk.__file__).parent)
+
+
+def test_account_strings_parse_losslessly(holdout_lines):
+    big = _with_first_value(holdout_lines, "gl_account", "999999999999")
+    assert coerce_lines(big)["gl_account"].iloc[0] == 999999999999
+
+
+@pytest.mark.parametrize("value", ["9007199254740993", "0", "-5", 10**12, "1e3", " 12 x"])
+def test_out_of_range_or_malformed_accounts_raise(holdout_lines, value):
+    with pytest.raises(ValueError, match="gl_account"):
+        coerce_lines(_with_first_value(holdout_lines, "gl_account", value))
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [("amount", True), ("tax_rate", False), ("gl_account", True), ("amount", np.True_)],
+)
+def test_booleans_are_rejected_in_numeric_columns(holdout_lines, column, value):
+    with pytest.raises(ValueError, match=column):
+        coerce_lines(_with_first_value(holdout_lines, column, value))
+
+
+def test_codex_probes_on_the_registered_artifact(packaged_tiny, holdout_lines):
+    with pytest.raises(ValueError, match="gl_account"):
+        packaged_tiny.predict(_with_first_value(holdout_lines, "gl_account", "9007199254740993"))
+    with pytest.raises(ValueError, match="amount"):
+        packaged_tiny.predict(_with_first_value(holdout_lines, "amount", True))
