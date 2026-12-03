@@ -8,7 +8,67 @@ _To be completed._
 
 ## Architecture
 
-The full diagram and how to read it are in [docs/architecture.md](docs/architecture.md) (target architecture, updated as components land).
+Target architecture from the approved design; it is re-checked against what `docker compose up` actually
+starts before the final submission. Numbered arrows trace a user's request from the frontend to the model.
+
+```mermaid
+flowchart LR
+    subgraph ingest["Data and training"]
+        zenodo[("Zenodo<br/>DIB ledger CSV")]
+        train["Prefect training_flow<br/>download, validate, features,<br/>experiments, select, register"]
+    end
+    subgraph registry["Model management"]
+        mlflow["MLflow tracking server<br/>runs, params, metrics, artifacts"]
+        reg[("MLflow registry<br/>je-risk @production<br/>+ reference bundle")]
+    end
+    subgraph serving["Serving"]
+        user(("Auditor"))
+        fe["Frontend<br/>score form, Build a sample"]
+        subgraph apibox["Model API FastAPI"]
+            api["/score /sample /health /metrics"]
+            model["Loaded model<br/>immutable version in memory"]
+        end
+    end
+    subgraph store["Storage"]
+        pg[("PostgreSQL<br/>scored_entries, predictions,<br/>ground_truth, monitoring_metrics,<br/>retraining_events, working_papers")]
+    end
+    subgraph monitoring["Monitoring"]
+        sim["Traffic simulator<br/>2024 replay, drift injection"]
+        mon["Prefect monitoring_flow<br/>Evidently drift and performance,<br/>first-digit profile test"]
+        prom["Prometheus"]
+        graf["Grafana<br/>dashboards and alerts as code"]
+        sink["alert-sink<br/>notification receiver"]
+    end
+    subgraph cicd["CI/CD side lane"]
+        gha["GitHub Actions<br/>ci: lint, tests, integration"]
+        ghcr[("GitHub Container Registry")]
+    end
+
+    zenodo -->|download + checksum| train
+    train -->|log runs and model artifacts| mlflow
+    mlflow -->|selected run's model artifact| reg
+    train -->|register + promote| reg
+    reg -->|alias resolved, version loaded at start and on refresh| model
+    user -->|1 submit entry| fe
+    fe -->|2 POST /score| api
+    api -->|3 predict| model
+    model -->|4 score| api
+    api -->|5 score + band| fe
+    api -->|log entry + prediction| pg
+    sim -->|POST /score| api
+    sim -->|ground truth after fieldwork delay| pg
+    api -->|/metrics scrape| prom
+    pg -->|predictions + released labels| mon
+    reg -->|reference bundle| mon
+    mon -->|metrics| pg
+    mon -->|claim window then retrain| train
+    prom --> graf
+    pg --> graf
+    graf -->|webhook| sink
+    gha -->|build and push images| ghcr
+```
+
+How to read it: [docs/architecture.md](docs/architecture.md).
 
 ## Setup
 
