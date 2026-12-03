@@ -46,8 +46,8 @@ N_FOLDS = 5
 TIER_SETS: tuple[str, ...] = ("R", "RT", "RTJ")
 LOCAL_TRACKING_URI = "sqlite:///mlruns-local/mlflow.db"
 
-# Scores entries ``score_ids`` from a model fitted on entries ``fit_ids``.
-ScoreFn = Callable[[pd.Index, pd.Index], pd.Series]
+# Scores the validation entries of fold ``i`` from a model fitted on its fitting entries.
+ScoreFn = Callable[[int], pd.Series]
 Folds = list[tuple[pd.Index, pd.Index]]
 
 
@@ -74,7 +74,7 @@ def _metrics(scores: pd.Series, labels: pd.Series) -> tuple[float, float]:
 
 def cv_metrics(folds: Folds, labels: pd.Series, score: ScoreFn) -> tuple[float, float]:
     """Mean over folds of the top-K hit rate and of PR-AUC."""
-    per_fold = [_metrics(score(fit, val), labels) for fit, val in folds]
+    per_fold = [_metrics(score(i), labels) for i in range(len(folds))]
     hit, pr_auc = np.mean(per_fold, axis=0)
     return float(hit), float(pr_auc)
 
@@ -89,13 +89,29 @@ def _holdout_metrics(scores: pd.Series, labels: pd.Series) -> dict[str, float]:
     }
 
 
+def fold_features(
+    train_lines: pd.DataFrame, fit_ids: pd.Index, score_ids: pd.Index, tiers: str
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Features of one CV fold, with the reference fitted on the fold's fitting entries only.
+
+    Both sides are transformed with that fold reference, so a validation entry's percentiles
+    and its account and user vocabulary never depend on validation rows: an account or user
+    seen only in the validation fold is "unknown" there, as it would be for an unseen entry.
+    """
+    by_entry = train_lines["posting_id"]
+    ref = fit_reference(train_lines[by_entry.isin(fit_ids)])
+    x = build_entry_features(train_lines, ref, set(tiers))
+    return x.loc[fit_ids], x.loc[score_ids]
+
+
 class _Context:
     """Training and holdout data shared by every run of one matrix."""
 
     def __init__(self, train_lines: pd.DataFrame, holdout_lines: pd.DataFrame, seed: int):
         self.train_lines, self.holdout_lines, self.seed = train_lines, holdout_lines, seed
-        # Reference statistics are label-free and fitted once on the whole training part; CV
-        # folds reuse them rather than refitting per fold.
+        # The whole-training-part reference serves only the final holdout evaluation. CV folds
+        # fit their own reference on their fitting entries (``fold_features``), so validation
+        # rows never shape the statistics used to score them.
         self.ref: ReferenceStats = fit_reference(train_lines)
         self.y_train = entry_labels(train_lines)
         self.y_holdout = entry_labels(holdout_lines)
@@ -105,8 +121,19 @@ class _Context:
             "data_sha": data_sha(pd.concat([train_lines, holdout_lines])),
         }
         self._features: dict[tuple[str, str], pd.DataFrame] = {}
+        self._fold_features: dict[tuple[int, str], tuple[pd.DataFrame, pd.DataFrame]] = {}
+
+    def fold(self, i: int, tiers: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+        """Cached ``(x_fit, x_val)`` of fold ``i``, built with that fold's own reference."""
+        if (i, tiers) not in self._fold_features:
+            fit_ids, val_ids = self.folds[i]
+            self._fold_features[(i, tiers)] = fold_features(
+                self.train_lines, fit_ids, val_ids, tiers
+            )
+        return self._fold_features[(i, tiers)]
 
     def features(self, part: str, tiers: str) -> pd.DataFrame:
+        """Features built with the whole-training-part reference, for the final evaluation."""
         if (part, tiers) not in self._features:
             lines, labels = (
                 (self.train_lines, self.y_train)
@@ -119,14 +146,20 @@ class _Context:
 
 
 def _tracked(
-    ctx: _Context, name: str, family: str, tiers: str, params: dict, compute: Callable[[], dict]
+    ctx: _Context,
+    name: str,
+    family: str,
+    tiers: str,
+    params: dict,
+    compute: Callable[[], dict],
+    tags: dict | None = None,
 ) -> ExperimentResult:
     """Run ``compute`` inside a top-level MLflow run and log its tags, params and metrics.
 
     Opening the run with ``with`` ends it (as FAILED) if ``compute`` raises.
     """
     with mlflow.start_run(run_name=name) as run:
-        mlflow.set_tags({**ctx.tags, "leaky": str(is_leaky(tiers)).lower()})
+        mlflow.set_tags({**ctx.tags, "leaky": str(is_leaky(tiers)).lower(), **(tags or {})})
         mlflow.log_params({"family": family, "tiers": tiers, "seed": ctx.seed, **params})
         metrics = compute()
         mlflow.log_metrics(metrics)
@@ -144,32 +177,50 @@ def _tracked(
     )
 
 
+def no_skill_pr_level(labels: pd.Series) -> float:
+    """Label prevalence: the PR-curve level of a classifier with no skill."""
+    return float(labels.mean())
+
+
 def _run_random(ctx: _Context) -> ExperimentResult:
-    """Uniform random ranking: expected hit rate and PR-AUC equal prevalence, recall K/n."""
+    """Uniform random ranking: expected hit rate is prevalence, expected recall is K/n.
+
+    Its PR-AUC columns hold label prevalence, the no-skill PR reference level. That is not the
+    expected average precision of a random ranking, which is higher on finite samples.
+    """
 
     def compute() -> dict:
         folds = [ctx.y_train.loc[val] for _, val in ctx.folds]
         y = ctx.y_holdout
         return {
             "cv_topk_hit_rate": float(np.mean([random_baseline_hit_rate(f) for f in folds])),
-            "cv_pr_auc": float(np.mean([f.mean() for f in folds])),
+            "cv_pr_auc": float(np.mean([no_skill_pr_level(f) for f in folds])),
             "holdout_topk_hit_rate": random_baseline_hit_rate(y),
             "holdout_topk_recall": production_k(len(y)) / len(y),
-            "holdout_pr_auc": float(y.mean()),
+            "holdout_pr_auc": no_skill_pr_level(y),
         }
 
-    return _tracked(ctx, "baseline_random", "baseline", "none", {"n_folds": N_FOLDS}, compute)
+    return _tracked(
+        ctx,
+        "baseline_random",
+        "baseline",
+        "none",
+        {"n_folds": N_FOLDS},
+        compute,
+        tags={"pr_auc_definition": "label prevalence (no-skill PR reference level)"},
+    )
 
 
 def _run_jet(ctx: _Context) -> ExperimentResult:
     """Rule count over five journal entry tests, cutoffs fitted on the fitting entries only."""
-    x_train = ctx.features("train", "RT")
     by_entry = ctx.train_lines["posting_id"]
 
-    def score(fit_ids: pd.Index, score_ids: pd.Index) -> pd.Series:
+    def score(i: int) -> pd.Series:
+        fit_ids, val_ids = ctx.folds[i]
+        _, x_val = ctx.fold(i, "RT")
         config = fit_jet_config(ctx.train_lines[by_entry.isin(fit_ids)])
-        lines = ctx.train_lines[by_entry.isin(score_ids)]
-        return jet_rule_score(x_train.loc[score_ids], lines, config).astype(float)
+        lines = ctx.train_lines[by_entry.isin(val_ids)]
+        return jet_rule_score(x_val, lines, config).astype(float)
 
     def compute() -> dict:
         cv_hit, cv_pr = cv_metrics(ctx.folds, ctx.y_train, score)
@@ -206,12 +257,11 @@ def _fit_score(
 
 def _trial(ctx: _Context, family: str, tiers: str, number: int, params: dict) -> dict:
     """Evaluate one configuration by CV in a nested MLflow run."""
-    x, y = ctx.features("train", tiers), ctx.y_train
+    y = ctx.y_train
 
-    def score(fit_ids: pd.Index, score_ids: pd.Index) -> pd.Series:
-        return _fit_score(
-            family, x.loc[fit_ids], y.loc[fit_ids], x.loc[score_ids], params, ctx.seed
-        )
+    def score(i: int) -> pd.Series:
+        x_fit, x_val = ctx.fold(i, tiers)
+        return _fit_score(family, x_fit, y.loc[x_fit.index], x_val, params, ctx.seed)
 
     with mlflow.start_run(run_name=f"{family}_{tiers}_trial_{number}", nested=True):
         mlflow.set_tags({**ctx.tags, "leaky": str(is_leaky(tiers)).lower()})
@@ -281,6 +331,13 @@ def run_experiments(
     # Checked before any MLflow run is created, so a too-large budget leaves no partial matrix.
     if n_trials > len(IFOREST_GRID):
         raise ValueError(f"n_trials={n_trials} exceeds the {len(IFOREST_GRID)}-config iforest grid")
+    # Checked before any reference is fitted or any run created: a shared entry would sit in
+    # both CV selection and the frozen evaluation.
+    shared = sorted(set(train_lines["posting_id"]) & set(holdout_lines["posting_id"]))
+    if shared:
+        raise ValueError(
+            f"train and holdout overlap on {len(shared)} posting_id(s), first 5: {shared[:5]}"
+        )
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     ctx = _Context(train_lines, holdout_lines, seed)
     mlflow.set_experiment(EXPERIMENT_NAME)
