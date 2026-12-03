@@ -5,6 +5,8 @@ the fitted estimator and, for the isolation forest, the min-max bounds used to m
 scores to [0, 1]. Consumers only call ``predict``.
 """
 
+import re
+
 import mlflow.pyfunc
 import numpy as np
 import pandas as pd
@@ -32,6 +34,8 @@ def _check_tiers(tiers: str) -> None:
 
 DATE_COLUMNS = ("posting_date", "document_date", "entered_date")
 CD_FLAGS = frozenset({"D", "C"})
+MAX_ACCOUNT = 10**12
+ACCOUNT_PATTERN = re.compile(r"[0-9]+")
 
 
 def _bad(column: str, problem: str) -> ValueError:
@@ -52,9 +56,16 @@ def _dates(column: str, values: pd.Series) -> pd.Series:
     return parsed
 
 
-def _numbers(column: str, values: pd.Series) -> pd.Series:
-    if pd.api.types.is_bool_dtype(values):
+def _reject_booleans(column: str, values: pd.Series) -> None:
+    """Booleans are rejected by dtype and by value (a ``True`` in an object column is not 1)."""
+    if pd.api.types.is_bool_dtype(values) or (
+        values.dtype == object and values.map(lambda v: isinstance(v, bool | np.bool_)).any()
+    ):
         raise _bad(column, "expected numbers, got booleans")
+
+
+def _numbers(column: str, values: pd.Series) -> pd.Series:
+    _reject_booleans(column, values)
     try:
         parsed = pd.to_numeric(values, errors="raise")
     except (ValueError, TypeError) as exc:
@@ -65,12 +76,47 @@ def _numbers(column: str, values: pd.Series) -> pd.Series:
     return parsed
 
 
+def _account(value) -> int:
+    """One account number, parsed without loss: no detour through float for strings.
+
+    Booleans are rejected beforehand by ``_reject_booleans``.
+    """
+    if isinstance(value, int | np.integer):
+        number = int(value)
+    elif isinstance(value, float | np.floating):
+        if not (np.isfinite(value) and float(value).is_integer() and abs(value) < 2**53):
+            raise ValueError(f"expected an integer account number, got {value!r}")
+        number = int(value)
+    elif isinstance(value, str) and ACCOUNT_PATTERN.fullmatch(value):
+        number = int(value)
+    else:
+        raise ValueError(f"expected an integer account number, got {value!r}")
+    if not 0 < number < MAX_ACCOUNT:
+        raise ValueError(f"expected an account number in (0, {MAX_ACCOUNT}), got {number}")
+    return number
+
+
+def _accounts(values: pd.Series) -> pd.Series:
+    _reject_booleans("gl_account", values)
+    if pd.api.types.is_integer_dtype(values) and not pd.api.types.is_bool_dtype(values):
+        numbers = values.astype("int64")
+        if not ((numbers > 0) & (numbers < MAX_ACCOUNT)).all():
+            raise _bad("gl_account", f"expected account numbers in (0, {MAX_ACCOUNT})")
+        return numbers
+    try:
+        return pd.Series([_account(v) for v in values], index=values.index, dtype="int64")
+    except ValueError as exc:
+        raise _bad("gl_account", str(exc)) from exc
+
+
 def coerce_lines(lines: pd.DataFrame) -> pd.DataFrame:
     """The ``TRAINING_COLUMNS`` of ``lines`` with the types the features were trained on.
 
-    Dates accept datetimes or ISO 8601 strings and must be timezone-naive; ``gl_account`` must be
-    integer-like (an integer string such as "1000" is coerced); ``amount`` and ``tax_rate`` must
-    be finite numbers (numeric strings are coerced); ``cd_flag`` must be "D" or "C". Other
+    Dates accept datetimes or ISO 8601 strings and must be timezone-naive. ``gl_account`` must be
+    an integer in (0, 10**12): integers, integral floats below 2**53 and digit strings such as
+    "1000" are accepted, strings are parsed exactly (never through float). ``amount`` and
+    ``tax_rate`` must be finite numbers (numeric strings are coerced). Booleans are rejected in
+    every numeric column, by dtype or by value. ``cd_flag`` must be "D" or "C". Other
     columns are ignored. Every error is a ``ValueError`` naming its column. This is the scoring
     input contract only; ledger validation for training data is ``validate_ledger`` (Task 1b).
     """
@@ -80,10 +126,7 @@ def coerce_lines(lines: pd.DataFrame) -> pd.DataFrame:
     out = lines[list(TRAINING_COLUMNS)].copy()
     for column in DATE_COLUMNS:
         out[column] = _dates(column, out[column])
-    account = _numbers("gl_account", out["gl_account"])
-    if not (account == np.round(account)).all():
-        raise _bad("gl_account", "expected integer account numbers")
-    out["gl_account"] = account.astype("int64")
+    out["gl_account"] = _accounts(out["gl_account"])
     for column in ("amount", "tax_rate"):
         out[column] = _numbers(column, out[column])
     if not out["cd_flag"].isin(CD_FLAGS).all():
