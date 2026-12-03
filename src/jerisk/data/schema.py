@@ -122,6 +122,17 @@ def _required(mode: str) -> tuple[str, ...]:
     raise ValueError(f"unknown validation mode: {mode!r}")
 
 
+def _is_integer_like(value) -> bool:
+    """An integer, or a float with no fractional part; never a bool or a string."""
+    if isinstance(value, (bool, np.bool_)):
+        return False
+    if isinstance(value, (int, np.integer)):
+        return True
+    return (
+        isinstance(value, (float, np.floating)) and bool(np.isfinite(value)) and value == int(value)
+    )
+
+
 def validate_ledger(
     df: pd.DataFrame, mode: Literal["full", "training", "serving"] = "full"
 ) -> None:
@@ -154,6 +165,11 @@ def validate_ledger(
             missing |= df[col].astype("string").str.strip() == ""
         if missing.any():
             raise DataValidationError("value_missing", f"column {col}: missing value(s)")
+
+    if not df["gl_account"].map(_is_integer_like).all():
+        raise DataValidationError(
+            "value_type_invalid", "column gl_account: values must be integers"
+        )
 
     amount = df["amount"]
     if not pd.api.types.is_numeric_dtype(amount) or pd.api.types.is_bool_dtype(amount):
@@ -291,7 +307,7 @@ def ledger_alerts(df: pd.DataFrame) -> pd.DataFrame:
     ``KNOWN_USERS``), ``text_missing`` (empty or blank ``text`` on any line),
     ``entered_after_year_end`` (entered in a later calendar year than the posting date),
     ``account_unknown`` (account outside ``CHART_OF_ACCOUNTS``, AS 2401.61: unrelated, unusual
-    or seldom-used accounts), ``line_duplicate`` (lines identical in every column; DIB has no
+    or seldom-used accounts), ``line_duplicate`` (lines identical in every ledger field, extra columns ignored; DIB has no
     line ID, so identical lines can be genuine postings, but duplicates are a red flag).
     Never raises on validated input; a frame missing a column it needs raises
     ``DataValidationError`` (``column_missing``).
@@ -314,7 +330,9 @@ def ledger_alerts(df: pd.DataFrame) -> pd.DataFrame:
     posting_year = pd.to_datetime(df["posting_date"], errors="coerce").dt.year
     add(entered_year > posting_year, "entered_after_year_end")
     add(~df["gl_account"].isin(list(CHART_OF_ACCOUNTS)), "account_unknown")
-    add(df.duplicated(keep=False), "line_duplicate")
+    # A line is defined by the ledger fields only; extra metadata columns never count.
+    line_fields = [c for c in REQUIRED_COLUMNS if c in df.columns]
+    add(df.duplicated(subset=line_fields, keep=False), "line_duplicate")
 
     return pd.concat(found, ignore_index=True)[list(_ALERT_COLUMNS)]
 

@@ -24,7 +24,7 @@ A journal entry is all the lines that share one `posting_id`. Each line is a deb
 | `document_date` | Date on the source document | datetime | not after `posting_date` |
 | `posting_date` | Date the entry is booked | datetime | in 2023 or 2024 |
 | `entered_date` | Timestamp the entry was keyed | datetime | date part not before `document_date` |
-| `gl_account` | Account number | integer | any; outside `CHART_OF_ACCOUNTS` raises an alert |
+| `gl_account` | Account number | integer | an integer (or a float with no fractional part); a string, a boolean or `9999.5` is rejected as `value_type_invalid`. A well-formed integer outside `CHART_OF_ACCOUNTS` raises an alert |
 | `gl_account_name` | Account name | string | for a known account, must match `CHART_OF_ACCOUNTS` (full mode) |
 | `amount` | Line amount, always positive; the side is in `cd_flag` | float | 0.01 to 10,000,000, at most 2 decimals |
 | `cd_flag` | Debit or credit | string | `D` or `C` |
@@ -66,7 +66,7 @@ Every rejection raises `DataValidationError` with a stable `code` attribute and 
 | `date_incoherent` | `posting_date` in 2023-2024; `document_date` at most `posting_date`; date of `entered_date` at least `document_date` | The project's admission policy: a date outside the period or before the document is treated as a malformed record. These inequalities are the owner's rule; ISA 240 (Revised) 49(b) asks for evidence about completeness of the population and does not prescribe them. |
 | `tax_rate_invalid` | `tax_rate` within [0, 1] | A rate is a proportion. An interval, not a closed list, so a new legitimate rate is not rejected. |
 | `flag_invalid` | JET columns inside their observed domains (full mode) | Malformed JET inputs must not reach the diagnostic experiments. |
-| `value_type_invalid` | `posting_id` and `ref_id` are strings (full mode) | An integer identifier would be treated as a different key from its string form. |
+| `value_type_invalid` | `gl_account` is an integer, in every mode; `posting_id` and `ref_id` are strings (full mode) | An integer identifier would be treated as a different key from its string form, and a malformed account is not an unfamiliar account: only a well-formed integer reaches the `account_unknown` alert. |
 | `label_invalid` | `label` in {0, 1}, `marking` in 0..8 | Malformed target. |
 | `label_marking_mismatch` | Per line, `label` is 1 exactly when `marking` > 0 | The two target columns must agree. |
 
@@ -80,7 +80,7 @@ Every rejection raises `DataValidationError` with a stable `code` attribute and 
 | `text_missing` | `text` empty or blank on any line | An entry without a description is a classic mark of end-of-period adjustments (AS 2401.61(c)). |
 | `entered_after_year_end` | `entered_date` year is later than the `posting_date` year | An entry keyed after year-end but dated inside the year is a late adjustment (JofA 2007: entries "made just immediately following a fiscal year-end"; ISA 240 Revised A144). On the full DIB this flags 336 entries. |
 | `account_unknown` | `gl_account` is outside `CHART_OF_ACCOUNTS` | AS 2401.61 lists entries "made to unrelated, unusual, or seldom-used accounts" as ones to examine. |
-| `line_duplicate` | Two lines identical in every column | DIB has no line ID, so identical lines can be genuine postings; duplicates are still a red flag to examine. No standard was found for this check; it is standard practice. |
+| `line_duplicate` | Two lines identical in every ledger field (the columns of the full schema that are present; extra metadata columns are ignored) | DIB has no line ID, so identical lines can be genuine postings; duplicates are still a red flag to examine. No standard was found for this check; it is standard practice. |
 
 `account_unknown` and `line_duplicate` moved from rejections to alerts on 2026-12-03, after Codex's review of PR #11, by decision of Zacharie. Before that they were rejection rules.
 

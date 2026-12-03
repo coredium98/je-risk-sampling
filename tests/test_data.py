@@ -694,3 +694,63 @@ def test_identifiers_must_be_strings_in_full_mode(column):
     ledger = _balanced("id_1", 10.0).astype({column: "object"})
     ledger[column] = [123, 123]
     _fails(ledger, "value_type_invalid", column)
+
+
+# --- Task 1b: Codex re-review of PR #11 -------------------------------------------------------
+
+
+def test_duplicate_alert_ignores_extra_metadata_columns():
+    serving = _balanced("md_1", 10.0)[list(TRAINING_COLUMNS)].copy()
+    serving["meta"] = [["a"], ["b"]]  # list-valued, unhashable, not a ledger field
+    validate_ledger(serving, mode="serving")
+    assert ledger_alerts(serving).empty
+
+
+def test_duplicate_alert_does_not_depend_on_extra_metadata_values():
+    ledger = _balanced("md_2", 10.0)
+    dup = pd.concat([ledger, ledger], ignore_index=True)
+    dup["meta"] = range(len(dup))  # lines differ only in metadata: still identical lines
+    assert _alert_codes(dup).to_dict("records") == [
+        {"posting_id": "md_2", "code": "line_duplicate"}
+    ]
+
+
+@pytest.mark.parametrize("bad", ["not-an-account", "1000", 9999.5, True])
+def test_malformed_account_identifier_is_rejected(bad):
+    ledger = _balanced("ga_1", 10.0).astype({"gl_account": "object"})
+    ledger.loc[0, "gl_account"] = bad
+    _fails(ledger, "value_type_invalid", "gl_account")
+
+
+@pytest.mark.parametrize("mode", ["training", "serving"])
+def test_malformed_account_identifier_is_rejected_in_every_mode(mode):
+    ledger = _balanced("ga_2", 10.0).astype({"gl_account": "object"})
+    ledger.loc[0, "gl_account"] = 9999.5
+    _fails(
+        ledger[list(TRAINING_COLUMNS) + ["label", "marking"]],
+        "value_type_invalid",
+        "gl_account",
+        mode=mode,
+    )
+
+
+def test_float_dtype_integral_accounts_are_accepted():
+    ledger = _balanced("ga_3", 10.0)
+    ledger["gl_account"] = ledger["gl_account"].astype("float64")
+    validate_ledger(ledger)
+
+
+def test_boolean_dtype_account_is_rejected():
+    ledger = _balanced("ga_4", 10.0)
+    ledger["gl_account"] = [True, False]
+    _fails(ledger, "value_type_invalid", "gl_account")
+
+
+def test_well_formed_unfamiliar_integer_account_stays_an_alert():
+    ledger = _balanced("ga_5", 10.0)
+    ledger.loc[0, "gl_account"] = 9999
+    ledger.loc[0, "gl_account_name"] = "Anything"
+    validate_ledger(ledger)
+    assert _alert_codes(ledger).to_dict("records") == [
+        {"posting_id": "ga_5", "code": "account_unknown"}
+    ]
