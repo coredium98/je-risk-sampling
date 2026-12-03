@@ -46,16 +46,28 @@ The screenshot above was taken from the per-fold reference rerun (the run record
 
 ## 2026-12-03 — Task 4b registry and promotion (full DIB)
 
-Command: `MLFLOW_TRACKING_URI=sqlite:///mlruns-local/mlflow.db python -m jerisk.training.flow --register --n-trials 20`. This ran `training_flow`, a Prefect 3 flow (prefect 3.9.6, temporary local server), on the full data with seed 42 and the same splits as Task 4a: 40,851 training entries, 10,213 holdout entries, K = 102. Local MLflow under `mlruns-local/` (not committed). It used a fresh local tracking store, so the run re-ran the whole Task 4a matrix. Wall time 34 min 51 s on the same Mac (28% CPU; Task 4a took 10 min 42 s, so the machine was probably busy with other work).
+Command: `PREFECT_HOME=$PWD/.prefect-local MLFLOW_TRACKING_URI=sqlite:///mlruns-local/mlflow.db python -m jerisk.training.flow --register --n-trials 20`.
 
-- Selected and packaged: **lgbm_RT** (run `2b2ece10d6314ca19f40a31975b65d16`, tag `leaky=false`). Its `holdout_hash` tag matches Task 4a (`5332be7b…648f3e`).
-- Registered model `je-risk`, **version 1**, alias **`production`**.
-- Promoted: **yes**, reason **"first version"** (no `production` version existed, and 0.6078 beats the random baseline, 0.0083). Logged as run and model-version tags.
-- Holdout top-K hit rate of the packaged model, reloaded from the registry (`models:/je-risk@production`) and scored on the raw holdout lines: **0.6078** (0.6078431…). This equals Task 4a's lgbm_RT holdout value and the run's `holdout_topk_hit_rate` metric.
-- Reference bundle (`reference_bundle/` on the run):
+This ran `training_flow`, a Prefect 3 flow (prefect 3.9.6, temporary local server), on the full data with seed 42 and the same splits as Task 4a: 40,851 training entries, 10,213 holdout entries, K = 102.
+
+- The local MLflow store under `mlruns-local/` was deleted first, so the run re-ran the whole Task 4a matrix, including the per-fold reference statistics from PR #10.
+- `PREFECT_HOME` was project-local, so `~/.prefect` was not touched. There were no Prefect errors, unlike an earlier run on the shared home, which logged "database is locked".
+- Wall time 5 min 12 s on an Apple Silicon Mac (macOS, arm64).
+- The code was at commit `56535655a2d49ce96ed107837d57eaf1ef5d462c` (MLflow tag `git_commit`); the model also carries that `jerisk` source under `code/`.
+
+Results:
+
+- **Selected and packaged:** **lgbm_RT** (run `efd47406892044fa96d396e54b9669ea`, tag `leaky=false`, CV top-K hit rate 0.5976). The `holdout_hash` tag matches Task 4a (`5332be7b…648f3e`).
+- **Registry:** registered model `je-risk`, **version 1**, alias **`production`**.
+- **Promotion:** **yes**, code `first_version`, reason **"first version"**. No `production` version existed, and 0.6078 beats the random baseline (0.0083). Logged as run and model-version tags.
+- **Holdout top-K hit rate:** the packaged model was reloaded from the registry (`models:/je-risk@production`) and scored on the raw holdout lines. It gives **0.6078** (0.6078431…), equal to Task 4a's lgbm_RT holdout value and to the run's `holdout_topk_hit_rate`. The final refit uses the whole-training-part reference in both places, so the per-fold CV change does not affect it. Registration checks this parity for LightGBM. The reloaded model also scores string account numbers exactly like integers.
+- **Reference bundle** (`reference_bundle/` on the run):
   - MAD threshold **0.02156** (0.0215648…), calibrated on the clean entries of the calibration half of the holdout (300-entry windows, 200 draws, 99th percentile, seed 0);
   - first-digit profile of the training entry amounts, digits 1 to 9: 0.3506, 0.1968, 0.1643, 0.0603, 0.0326, 0.0365, 0.0874, 0.0199, 0.0516;
   - review budget 0.01 of the population;
   - reference features: 40,851 entries × 44 R and T features.
-- The promotion gate reuses the frozen holdout, which already gave the Task 4a final report. Promotion decisions are reported separately from the independent evaluation.
-- Test discipline: MLflow raises a warning on `import mlflow.pyfunc` that its own suppression misses when warnings are errors. On Zacharie's decision (2026-12-03), the pytest config now makes every warning an error and ignores only this one. Two subprocess sentinel tests check that the warning still exists and that the ignore is exactly enough to clear it. The `-W error` discipline moved from the command line into the config, so it now also applies in CI.
+
+Notes:
+
+- The promotion gate reuses the frozen holdout, which already gave the Task 4a final report. Promotion decisions are reported separately from the independent evaluation. The gate compares hit rates only when both runs carry the same `holdout_hash`.
+- MLflow raises a warning when `mlflow.pyfunc` is imported, and MLflow's own suppression of it does not work when warnings are errors. On Zacharie's decision (2026-12-03), the pytest config now makes every warning an error and ignores only this one. Two subprocess sentinel tests check that the warning still exists and that the ignore is exactly enough. The `-W error` discipline moved from the command line into the config, so it now also applies in CI.
