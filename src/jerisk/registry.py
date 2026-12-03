@@ -6,6 +6,7 @@ monitoring reads through ``load_reference_bundle`` only.
 """
 
 import json
+import subprocess
 import tempfile
 from dataclasses import dataclass
 from importlib.metadata import version as installed_version
@@ -15,6 +16,7 @@ import mlflow
 import numpy as np
 import pandas as pd
 
+import jerisk
 from jerisk.data.split import holdout_split
 from jerisk.evaluation.topk import production_k, topk_hit_rate
 from jerisk.features.build import build_entry_features, entry_amounts, entry_labels
@@ -27,9 +29,11 @@ MODEL_NAME = "model"
 BUNDLE_DIR = "reference_bundle"
 PRODUCTION_K_FRACTION = 0.01  # the budget of ``jerisk.evaluation.topk.production_k``
 GATE_METRIC = "holdout_topk_hit_rate"
+HOLDOUT_MISMATCH = "holdout mismatch"
+PACKAGE_DIR = Path(jerisk.__file__).resolve().parent
 
-# Runtime requirements of the pickled model. ``jerisk`` itself must be importable where the
-# model is loaded (the serving image installs it); it is not on PyPI, so it is not listed.
+# Runtime requirements of the pickled model. ``jerisk`` is not on PyPI and is not listed: its
+# source is bundled with the model through ``code_paths`` (see ``register_and_promote``).
 _RUNTIME_PACKAGES = ("mlflow", "numpy", "pandas", "scikit-learn", "lightgbm", "pyarrow")
 
 
@@ -100,12 +104,17 @@ def promote_if_better(candidate_metric: float, current_metric: float) -> bool:
 
 
 def promotion_decision(
-    candidate_metric: float, current_metric: float | None, random_rate: float
+    candidate_metric: float,
+    current_metric: float | None,
+    random_rate: float,
+    same_holdout: bool = True,
 ) -> tuple[bool, str]:
     """Promotion decision and its reason.
 
     Without a production version (``current_metric is None``) the candidate is the first version
     of record and is always promoted, flagged when it does not beat the random baseline.
+    Otherwise the two hit rates are compared only when both runs were scored on the same frozen
+    holdout (equal ``holdout_hash`` tags); if not, the candidate is not promoted.
 
     The frozen holdout is reused here by the gate: it already gave the final report of every run
     in Task 4a, and promotion decisions are reported separately from the independent evaluation.
@@ -114,6 +123,8 @@ def promotion_decision(
         if candidate_metric > random_rate:
             return True, "first version"
         return True, "first version; below random"
+    if not same_holdout:
+        return False, HOLDOUT_MISMATCH
     promoted = promote_if_better(candidate_metric, current_metric)
     sign = ">=" if promoted else "<"
     return promoted, f"candidate {candidate_metric:.4f} {sign} production {current_metric:.4f}"
@@ -132,6 +143,22 @@ def _production_version(client: mlflow.MlflowClient) -> str | None:
     return client.get_registered_model(REGISTERED_MODEL).aliases.get(PRODUCTION_ALIAS)
 
 
+def git_commit(directory: Path = PACKAGE_DIR) -> str:
+    """``git rev-parse HEAD`` in ``directory``, or "unknown" outside a git checkout."""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=directory,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    return result.stdout.strip() or "unknown"
+
+
 def register_and_promote(
     run_id: str,
     model: RiskModel,
@@ -142,28 +169,48 @@ def register_and_promote(
     """Log ``model`` and ``bundle`` on run ``run_id``, register it, and apply the gate.
 
     The gate compares ``holdout_topk_hit_rate`` as logged on the candidate's run and on the
-    current production version's run. Returns ``(version, promoted, reason)``; the reason and
-    decision are logged as run tags and model version tags.
+    current production version's run, and only when both runs carry the same ``holdout_hash``.
+    Returns ``(version, promoted, reason)``; the reason and decision are logged as run tags and
+    model version tags.
+
+    Train/serve code skew: the model is logged with ``code_paths`` holding a copy of the
+    ``jerisk`` package as it is at logging time (uncommitted changes included), and MLflow puts
+    that copy first on ``sys.path`` when the model is loaded, so scoring uses the feature code
+    the model was trained with. The run is tagged ``git_commit`` with the checkout's HEAD.
+    This does not pin third-party libraries beyond ``pip_requirements`` nor the Python version;
+    the SHA does not reflect uncommitted changes; and a process that already imported another
+    ``jerisk`` before loading the model may keep using it.
     """
     client = mlflow.MlflowClient()
+    candidate_run = client.get_run(run_id).data
+    candidate_metric = candidate_run.metrics[GATE_METRIC]
+    current_metric, same_holdout = None, True
+    current = _production_version(client)
+    if current is not None:
+        current_run = client.get_run(client.get_model_version(REGISTERED_MODEL, current).run_id)
+        current_metric = current_run.data.metrics[GATE_METRIC]
+        same_holdout = candidate_run.tags.get("holdout_hash") == current_run.data.tags.get(
+            "holdout_hash"
+        )
+    promoted, reason = promotion_decision(
+        candidate_metric, current_metric, random_rate, same_holdout
+    )
+
     requirements = [f"{p}=={installed_version(p)}" for p in _RUNTIME_PACKAGES]
     with mlflow.start_run(run_id=run_id):
+        mlflow.set_tag("git_commit", git_commit())
         info = mlflow.pyfunc.log_model(
-            name=MODEL_NAME, python_model=model, pip_requirements=requirements
+            name=MODEL_NAME,
+            python_model=model,
+            pip_requirements=requirements,
+            code_paths=[str(PACKAGE_DIR)],
         )
         with tempfile.TemporaryDirectory() as tmp:
             _write_bundle(bundle, Path(tmp))
             mlflow.log_artifacts(tmp, artifact_path=BUNDLE_DIR)
         mlflow.log_metric("packaged_holdout_topk_hit_rate", _holdout_hit_rate(model, holdout_lines))
 
-    current = _production_version(client)
     version = mlflow.register_model(info.model_uri, REGISTERED_MODEL).version
-    candidate_metric = client.get_run(run_id).data.metrics[GATE_METRIC]
-    current_metric = None
-    if current is not None:
-        current_run = client.get_model_version(REGISTERED_MODEL, current).run_id
-        current_metric = client.get_run(current_run).data.metrics[GATE_METRIC]
-    promoted, reason = promotion_decision(candidate_metric, current_metric, random_rate)
     if promoted:
         client.set_registered_model_alias(REGISTERED_MODEL, PRODUCTION_ALIAS, version)
     tags = {"promoted": str(promoted).lower(), "promotion_reason": reason}
