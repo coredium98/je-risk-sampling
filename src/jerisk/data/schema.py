@@ -1,7 +1,12 @@
-"""Column contract of the DIB General Ledger dataset.
+"""Data contract of the DIB General Ledger dataset: columns, chart of accounts, validation.
 
-Validation rules are added in Task 1b.
+Rules and rationale: docs/data-contract.md.
 """
+
+from typing import Literal
+
+import numpy as np
+import pandas as pd
 
 REQUIRED_COLUMNS: tuple[str, ...] = (
     "posting_id",
@@ -37,3 +42,238 @@ TRAINING_COLUMNS: tuple[str, ...] = (
     "user",
     "text",
 )
+
+CHART_OF_ACCOUNTS: dict[int, str] = {
+    980: "Prepaid expenses",
+    1000: "Cash-in-hand",
+    1100: "Bank (Postbank)",
+    1200: "Bank",
+    1400: "Trade receivables",
+    1576: "Deductible input tax, 19%",
+    1600: "Trade payables",
+    1700: "Other liabilities",
+    1776: "VAT, 19%",
+    2020: "Prior-period expenses",
+    3400: "Cost of merchandise, 19% input tax",
+    4100: "Wages and salaries",
+    4120: "Salaries",
+    4130: "Statutory social security expenses",
+    4210: "Rent immovable property",
+    4240: "Gas, electricity, water",
+    4250: "Cleaning",
+    4260: "Maintenance of operating premises",
+    4360: "Insurance premiums",
+    4580: "Other vehicle costs",
+    4600: "Advertising expenses",
+    4710: "Packaging materials",
+    4930: "Office supplies",
+    4950: "Legal and consulting expenses",
+    8400: "Revenue, 19%",
+}
+
+KNOWN_USERS: frozenset[str] = frozenset({"Alice", "Bob", "Charlie", "David", "Fred", "Max"})
+
+FISCAL_YEARS: tuple[int, ...] = (2023, 2024)
+MAX_AMOUNT_CENTS = 10_000_000 * 100
+MARKING_MAX = 8
+
+# Columns checked for missing values besides the mode's required set: none. ``text`` is the one
+# required column allowed to be empty (an empty description is an alert, not a rejection).
+_NULLABLE_COLUMNS = frozenset({"text"})
+_DATE_COLUMNS = ("document_date", "posting_date", "entered_date")
+
+
+class DataValidationError(ValueError):
+    """A ledger breaks the data contract. ``code`` is a stable identifier, set at the raise site."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _ids(values, limit: int = 5) -> str:
+    unique = list(dict.fromkeys(str(v) for v in values))
+    suffix = f" (+{len(unique) - limit} more)" if len(unique) > limit else ""
+    return ", ".join(unique[:limit]) + suffix
+
+
+def _required(mode: str) -> tuple[str, ...]:
+    if mode == "full":
+        return REQUIRED_COLUMNS
+    if mode == "training":
+        return (*TRAINING_COLUMNS, "label", "marking")
+    raise ValueError(f"unknown validation mode: {mode!r}")
+
+
+def _cents(amount: pd.Series) -> pd.Series:
+    return (amount * 100).round().astype("int64")
+
+
+def validate_ledger(df: pd.DataFrame, mode: Literal["full", "training"] = "full") -> None:
+    """Raise ``DataValidationError`` if ``df`` is malformed; return None otherwise.
+
+    Validation rejects badly formed data, never suspicious data: fraud indicators are reported
+    by ``ledger_alerts`` instead. ``mode="full"`` needs every column of ``REQUIRED_COLUMNS``;
+    ``mode="training"`` needs ``TRAINING_COLUMNS`` plus ``label`` and ``marking``, and also
+    checks that the whole extract balances.
+    """
+    required = _required(mode)
+
+    missing_cols = [c for c in required if c not in df.columns]
+    if missing_cols:
+        raise DataValidationError(
+            "column_missing", f"missing required column(s): {', '.join(missing_cols)}"
+        )
+
+    for col in required:
+        if col in _NULLABLE_COLUMNS:
+            continue
+        if df[col].isna().any():
+            raise DataValidationError("value_missing", f"column {col}: missing value(s)")
+
+    amount = df["amount"]
+    if not pd.api.types.is_numeric_dtype(amount) or pd.api.types.is_bool_dtype(amount):
+        raise DataValidationError("amount_invalid", "column amount: must be numeric")
+    scaled = amount * 100
+    cents = scaled.round()
+    off_grid = (scaled - cents).abs() > 1e-6
+    out_of_range = (cents < 1) | (cents > MAX_AMOUNT_CENTS)
+    bad = off_grid | out_of_range | ~np.isfinite(amount)
+    if bad.any():
+        raise DataValidationError(
+            "amount_invalid",
+            "column amount: must be between 0.01 and 10,000,000 with at most 2 decimals "
+            f"(entries: {_ids(df.loc[bad, 'posting_id'])})",
+        )
+    cents = cents.astype("int64")
+
+    flags = df["cd_flag"]
+    bad = ~flags.isin(["D", "C"])
+    if bad.any():
+        raise DataValidationError(
+            "cd_flag_invalid",
+            f"column cd_flag: only 'D' or 'C' allowed (entries: {_ids(df.loc[bad, 'posting_id'])})",
+        )
+
+    sides = pd.crosstab(df["posting_id"], flags)
+    one_sided = sides[(sides.get("D", 0) == 0) | (sides.get("C", 0) == 0)].index
+    if len(one_sided):
+        raise DataValidationError(
+            "entry_one_sided",
+            f"entry without both a debit and a credit line: {_ids(one_sided)}",
+        )
+
+    signed = cents.where(flags == "D", -cents)
+    per_entry = signed.groupby(df["posting_id"]).sum()
+    unbalanced = per_entry[per_entry.abs() > 1].index
+    if len(unbalanced):
+        raise DataValidationError(
+            "entry_unbalanced",
+            f"entry debits differ from credits by more than 0.01: {_ids(unbalanced)}",
+        )
+
+    if mode == "training" and abs(int(signed.sum())) > 1:
+        raise DataValidationError(
+            "extract_unbalanced",
+            "extract: total debits differ from total credits by more than 0.01",
+        )
+
+    unknown = ~df["gl_account"].isin(list(CHART_OF_ACCOUNTS))
+    if unknown.any():
+        raise DataValidationError(
+            "account_unknown",
+            f"column gl_account: not in the chart of accounts: {_ids(df.loc[unknown, 'gl_account'])}",
+        )
+    if mode == "full":
+        expected = df["gl_account"].map(CHART_OF_ACCOUNTS)
+        wrong = df["gl_account_name"] != expected
+        if wrong.any():
+            raise DataValidationError(
+                "account_unknown",
+                "column gl_account_name: does not match the chart of accounts "
+                f"(accounts: {_ids(df.loc[wrong, 'gl_account'])})",
+            )
+
+    if df.duplicated().any():
+        raise DataValidationError("line_duplicate", "exact duplicate line(s) in the ledger")
+
+    _validate_dates(df)
+
+    tax = df["tax_rate"]
+    if not pd.api.types.is_numeric_dtype(tax) or ((tax < 0) | (tax > 1)).any():
+        raise DataValidationError("tax_rate_invalid", "column tax_rate: must be within [0, 1]")
+
+    label, marking = df["label"], df["marking"]
+    if not label.isin([0, 1]).all():
+        raise DataValidationError("label_invalid", "column label: only 0 or 1 allowed")
+    if not marking.isin(range(MARKING_MAX + 1)).all():
+        raise DataValidationError(
+            "label_invalid", f"column marking: only 0 to {MARKING_MAX} allowed"
+        )
+    mismatch = (label == 1) != (marking > 0)
+    if mismatch.any():
+        raise DataValidationError(
+            "label_marking_mismatch",
+            "label must be 1 exactly when marking > 0 "
+            f"(entries: {_ids(df.loc[mismatch, 'posting_id'])})",
+        )
+
+
+def _validate_dates(df: pd.DataFrame) -> None:
+    for col in _DATE_COLUMNS:
+        if not pd.api.types.is_datetime64_any_dtype(df[col]):
+            raise DataValidationError("date_incoherent", f"column {col}: must be a datetime")
+    posting, document, entered = df["posting_date"], df["document_date"], df["entered_date"]
+    out_of_year = ~posting.dt.year.isin(FISCAL_YEARS)
+    if out_of_year.any():
+        raise DataValidationError(
+            "date_incoherent",
+            f"column posting_date: outside fiscal years {FISCAL_YEARS[0]}-{FISCAL_YEARS[-1]} "
+            f"(entries: {_ids(df.loc[out_of_year, 'posting_id'])})",
+        )
+    bad = document > posting
+    if bad.any():
+        raise DataValidationError(
+            "date_incoherent",
+            "column document_date: after posting_date "
+            f"(entries: {_ids(df.loc[bad, 'posting_id'])})",
+        )
+    bad = entered.dt.normalize() < document
+    if bad.any():
+        raise DataValidationError(
+            "date_incoherent",
+            "column entered_date: before document_date "
+            f"(entries: {_ids(df.loc[bad, 'posting_id'])})",
+        )
+
+
+def ledger_alerts(df: pd.DataFrame) -> pd.DataFrame:
+    """Fraud indicators to examine, one row per (entry, alert); never raises, never rejects.
+
+    These are indicators the auditor wants to look at (PCAOB AS 2401.61; ISA 240 Revised A144),
+    so the entries are kept and flagged instead of rejected: dropping them would remove exactly
+    the entries a journal entry test exists to find. Codes: ``user_unknown`` (user outside
+    ``KNOWN_USERS``), ``text_missing`` (empty or blank ``text`` on any line),
+    ``entered_after_year_end`` (entered in a later calendar year than the posting date).
+    Columns that are absent produce no alert for that code.
+    """
+    found: list[pd.DataFrame] = []
+
+    def add(mask: pd.Series, code: str) -> None:
+        ids = df.loc[mask, "posting_id"].drop_duplicates()
+        found.append(pd.DataFrame({"posting_id": ids, "code": code}))
+
+    if "user" in df:
+        add(~df["user"].isin(KNOWN_USERS), "user_unknown")
+    if "text" in df:
+        add(df["text"].isna() | (df["text"].astype("string").str.strip() == ""), "text_missing")
+    if "entered_date" in df and "posting_date" in df:
+        entered_year = pd.to_datetime(df["entered_date"], errors="coerce").dt.year
+        posting_year = pd.to_datetime(df["posting_date"], errors="coerce").dt.year
+        add(entered_year > posting_year, "entered_after_year_end")
+
+    out = pd.concat(found, ignore_index=True) if found else pd.DataFrame(columns=_ALERT_COLUMNS)
+    return out[list(_ALERT_COLUMNS)].reset_index(drop=True)
+
+
+_ALERT_COLUMNS = ("posting_id", "code")

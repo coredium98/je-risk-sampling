@@ -10,8 +10,16 @@ import pandas as pd
 import pytest
 
 from jerisk.data import download
-from jerisk.data.download import fetch_dib
-from jerisk.data.schema import REQUIRED_COLUMNS, TRAINING_COLUMNS
+from jerisk.data.download import fetch_dib, load_ledger
+from jerisk.data.schema import (
+    CHART_OF_ACCOUNTS,
+    KNOWN_USERS,
+    REQUIRED_COLUMNS,
+    TRAINING_COLUMNS,
+    DataValidationError,
+    ledger_alerts,
+    validate_ledger,
+)
 from jerisk.data.split import holdout_split, split_by_year
 
 
@@ -224,3 +232,288 @@ def test_split_mixed_year_entry_stays_whole_on_first_line_year():
     a, b = split_by_year(df)
     assert list(a.posting_id) == ["m_1", "m_1"]
     assert list(b.posting_id) == ["n_1"]
+
+
+# --- Task 1b: data contract (validate_ledger / ledger_alerts) -------------------------------
+
+DIB_CACHE = Path.home() / ".cache" / "jerisk" / "journal_entries_4203.csv"
+
+
+@pytest.fixture
+def small(sample_ledger) -> pd.DataFrame:
+    """Rows of the first three entries of the fixture: valid, and small enough to mutate."""
+    ids = sample_ledger["posting_id"].drop_duplicates().iloc[:3]
+    return sample_ledger[sample_ledger["posting_id"].isin(ids)].copy().reset_index(drop=True)
+
+
+def _fails(df, code, match, mode="full"):
+    with pytest.raises(DataValidationError, match=match) as exc:
+        validate_ledger(df, mode=mode)
+    assert exc.value.code == code
+    return exc.value
+
+
+def test_valid_ledger_passes(sample_ledger):
+    validate_ledger(sample_ledger)
+
+
+def test_missing_column_fails(sample_ledger):
+    with pytest.raises(DataValidationError, match="gl_account"):
+        validate_ledger(sample_ledger.drop(columns=["gl_account"]))
+
+
+def test_missing_label_fails(sample_ledger):
+    with pytest.raises(DataValidationError, match="label"):
+        validate_ledger(sample_ledger.drop(columns=["label"]))
+
+
+def test_error_is_a_value_error_with_a_code(small):
+    err = _fails(small.drop(columns=["gl_account"]), "column_missing", "gl_account")
+    assert isinstance(err, ValueError)
+
+
+def test_missing_value_fails(small):
+    small = small.astype({"user": "object"})
+    small.loc[0, "user"] = None
+    _fails(small, "value_missing", "user")
+
+
+def test_missing_value_in_numeric_column_fails(small):
+    small.loc[0, "tax_rate"] = float("nan")
+    _fails(small, "value_missing", "tax_rate")
+
+
+def test_missing_text_is_not_a_rejection(small):
+    small = small.astype({"text": "object"})
+    small.loc[0, "text"] = None
+    validate_ledger(small)
+
+
+@pytest.mark.parametrize("bad", [0.0, -5.0, 0.005, 10_000_000.01, 12.345])
+def test_amount_out_of_contract_fails(small, bad):
+    small.loc[0, "amount"] = bad
+    _fails(small, "amount_invalid", "amount")
+
+
+def test_amount_at_bounds_is_accepted():
+    ledger = pd.concat(
+        [
+            _balanced("b_1", 0.01),
+            _balanced("b_2", 10_000_000.0),
+        ],
+        ignore_index=True,
+    )
+    validate_ledger(ledger)
+
+
+def _balanced(posting_id, amount):
+    """Two-line balanced entry on valid accounts, full 19 columns."""
+    rows = pd.DataFrame(
+        {
+            "posting_id": pd.array([posting_id] * 2, dtype="string"),
+            "document_date": pd.to_datetime(["2023-05-02"] * 2),
+            "posting_date": pd.to_datetime(["2023-05-02"] * 2),
+            "entered_date": pd.to_datetime(["2023-05-03 10:00:00"] * 2),
+            "gl_account": [3400, 1600],
+            "gl_account_name": [
+                CHART_OF_ACCOUNTS[3400],
+                CHART_OF_ACCOUNTS[1600],
+            ],
+            "amount": [amount, amount],
+            "cd_flag": ["D", "C"],
+            "user": ["Alice", "Alice"],
+            "tax_rate": [0.0, 0.0],
+            "ref_id": ["0", "0"],
+            "text": ["Rake", "Rake"],
+            "promptly": [0, 0],
+            "weekend": [0, 0],
+            "nwh": [0, 0],
+            "label": [0, 0],
+            "marking": [0, 0],
+            "top_n": [0, 0],
+            "high_cash": [0, 0],
+        }
+    )
+    return rows
+
+
+def test_cd_flag_other_than_d_or_c_fails(small):
+    small.loc[0, "cd_flag"] = "X"
+    _fails(small, "cd_flag_invalid", "cd_flag")
+
+
+def test_entry_with_only_debits_fails():
+    ledger = _balanced("o_1", 50.0)
+    ledger["cd_flag"] = "D"
+    _fails(ledger, "entry_one_sided", "o_1")
+
+
+def test_unbalanced_entry_fails():
+    ledger = _balanced("u_1", 50.0)
+    ledger.loc[1, "amount"] = 50.02
+    _fails(ledger, "entry_unbalanced", "u_1")
+
+
+def test_entry_off_by_one_cent_is_tolerated():
+    ledger = _balanced("t_1", 50.0)
+    ledger.loc[1, "amount"] = 50.01
+    validate_ledger(ledger)
+
+
+def _three_entries_each_one_cent_off():
+    parts = []
+    for i in range(3):
+        e = _balanced(f"e_{i}", 100.0)
+        e.loc[0, "amount"] = 100.01
+        parts.append(e)
+    return pd.concat(parts, ignore_index=True)
+
+
+def test_extract_unbalanced_fails_in_training_mode_only():
+    ledger = _three_entries_each_one_cent_off()
+    validate_ledger(ledger, mode="full")
+    _fails(ledger, "extract_unbalanced", "extract", mode="training")
+
+
+def test_unknown_account_fails():
+    ledger = _balanced("a_1", 10.0)
+    ledger.loc[0, "gl_account"] = 9999
+    _fails(ledger, "account_unknown", "9999")
+
+
+def test_account_name_must_match_chart_in_full_mode():
+    ledger = _balanced("n_1", 10.0)
+    ledger.loc[0, "gl_account_name"] = "Something else"
+    _fails(ledger, "account_unknown", "gl_account_name")
+
+
+def test_chart_of_accounts_matches_dib_shape():
+    assert len(CHART_OF_ACCOUNTS) == 25
+    assert CHART_OF_ACCOUNTS[1600] == "Trade payables"
+
+
+def test_exact_duplicate_line_fails():
+    ledger = _balanced("d_1", 10.0)
+    dup = pd.concat([ledger, ledger.iloc[[0, 1]]], ignore_index=True)
+    # two extra identical lines keep the entry balanced, so only the duplicate rule fires
+    _fails(dup, "line_duplicate", "duplicate")
+
+
+@pytest.mark.parametrize(
+    "column,value",
+    [
+        ("posting_date", "2022-12-31"),
+        ("posting_date", "2025-01-01"),
+        ("document_date", "2023-05-03"),
+        ("entered_date", "2023-05-01 23:59:59"),
+    ],
+)
+def test_incoherent_dates_fail(column, value):
+    ledger = _balanced("dt_1", 10.0)
+    ledger[column] = pd.to_datetime(value)
+    _fails(ledger, "date_incoherent", column)
+
+
+def test_entered_same_day_as_document_is_accepted():
+    ledger = _balanced("dt_2", 10.0)
+    ledger["entered_date"] = pd.to_datetime("2023-05-02 00:00:00")
+    validate_ledger(ledger)
+
+
+@pytest.mark.parametrize("bad", [-0.01, 1.01])
+def test_tax_rate_outside_unit_interval_fails(bad):
+    ledger = _balanced("tx_1", 10.0)
+    ledger.loc[0, "tax_rate"] = bad
+    _fails(ledger, "tax_rate_invalid", "tax_rate")
+
+
+@pytest.mark.parametrize("column,bad", [("label", 2), ("label", -1), ("marking", 9)])
+def test_label_or_marking_out_of_range_fails(column, bad):
+    ledger = _balanced("l_1", 10.0)
+    ledger.loc[0, column] = bad
+    _fails(ledger, "label_invalid", column)
+
+
+@pytest.mark.parametrize("label,marking", [(1, 0), (0, 3)])
+def test_label_marking_mismatch_fails(label, marking):
+    ledger = _balanced("m_1", 10.0)
+    ledger.loc[0, "label"] = label
+    ledger.loc[0, "marking"] = marking
+    _fails(ledger, "label_marking_mismatch", "marking")
+
+
+def test_training_mode_accepts_training_columns_plus_label_marking(sample_ledger):
+    cols = [*TRAINING_COLUMNS, "label", "marking"]
+    validate_ledger(sample_ledger[cols], mode="training")
+
+
+def test_training_mode_still_requires_label(sample_ledger):
+    cols = list(TRAINING_COLUMNS)
+    with pytest.raises(DataValidationError, match="label") as exc:
+        validate_ledger(sample_ledger[cols], mode="training")
+    assert exc.value.code == "column_missing"
+
+
+def test_full_mode_requires_columns_training_does_not(sample_ledger):
+    cols = [*TRAINING_COLUMNS, "label", "marking"]
+    with pytest.raises(DataValidationError, match="gl_account_name"):
+        validate_ledger(sample_ledger[cols], mode="full")
+
+
+def _alert_codes(df):
+    alerts = ledger_alerts(df)
+    assert list(alerts.columns) == ["posting_id", "code"]
+    return alerts
+
+
+def test_clean_ledger_has_no_alert():
+    assert _alert_codes(_balanced("c_1", 10.0)).empty
+
+
+def test_user_unknown_alert_keeps_the_entry():
+    ledger = _balanced("uu_1", 10.0)
+    ledger["user"] = "Mallory"
+    validate_ledger(ledger)  # alerts never reject
+    alerts = _alert_codes(ledger)
+    assert alerts.to_dict("records") == [{"posting_id": "uu_1", "code": "user_unknown"}]
+    assert "Mallory" not in KNOWN_USERS and len(KNOWN_USERS) == 6
+
+
+@pytest.mark.parametrize("blank", [None, "", "   "])
+def test_text_missing_alert(blank):
+    ledger = _balanced("tm_1", 10.0).astype({"text": "object"})
+    ledger.loc[1, "text"] = blank
+    validate_ledger(ledger)
+    alerts = _alert_codes(ledger)
+    assert alerts.to_dict("records") == [{"posting_id": "tm_1", "code": "text_missing"}]
+
+
+def test_entered_after_year_end_alert():
+    ledger = _balanced("ey_1", 10.0)
+    ledger["entered_date"] = pd.to_datetime("2024-01-15 09:00:00")
+    validate_ledger(ledger)
+    alerts = _alert_codes(ledger)
+    assert alerts.to_dict("records") == [{"posting_id": "ey_1", "code": "entered_after_year_end"}]
+
+
+def test_alerts_are_one_row_per_entry_and_code():
+    ledger = _balanced("mm_1", 10.0).astype({"text": "object"})
+    ledger["user"] = "Mallory"
+    ledger["text"] = ""
+    alerts = _alert_codes(ledger)
+    assert sorted(alerts["code"]) == ["text_missing", "user_unknown"]
+    assert (alerts["posting_id"] == "mm_1").all()
+
+
+def test_alerts_do_not_raise_on_a_malformed_frame(small):
+    small = small.astype({"text": "object"})
+    small.loc[0, "text"] = None
+    ledger_alerts(small)
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not DIB_CACHE.exists(), reason="DIB file not cached")
+def test_full_dib_passes_validation():
+    ledger = load_ledger(DIB_CACHE)
+    validate_ledger(ledger)
+    validate_ledger(ledger, mode="training")
