@@ -5,8 +5,11 @@ Each registered version's run carries an artifact directory ``reference_bundle/`
 monitoring reads through ``load_reference_bundle`` only.
 """
 
+import hashlib
 import json
+import os
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from importlib.metadata import version as installed_version
@@ -18,7 +21,7 @@ import numpy as np
 import pandas as pd
 
 import jerisk
-from jerisk.data.split import holdout_split
+from jerisk.data.split import entry_ids_hash, holdout_split
 from jerisk.evaluation.topk import production_k, topk_hit_rate
 from jerisk.features.build import build_entry_features, entry_amounts, entry_labels
 from jerisk.features.digits import calibrate_mad_threshold, clean_entry_amounts, first_digit_profile
@@ -123,29 +126,39 @@ class PromotionDecision(NamedTuple):
     reason: str  # human-readable explanation
 
 
+HOLDOUT_STATUSES = ("same", "mismatch", "unverified")
+
+
 def promotion_decision(
     candidate_metric: float,
     current_metric: float | None,
     random_rate: float,
-    same_holdout: bool = True,
+    holdout_status: str = "same",
 ) -> PromotionDecision:
     """Promotion decision, its code and its reason.
 
     Without a production version (``current_metric is None``) the candidate is the first version
     of record and is always promoted, flagged when it does not beat the random baseline (a hit
     rate equal to random does not beat it). Otherwise the two hit rates are compared only when
-    both runs were scored on the same frozen holdout (equal ``holdout_hash`` tags); if not, the
-    candidate is not promoted.
+    both versions are known to be scored on the same frozen holdout (``holdout_status="same"``);
+    a different holdout (``"mismatch"``) or a production run without a holdout identity
+    (``"unverified"``) is never promoted.
 
     The frozen holdout is reused here by the gate: it already gave the final report of every run
     in Task 4a, and promotion decisions are reported separately from the independent evaluation.
     """
+    if holdout_status not in HOLDOUT_STATUSES:
+        raise ValueError(f"unknown holdout status {holdout_status!r}")
     if current_metric is None:
         if candidate_metric > random_rate:
             return PromotionDecision(True, "first_version", "first version")
         return PromotionDecision(True, "first_version_below_random", "first version; below random")
-    if not same_holdout:
+    if holdout_status == "mismatch":
         return PromotionDecision(False, "holdout_mismatch", "holdout mismatch")
+    if holdout_status == "unverified":
+        return PromotionDecision(
+            False, "holdout_unverified", "production run has no holdout identity"
+        )
     if promote_if_better(candidate_metric, current_metric):
         reason = f"candidate {candidate_metric:.4f} >= production {current_metric:.4f}"
         return PromotionDecision(True, "not_worse", reason)
@@ -157,7 +170,8 @@ def check_packaged_parity(family: str, packaged_metric: float, logged_metric: fl
     """Refuse a LightGBM package whose holdout hit rate differs from its run's logged value.
 
     The isolation forest is exempt: clipping its scaled scores to [0, 1] can tie entries at the
-    top-K boundary, so its packaged value may legitimately differ.
+    top-K boundary, so its packaged value may legitimately differ. The gate itself always uses
+    the packaged value.
     """
     if family == "lgbm" and not np.isclose(packaged_metric, logged_metric, rtol=0, atol=1e-12):
         raise ValueError(
@@ -166,17 +180,55 @@ def check_packaged_parity(family: str, packaged_metric: float, logged_metric: fl
         )
 
 
-def _holdout_hit_rate(model: RiskModel, holdout_lines: pd.DataFrame) -> float:
-    out = model.predict(None, holdout_lines).set_index("posting_id")["score"]
-    labels = entry_labels(holdout_lines).loc[out.index]
-    return topk_hit_rate(out, labels, production_k(len(labels)))
+def packaged_hit_rate(scored: pd.DataFrame, holdout_lines: pd.DataFrame) -> float:
+    """Top-K hit rate of served scores (a ``predict`` output) on the holdout, ties shared."""
+    scores = scored.set_index("posting_id")["score"]
+    labels = entry_labels(holdout_lines).loc[scores.index]
+    return topk_hit_rate(scores, labels, production_k(len(labels)))
+
+
+# Run in a fresh interpreter that has not imported ``jerisk``: MLflow puts the version's bundled
+# ``code/`` first on ``sys.path`` while loading, so the version scores with its own feature code.
+_SCORE_VERSION = """
+import sys
+import mlflow
+import pandas as pd
+model = mlflow.pyfunc.load_model(sys.argv[1])
+import jerisk
+pd.read_parquet(sys.argv[2]).pipe(model.predict).to_parquet(sys.argv[3])
+print(jerisk.__file__)
+"""
+
+
+def score_version_in_fresh_process(version: str, lines: pd.DataFrame) -> pd.DataFrame:
+    """``predict`` output of registered ``version`` on ``lines``, run with its bundled code."""
+    with tempfile.TemporaryDirectory() as tmp:
+        source, target = Path(tmp) / "lines.parquet", Path(tmp) / "scores.parquet"
+        lines.to_parquet(source)
+        uri = f"models:/{REGISTERED_MODEL}/{version}"
+        result = subprocess.run(
+            # -I: no current directory on sys.path and no PYTHON* variables, so only the
+            # installed environment and the version's bundled code are importable.
+            [sys.executable, "-I", "-c", _SCORE_VERSION, uri, str(source), str(target)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=900,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"scoring version {version} failed:\n{result.stderr[-4000:]}")
+        jerisk_file = result.stdout.strip().splitlines()[-1]
+        if f"{os.sep}code{os.sep}jerisk{os.sep}" not in jerisk_file:
+            raise RuntimeError(f"version {version} did not score with its bundled code")
+        return pd.read_parquet(target)
 
 
 def _production_version(client: mlflow.MlflowClient) -> str | None:
     """Version behind alias ``production``, or None before the first version of record."""
     if not client.search_registered_models(f"name = '{REGISTERED_MODEL}'"):
         return None
-    return client.get_registered_model(REGISTERED_MODEL).aliases.get(PRODUCTION_ALIAS)
+    current = client.get_registered_model(REGISTERED_MODEL).aliases.get(PRODUCTION_ALIAS)
+    return None if current is None else str(current)
 
 
 def git_commit(directory: Path = PACKAGE_DIR) -> str:
@@ -195,6 +247,47 @@ def git_commit(directory: Path = PACKAGE_DIR) -> str:
     return result.stdout.strip() or "unknown"
 
 
+def code_digest(directory: Path = PACKAGE_DIR) -> str:
+    """SHA-256 over the source files of a ``jerisk`` tree, sorted by relative path.
+
+    Compiled caches (``__pycache__``, ``*.pyc``) are skipped, so the live package and the copy
+    bundled with a model give the same digest when their sources are identical.
+    """
+    digest = hashlib.sha256()
+    files = sorted(
+        p
+        for p in Path(directory).rglob("*")
+        if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
+    )
+    for path in files:
+        digest.update(path.relative_to(directory).as_posix().encode("utf-8") + b"\0")
+        digest.update(path.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
+def _check_provenance(run, model: RiskModel, holdout_lines: pd.DataFrame) -> str:
+    """Refuse a run whose metadata does not vouch for this package; return its holdout hash."""
+    tags, params = run.data.tags, run.data.params
+    holdout_hash = tags.get("holdout_hash", "")
+    if not holdout_hash:
+        raise ValueError(f"run {run.info.run_id}: missing or empty holdout_hash tag")
+    if tags.get("leaky") != "false":
+        raise ValueError(f"run {run.info.run_id}: leaky tag is {tags.get('leaky')!r}, not 'false'")
+    for key, packaged in (("family", model.family), ("tiers", model.tiers)):
+        if params.get(key) != packaged:
+            raise ValueError(
+                f"run {run.info.run_id}: {key} {params.get(key)!r} does not match the "
+                f"packaged model's {packaged!r}"
+            )
+    supplied = entry_ids_hash(holdout_lines["posting_id"])
+    if supplied != holdout_hash:
+        raise ValueError(
+            f"run {run.info.run_id}: the holdout passed (hash {supplied[:12]}...) is not the run's "
+            f"holdout (hash {holdout_hash[:12]}...)"
+        )
+    return holdout_hash
+
+
 def register_and_promote(
     run_id: str,
     model: RiskModel,
@@ -204,41 +297,70 @@ def register_and_promote(
 ) -> tuple[str, bool, str]:
     """Log ``model`` and ``bundle`` on run ``run_id``, register it, and apply the gate.
 
-    The gate compares ``holdout_topk_hit_rate`` as logged on the candidate's run and on the
-    current production version's run, and only when both runs carry the same ``holdout_hash``.
-    Returns ``(version, promoted, reason)``; the decision, its code and its reason are logged as
-    run tags and model version tags. A run that already holds a packaged model is refused, so
-    each version's reference bundle on its run can never be overwritten by a later registration.
-    For LightGBM, the packaged model must reproduce the run's logged holdout hit rate.
+    Provenance: registration is refused (``ValueError``, nothing logged or registered) unless the
+    run carries a nonempty ``holdout_hash`` tag equal to the identity of ``holdout_lines``, a
+    ``leaky`` tag of "false", and ``family``/``tiers`` params that match the package. A run that
+    already holds a packaged model is refused too, so a version's bundle is never overwritten.
 
-    Train/serve code skew: the model is logged with ``code_paths`` holding a copy of the
-    ``jerisk`` package as it is at logging time (uncommitted changes included), and MLflow puts
-    that copy first on ``sys.path`` when the model is loaded, so scoring uses the feature code
-    the model was trained with. The run is tagged ``git_commit`` with the checkout's HEAD.
-    This does not pin third-party libraries beyond ``pip_requirements`` nor the Python version;
-    the SHA does not reflect uncommitted changes; and a process that already imported another
-    ``jerisk`` before loading the model may keep using it.
+    Gate: the candidate and the current production version are both scored as served (their
+    packaged models) on the same identified holdout, and their top-K hit rates are compared. The
+    production version is scored in a fresh process so it uses its own bundled code. A
+    production run whose holdout identity differs or is missing is never compared. The Task 4a
+    metric is kept as the tag ``task4a_holdout_topk_hit_rate``; for LightGBM the packaged value
+    must equal it.
+
+    Concurrency: the flow is single-writer per registered model. Run one ``training_flow`` at a
+    time (for example a Prefect concurrency limit of 1 on the deployment). As a guard, the alias
+    is re-read just before it is set; if it no longer points to the version that was compared,
+    the candidate is not promoted (code ``alias_changed``). MLflow has no compare-and-set on
+    aliases, so this narrows the race window but does not close it.
+
+    Code: the model is logged with ``code_paths`` holding a copy of the ``jerisk`` source, and
+    the run is tagged ``git_commit`` (checkout HEAD, which ignores uncommitted changes and can be
+    "unknown") and ``code_digest`` (SHA-256 of the bundled source files, see ``code_digest``).
+    MLflow only prepends that copy to ``sys.path`` at load time; a process that already imported
+    ``jerisk`` keeps its own copy. Serving must therefore either load each bundle in a fresh
+    process or verify that ``code_digest`` of the code it actually runs equals the tag. Third-
+    party libraries are pinned only through ``pip_requirements``, and Python is not pinned.
+
+    Returns ``(version, promoted, reason)``; the decision's code and reason are tagged
+    ``promotion_code`` and ``promotion_reason`` on the run and on the model version.
     """
     client = mlflow.MlflowClient()
     if client.list_artifacts(run_id, BUNDLE_DIR) or client.list_artifacts(run_id, MODEL_NAME):
         raise ValueError(f"run {run_id} already holds a packaged model; register a run only once")
-    candidate_run = client.get_run(run_id).data
-    candidate_metric = candidate_run.metrics[GATE_METRIC]
-    current_metric, same_holdout = None, True
+    candidate_run = client.get_run(run_id)
+    holdout_hash = _check_provenance(candidate_run, model, holdout_lines)
+    task4a_metric = candidate_run.data.metrics[GATE_METRIC]
+    candidate_metric = packaged_hit_rate(model.predict(None, holdout_lines), holdout_lines)
+    check_packaged_parity(model.family, candidate_metric, task4a_metric)
+
+    gate_tags = {
+        "task4a_holdout_topk_hit_rate": repr(task4a_metric),
+        "gate_candidate_hit_rate": repr(candidate_metric),
+    }
     current = _production_version(client)
+    current_metric, holdout_status = None, "same"
     if current is not None:
         current_run = client.get_run(client.get_model_version(REGISTERED_MODEL, current).run_id)
-        current_metric = current_run.data.metrics[GATE_METRIC]
-        same_holdout = candidate_run.tags.get("holdout_hash") == current_run.data.tags.get(
-            "holdout_hash"
-        )
-    decision = promotion_decision(candidate_metric, current_metric, random_rate, same_holdout)
-    packaged_metric = _holdout_hit_rate(model, holdout_lines)
-    check_packaged_parity(model.family, packaged_metric, candidate_metric)
+        current_hash = current_run.data.tags.get("holdout_hash", "")
+        if not current_hash:
+            holdout_status = "unverified"
+        elif current_hash != holdout_hash:
+            holdout_status = "mismatch"
+        gate_tags["gate_production_version"] = current
+        current_metric = float("nan")  # not compared unless both holdouts are identified as equal
+        if holdout_status == "same":
+            scored = score_version_in_fresh_process(current, holdout_lines)
+            current_metric = packaged_hit_rate(scored, holdout_lines)
+            gate_tags["gate_production_hit_rate"] = repr(current_metric)
+    decision = promotion_decision(candidate_metric, current_metric, random_rate, holdout_status)
 
     requirements = [f"{p}=={installed_version(p)}" for p in _RUNTIME_PACKAGES]
     with mlflow.start_run(run_id=run_id):
-        mlflow.set_tag("git_commit", git_commit())
+        mlflow.set_tags(
+            {"git_commit": git_commit(), "code_digest": code_digest(PACKAGE_DIR), **gate_tags}
+        )
         info = mlflow.pyfunc.log_model(
             name=MODEL_NAME,
             python_model=model,
@@ -248,11 +370,19 @@ def register_and_promote(
         with tempfile.TemporaryDirectory() as tmp:
             _write_bundle(bundle, Path(tmp))
             mlflow.log_artifacts(tmp, artifact_path=BUNDLE_DIR)
-        mlflow.log_metric("packaged_holdout_topk_hit_rate", packaged_metric)
+        mlflow.log_metric("packaged_holdout_topk_hit_rate", candidate_metric)
 
-    version = mlflow.register_model(info.model_uri, REGISTERED_MODEL).version
+    version = str(mlflow.register_model(info.model_uri, REGISTERED_MODEL).version)
     if decision.promoted:
-        client.set_registered_model_alias(REGISTERED_MODEL, PRODUCTION_ALIAS, version)
+        now = _production_version(client)
+        if now != current:
+            decision = PromotionDecision(
+                False,
+                "alias_changed",
+                f"production alias moved from version {current} to {now} during registration",
+            )
+        else:
+            client.set_registered_model_alias(REGISTERED_MODEL, PRODUCTION_ALIAS, version)
     tags = {
         "promoted": str(decision.promoted).lower(),
         "promotion_code": decision.code,
@@ -261,4 +391,4 @@ def register_and_promote(
     for key, value in tags.items():
         client.set_tag(run_id, key, value)
         client.set_model_version_tag(REGISTERED_MODEL, version, key, value)
-    return str(version), decision.promoted, decision.reason
+    return version, decision.promoted, decision.reason
