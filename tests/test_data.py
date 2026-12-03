@@ -1,4 +1,9 @@
 import hashlib
+import socket
+import threading
+import time
+import urllib.error
+from contextlib import contextmanager
 from pathlib import Path
 
 import pandas as pd
@@ -59,18 +64,18 @@ def test_fetch_uses_cache_without_download(tmp_path, monkeypatch):
     cached.write_bytes(payload)
     monkeypatch.setattr(download, "DIB_SHA256", hashlib.sha256(payload).hexdigest())
 
-    def boom(url, dest):
+    def boom(url, dest, deadline_s=None):
         raise AssertionError("must not download when the cache is valid")
 
-    monkeypatch.setattr(download, "_download", boom)
+    monkeypatch.setattr(download, "_download_bounded", boom)
     assert fetch_dib(tmp_path) == cached
 
 
 def test_fetch_rejects_bad_checksum(tmp_path, monkeypatch):
-    def fake_download(url, dest):
+    def fake_download(url, dest, deadline_s=None):
         Path(dest).write_bytes(b"tampered")
 
-    monkeypatch.setattr(download, "_download", fake_download)
+    monkeypatch.setattr(download, "_download_bounded", fake_download)
     with pytest.raises(ValueError, match="checksum"):
         fetch_dib(tmp_path)
     assert list(tmp_path.iterdir()) == []
@@ -79,7 +84,11 @@ def test_fetch_rejects_bad_checksum(tmp_path, monkeypatch):
 def test_fetch_downloads_and_caches(tmp_path, monkeypatch):
     payload = b"posting_id;x\na_1;1\n"
     monkeypatch.setattr(download, "DIB_SHA256", hashlib.sha256(payload).hexdigest())
-    monkeypatch.setattr(download, "_download", lambda url, dest: Path(dest).write_bytes(payload))
+    monkeypatch.setattr(
+        download,
+        "_download_bounded",
+        lambda url, dest, deadline_s=None: Path(dest).write_bytes(payload),
+    )
     path = fetch_dib(tmp_path)
     assert path.read_bytes() == payload
     assert [p.name for p in tmp_path.iterdir()] == [download.DIB_FILENAME]
@@ -98,8 +107,6 @@ class _FakeResponse:
     def read(self, size=-1):
         return next(self._chunks, b"")
 
-    read1 = read
-
 
 def test_download_passes_finite_timeout(tmp_path, monkeypatch):
     seen = {}
@@ -113,56 +120,76 @@ def test_download_passes_finite_timeout(tmp_path, monkeypatch):
     assert seen["timeout"] == download.DOWNLOAD_TIMEOUT_S
 
 
-def test_fetch_timeout_propagates_and_removes_part(tmp_path, monkeypatch):
-    def fake_urlopen(url, timeout=None):
-        raise TimeoutError("timed out")
+def test_fetch_failure_propagates_and_removes_part(tmp_path, monkeypatch):
+    def fail(url, dest, deadline_s=None):
+        Path(dest).write_bytes(b"partial")
+        raise TimeoutError("download exceeded deadline of 300s")
 
-    monkeypatch.setattr(download.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(download, "_download_bounded", fail)
     with pytest.raises(TimeoutError):
         fetch_dib(tmp_path)
     assert list(tmp_path.iterdir()) == []
 
 
-def test_fetch_enforces_total_deadline(tmp_path, monkeypatch):
-    ticks = iter(range(1000))
-    monkeypatch.setattr(download.time, "monotonic", lambda: next(ticks))
-    monkeypatch.setattr(download, "DOWNLOAD_DEADLINE_S", 5)
-    endless = _FakeResponse(iter(lambda: b"x", None))
-    monkeypatch.setattr(download.urllib.request, "urlopen", lambda url, timeout=None: endless)
-    with pytest.raises(TimeoutError, match="deadline"):
-        fetch_dib(tmp_path)
-    assert list(tmp_path.iterdir()) == []
+@contextmanager
+def _local_server(respond):
+    """Serve one connection on 127.0.0.1 with ``respond(conn)``; yield the URL."""
+    srv = socket.create_server(("127.0.0.1", 0))
+
+    def run():
+        conn, _ = srv.accept()
+        with conn:
+            conn.recv(4096)
+            try:
+                respond(conn)
+            except OSError:  # the client was killed mid-response
+                pass
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{srv.getsockname()[1]}/"
+    finally:
+        srv.close()
 
 
-def test_fetch_deadline_checked_at_late_eof(tmp_path, monkeypatch):
-    # Codex re-review: the last read returns EOF after the deadline has passed.
-    payload = b"abc"
-    monkeypatch.setattr(download, "DIB_SHA256", hashlib.sha256(payload).hexdigest())
-    clock = iter([0, 0] + [301] * 100)  # deadline set, chunk check in time, then late EOF
-    monkeypatch.setattr(download.time, "monotonic", lambda: next(clock))
-    response = _FakeResponse(iter([payload]))
-    monkeypatch.setattr(download.urllib.request, "urlopen", lambda url, timeout=None: response)
-    with pytest.raises(TimeoutError, match="deadline"):
-        fetch_dib(tmp_path)
-    assert list(tmp_path.iterdir()) == []
+def _ok(conn):
+    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")
 
 
-def test_download_reads_with_read1(tmp_path, monkeypatch):
-    # read1 returns after at most one socket receive, so one blocking call is bounded by
-    # DOWNLOAD_TIMEOUT_S; read(n) can loop over many receives.
-    calls = []
+def _slow_headers(conn):
+    # Codex re-review 2: every header arrives within the socket timeout, so only a
+    # wall-clock bound on the whole attempt stops it.
+    conn.sendall(b"HTTP/1.1 200 OK\r\n")
+    for i in range(20):
+        time.sleep(0.5)
+        conn.sendall(f"X-Slow-{i}: v\r\n".encode())
+    conn.sendall(b"Content-Length: 3\r\n\r\nabc")
 
-    class Spy(_FakeResponse):
-        def read(self, size=-1):
-            raise AssertionError("read() must not be used")
 
-        def read1(self, size=-1):
-            calls.append(size)
-            return next(self._chunks, b"")
+def test_bounded_download_succeeds(tmp_path):
+    with _local_server(_ok) as url:
+        download._download_bounded(url, tmp_path / "x", deadline_s=30)
+    assert (tmp_path / "x").read_bytes() == b"abc"
 
-    monkeypatch.setattr(download.urllib.request, "urlopen", lambda url, timeout=None: Spy([b"a"]))
-    download._download("http://example.invalid/x", tmp_path / "x")
-    assert calls
+
+def test_bounded_download_kills_slow_header_phase(tmp_path):
+    start = time.monotonic()
+    with (
+        _local_server(_slow_headers) as url,
+        pytest.raises(TimeoutError, match="deadline of 3s"),
+    ):
+        download._download_bounded(url, tmp_path / "x", deadline_s=3)
+    # the server would take 10 s; the bound holds at the deadline plus process teardown
+    assert time.monotonic() - start < 5
+
+
+def test_bounded_download_reraises_child_error_type(tmp_path):
+    port = socket.create_server(("127.0.0.1", 0))
+    url = f"http://127.0.0.1:{port.getsockname()[1]}/"
+    port.close()  # nothing listens any more: connection refused in the child
+    with pytest.raises(urllib.error.URLError):
+        download._download_bounded(url, tmp_path / "x", deadline_s=30)
 
 
 def _ledger(rows):
