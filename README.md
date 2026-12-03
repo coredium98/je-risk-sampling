@@ -1,6 +1,6 @@
 # Journal Entry Risk Sampling
 
-An MLOps system that scores journal entries for audit risk, builds reproducible risk-based samples, and monitors the population: in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates.
+The goal: an MLOps system that will score journal entries for audit risk, build reproducible risk-based samples, and monitor the population, because in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates. **Status: in progress** — data, features, audit metrics and the frontend exist; training, the API, monitoring and the Compose stack do not yet.
 
 ## Problem
 
@@ -8,7 +8,67 @@ _To be completed._
 
 ## Architecture
 
-_To be completed._
+Target architecture from the approved design; it is re-checked against what `docker compose up` actually
+starts before the final submission. Numbered arrows trace a user's request from the frontend to the model.
+
+```mermaid
+flowchart LR
+    subgraph ingest["Data and training"]
+        zenodo[("Zenodo<br/>DIB ledger CSV")]
+        train["Prefect training_flow<br/>download, validate, features,<br/>experiments, select, register"]
+    end
+    subgraph registry["Model management"]
+        mlflow["MLflow tracking server<br/>runs, params, metrics, artifacts"]
+        reg[("MLflow registry<br/>je-risk @production<br/>+ reference bundle")]
+    end
+    subgraph serving["Serving"]
+        user(("Auditor"))
+        fe["Frontend<br/>score form, Build a sample"]
+        subgraph apibox["Model API FastAPI"]
+            api["/score /sample /health /metrics"]
+            model["Loaded model<br/>immutable version in memory"]
+        end
+    end
+    subgraph store["Storage"]
+        pg[("PostgreSQL<br/>scored_entries, predictions,<br/>ground_truth, monitoring_metrics,<br/>retraining_events, working_papers")]
+    end
+    subgraph monitoring["Monitoring"]
+        sim["Traffic simulator<br/>2024 replay, drift injection"]
+        mon["Prefect monitoring_flow<br/>Evidently drift and performance,<br/>first-digit profile test"]
+        prom["Prometheus"]
+        graf["Grafana<br/>dashboards and alerts as code"]
+        sink["alert-sink<br/>notification receiver"]
+    end
+    subgraph cicd["CI/CD side lane"]
+        gha["GitHub Actions<br/>ci: lint, tests, integration"]
+        ghcr[("GitHub Container Registry")]
+    end
+
+    zenodo -->|download + checksum| train
+    train -->|log runs and model artifacts| mlflow
+    mlflow -->|selected run's model artifact| reg
+    train -->|register + promote| reg
+    reg -->|alias resolved, version loaded at start and on refresh| model
+    user -->|1 submit entry| fe
+    fe -->|2 POST /score| api
+    api -->|3 predict| model
+    model -->|4 score| api
+    api -->|5 score + band| fe
+    api -->|log entry + prediction| pg
+    sim -->|POST /score| api
+    sim -->|ground truth after fieldwork delay| pg
+    api -->|/metrics scrape| prom
+    pg -->|predictions + released labels| mon
+    reg -->|reference bundle| mon
+    mon -->|metrics| pg
+    mon -->|claim window then retrain| train
+    prom --> graf
+    pg --> graf
+    graf -->|webhook| sink
+    gha -->|build and push images| ghcr
+```
+
+How to read it: [docs/architecture.md](docs/architecture.md).
 
 ## Setup
 
@@ -34,13 +94,13 @@ _To be completed._
 
 Roles:
 
-- Zacharie Houle: lead, design decisions, final review, sole merger, authors the audit-judgement parts.
+- Zacharie Houle: lead, design decisions, final review and approval of every PR, authors the audit-judgement parts. Merges are his decision; from PR #2 on, Claude executes them at his request, after his approval.
 - Claude: authors and reviews PRs.
 - Codex: authors and reviews PRs.
 
-Review rule: no PR is reviewed only by its author. Every agent PR gets Zacharie's approval, recorded as his own review comment ("Approved — Zacharie"), before he merges it; GitHub does not let a PR's author click Approve, and all PRs are opened from his account. Squash merges are disabled.
+Review rule, adopted after PR #1: no PR is reviewed only by its author, and no PR is merged before an agent review **and** Zacharie's approval. PR #1 was merged without any review — a recorded exception (see `docs/field-journal.md`, 2026-12-03, and [PR #1](https://github.com/coredium98/je-risk-sampling/pull/1)). GitHub states that "pull request authors cannot approve their own pull requests"; every PR here is opened from Zacharie's account `coredium98`, so Zacharie, acting from that account, cannot use GitHub's Approve. His approval is recorded as his own comment ("Approved — Zacharie") on the PR. Squash merges are disabled.
 
-Solo work was approved by the instructor. Zacharie, the only human on the team, approves and merges every PR.
+Solo work was approved by the instructor. Zacharie is the only human on the team.
 
 ## Data attribution
 

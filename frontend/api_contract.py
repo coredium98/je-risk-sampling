@@ -1,0 +1,39 @@
+"""Error codes of the Model API 422 contract and the user-facing message for each.
+
+The frontend decides what to show from the code only, never from the API's message text.
+"""
+
+ERROR_CODES = frozenset(
+    {
+        "amount_not_positive",
+        "amount_too_large",
+        "amount_too_precise",
+        "amount_not_numeric",
+        "line_field_missing",
+        "too_few_lines",
+        "entry_one_sided",
+        "entry_unbalanced",
+        "field_invalid",
+    }
+)
+
+_DEBIT_AND_CREDIT = "An entry needs at least one debit and one credit line"
+
+ERROR_MESSAGES: dict[str, str] = {
+    "amount_not_positive": "Amount must be greater than 0",
+    "amount_too_large": "Amount must be at most 10,000,000",
+    "amount_too_precise": "Amount can have at most 2 decimals",
+    "amount_not_numeric": "Amount must be a number",
+    "line_field_missing": "Every line needs an account and a debit/credit side",
+    "too_few_lines": _DEBIT_AND_CREDIT,
+    "entry_one_sided": _DEBIT_AND_CREDIT,
+    "entry_unbalanced": "Debits and credits must balance",
+    "field_invalid": "Please check this field",
+}
+
+
+def message_for(code: object) -> str:
+    """User message for a code; unknown or malformed codes fall back to field_invalid."""
+    if isinstance(code, str) and code in ERROR_MESSAGES:
+        return ERROR_MESSAGES[code]
+    return ERROR_MESSAGES["field_invalid"]
