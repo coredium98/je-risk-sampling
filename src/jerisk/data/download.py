@@ -6,6 +6,7 @@ Source: Zenodo record 22014653 (DOI 10.5281/zenodo.22014653), CC-BY 4.0.
 import hashlib
 import os
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 
@@ -14,6 +15,9 @@ import pandas as pd
 DIB_URL = "https://zenodo.org/records/22014653/files/journal_entries_4203.csv?download=1"
 DIB_FILENAME = "journal_entries_4203.csv"
 DIB_SHA256 = "ec7a9424645ec2446387aa994486844dfb13b11762a5a8c488964b5850ae0da3"
+
+DOWNLOAD_TIMEOUT_S = 30  # per socket operation
+DOWNLOAD_DEADLINE_S = 300  # whole download attempt
 
 _CHUNK = 1 << 20
 _DATE_COLUMNS = ["document_date", "posting_date", "entered_date"]
@@ -28,9 +32,15 @@ def _sha256(path: Path) -> str:
 
 
 def _download(url: str, dest: Path) -> None:
-    with urllib.request.urlopen(url) as response, open(dest, "wb") as out:
+    deadline = time.monotonic() + DOWNLOAD_DEADLINE_S
+    with (
+        urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT_S) as response,
+        open(dest, "wb") as out,
+    ):
         while chunk := response.read(_CHUNK):
             out.write(chunk)
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"download exceeded deadline of {DOWNLOAD_DEADLINE_S}s")
 
 
 def fetch_dib(cache_dir: Path) -> Path:
