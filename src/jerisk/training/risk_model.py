@@ -30,6 +30,67 @@ def _check_tiers(tiers: str) -> None:
         raise ValueError(f"expected servable tiers among {sorted(SERVABLE_TIERS)}, got {tiers!r}")
 
 
+DATE_COLUMNS = ("posting_date", "document_date", "entered_date")
+CD_FLAGS = frozenset({"D", "C"})
+
+
+def _bad(column: str, problem: str) -> ValueError:
+    return ValueError(f"column {column!r}: {problem}")
+
+
+def _dates(column: str, values: pd.Series) -> pd.Series:
+    if isinstance(values.dtype, pd.DatetimeTZDtype):
+        raise _bad(column, "expected timezone-naive dates")
+    try:
+        parsed = pd.to_datetime(values, errors="raise", format="ISO8601")
+    except (ValueError, TypeError) as exc:
+        raise _bad(column, f"expected datetimes or ISO 8601 strings ({exc})") from exc
+    if isinstance(parsed.dtype, pd.DatetimeTZDtype):
+        raise _bad(column, "expected timezone-naive dates")
+    if parsed.isna().any():
+        raise _bad(column, "missing dates")
+    return parsed
+
+
+def _numbers(column: str, values: pd.Series) -> pd.Series:
+    if pd.api.types.is_bool_dtype(values):
+        raise _bad(column, "expected numbers, got booleans")
+    try:
+        parsed = pd.to_numeric(values, errors="raise")
+    except (ValueError, TypeError) as exc:
+        raise _bad(column, f"expected numbers ({exc})") from exc
+    parsed = parsed.astype("float64")
+    if not np.isfinite(parsed.to_numpy()).all():
+        raise _bad(column, "expected finite numbers, got a missing or infinite value")
+    return parsed
+
+
+def coerce_lines(lines: pd.DataFrame) -> pd.DataFrame:
+    """The ``TRAINING_COLUMNS`` of ``lines`` with the types the features were trained on.
+
+    Dates accept datetimes or ISO 8601 strings and must be timezone-naive; ``gl_account`` must be
+    integer-like (an integer string such as "1000" is coerced); ``amount`` and ``tax_rate`` must
+    be finite numbers (numeric strings are coerced); ``cd_flag`` must be "D" or "C". Other
+    columns are ignored. Every error is a ``ValueError`` naming its column. This is the scoring
+    input contract only; ledger validation for training data is ``validate_ledger`` (Task 1b).
+    """
+    missing = [c for c in TRAINING_COLUMNS if c not in lines.columns]
+    if missing:
+        raise ValueError(f"missing required columns: {missing}")
+    out = lines[list(TRAINING_COLUMNS)].copy()
+    for column in DATE_COLUMNS:
+        out[column] = _dates(column, out[column])
+    account = _numbers("gl_account", out["gl_account"])
+    if not (account == np.round(account)).all():
+        raise _bad("gl_account", "expected integer account numbers")
+    out["gl_account"] = account.astype("int64")
+    for column in ("amount", "tax_rate"):
+        out[column] = _numbers(column, out[column])
+    if not out["cd_flag"].isin(CD_FLAGS).all():
+        raise _bad("cd_flag", f"expected one of {sorted(CD_FLAGS)}")
+    return out
+
+
 class RiskModel(mlflow.pyfunc.PythonModel):
     """Scores journal entries from their raw lines.
 
@@ -69,10 +130,7 @@ class RiskModel(mlflow.pyfunc.PythonModel):
 
     def features(self, lines: pd.DataFrame) -> pd.DataFrame:
         """Entry features of the packaged tiers, in the training column order."""
-        missing = [c for c in TRAINING_COLUMNS if c not in lines.columns]
-        if missing:
-            raise ValueError(f"missing required columns: {missing}")
-        x = build_entry_features(lines[list(TRAINING_COLUMNS)], self.reference, set(self.tiers))
+        x = build_entry_features(coerce_lines(lines), self.reference, set(self.tiers))
         if list(x.columns) != self.feature_columns:
             raise ValueError("feature columns differ from the ones the model was trained on")
         return x
@@ -83,6 +141,9 @@ class RiskModel(mlflow.pyfunc.PythonModel):
         return -self.estimator.score_samples(x)
 
     def predict(self, context, model_input: pd.DataFrame, params=None) -> pd.DataFrame:
+        if model_input.empty:
+            coerce_lines(model_input)  # still reject missing columns
+            return pd.DataFrame({"posting_id": pd.Series(dtype=object), "score": []})
         x = self.features(model_input)
         raw = self.raw_scores(x)
         if self.family == "iforest":
