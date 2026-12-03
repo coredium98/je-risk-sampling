@@ -411,7 +411,10 @@ def main(argv: list[str] | None = None) -> None:
         if args.seed != SEED:
             parser.error(f"--register always uses seed {SEED}")
         outcome = training_flow(fetch_dib(args.cache_dir), n_trials=args.n_trials)
-        print(outcome)
+        print(
+            f"version={outcome.version} run_id={outcome.run_id} promoted={outcome.promoted} "
+            f"reason={outcome.reason!r} training_entries={len(outcome.training_ids)}"
+        )
         return
 
     lines_2023, _ = split_by_year(load_ledger(fetch_dib(args.cache_dir)))
