@@ -1,5 +1,6 @@
 """Frontend: one-entry form that scores a journal entry through the Model API."""
 
+import math
 import os
 
 import httpx
@@ -28,9 +29,11 @@ class ModelNotReady(Exception):
 def _number(raw: str, cast):
     """Cast a form value; keep the raw text when it is not a number so the API reports it."""
     try:
-        return cast(raw)
+        value = cast(raw)
     except ValueError:
         return raw
+    # nan/inf cannot be sent as JSON; let the API report them as not numeric
+    return value if math.isfinite(value) else raw
 
 
 def read_form(form) -> tuple[dict, list[dict]]:
@@ -90,7 +93,12 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
                     "model_version": body.get("model_version"),
                 }, []
             if response.status_code == 422:
-                return None, [(e.get("code"), str(e.get("field", ""))) for e in body["errors"]]
+                found = [
+                    (e.get("code"), str(e.get("field", "")))
+                    for e in body["errors"]
+                    if isinstance(e, dict)
+                ]
+                return None, found or [(None, "")]
         except (ValueError, KeyError, TypeError, AttributeError):
             pass
         raise ServiceUnavailable

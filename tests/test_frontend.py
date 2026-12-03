@@ -58,10 +58,14 @@ def contract_errors(payload):
     lines = payload["lines"]
     for i, line in enumerate(lines):
         amount = line["amount"]
-        if amount <= 0:
+        if isinstance(amount, str):
+            errors.append(("amount_not_numeric", f"lines.{i}.amount"))
+        elif amount <= 0:
             errors.append(("amount_not_positive", f"lines.{i}.amount"))
         elif amount > 10_000_000:
             errors.append(("amount_too_large", f"lines.{i}.amount"))
+    if errors:
+        return errors
     sides = {line["cd_flag"] for line in lines}
     if len(lines) < 2:
         errors.append(("too_few_lines", "lines"))
@@ -214,3 +218,39 @@ def test_initial_form_has_debit_and_credit_lines_and_add_button(app_with_api_stu
 def test_error_messages_cover_exactly_the_error_codes():
     assert set(ERROR_MESSAGES) == set(ERROR_CODES)
     assert len(ERROR_CODES) == 8
+
+
+@pytest.mark.parametrize("raw", ["nan", "inf", "-inf", "1e999"])
+def test_non_finite_amount_is_reported_not_a_server_error(app_with_contract_stub, raw):
+    form = make_form(("400000", raw, "D", "0"), ("200000", "100", "C", "0"))
+    response = post_form(app_with_contract_stub, form)
+    assert response.status_code == 200
+    assert "Amount must be a number" in response.text
+
+
+def test_non_finite_tax_rate_does_not_crash(app_with_api_stub):
+    form = make_form(("400000", "100", "D", "nan"), ("200000", "100", "C", "1e999"))
+    assert post_form(app_with_api_stub, form).status_code == 200
+    assert app_with_api_stub.posted[0]["lines"][0]["tax_rate"] == "nan"
+
+
+@pytest.mark.parametrize("errors", [[], ["junk", 3], [{"field": None}]])
+def test_empty_or_malformed_422_shows_general_message(errors):
+    def handler(request):
+        if request.url.path == "/health":
+            return ready_health()
+        return httpx.Response(422, json={"errors": errors})
+
+    html = post_form(make_app(handler), VALID_FORM).text
+    assert "Please check this field" in html
+
+
+def test_model_version_line_omitted_when_null():
+    def handler(request):
+        if request.url.path == "/health":
+            return ready_health()
+        body = {"posting_id": "JE-1", "score": 0.1, "band": "low", "model_version": None}
+        return httpx.Response(200, json=body)
+
+    html = post_form(make_app(handler), VALID_FORM).text
+    assert "Low risk" in html and "Model version" not in html

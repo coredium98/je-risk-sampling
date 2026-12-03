@@ -39,7 +39,7 @@
   <section class="result" aria-labelledby="result-title">
     <h2 id="result-title">Risk score</h2>
     <p><strong>{{ result.percent }}</strong> &mdash; {{ result.label }}</p>
-    <p class="small">Model version {{ result.model_version }}</p>
+    {% if result.model_version %}<p class="small">Model version {{ result.model_version }}</p>{% endif %}
   </section>
 {% endif %}
 {% for message in general_errors %}<p class="error" role="alert">{{ message }}</p>{% endfor %}
