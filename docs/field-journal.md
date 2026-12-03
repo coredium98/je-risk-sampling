@@ -15,7 +15,12 @@
 
 ## 2026-12-03 — Task 4a experiment matrix (full DIB)
 
-Command: `python -m jerisk.training.flow --n-trials 20` (seed 42; 2023 training part: 40,851 entries, 338 positive; frozen holdout: 10,213 entries, 85 positive, K = 102; holdout hash `5332be7b…`). CV = 5-fold stratified inside the training part; the holdout was scored once per run after tuning. Local MLflow under `mlruns-local/` (not committed). Wall time 10 min 42 s on an Apple Silicon Mac (macOS, arm64).
+Command: `python -m jerisk.training.flow --n-trials 20` (seed 42; 2023 training part: 40,851 entries, 338 positive; frozen holdout: 10,213 entries, 85 positive, K = 102). CV = 5-fold stratified inside the training part; the holdout was scored once per run after tuning. Local MLflow under `mlruns-local/` (not committed). Wall time 10 min 42 s on an Apple Silicon Mac (macOS, arm64).
+
+- `data_sha` (MLflow tag): `763f51802bad3c907ffc4084074eaafc50ce09a0f48e029b098ea6af787ea365`
+- `holdout_hash` (MLflow tag): `5332be7ba4fda4eaec77a94d4fce1034b3b549deef55b3425a2051cafb648f3e`
+- Pinned versions: mlflow 3.18.0, scikit-learn 1.9.1, lightgbm 4.7.0, optuna 5.1.0, sqlalchemy 2.0.58.
+- iforest is fitted without labels, configuration selected by labelled CV; lgbm is fitted and selected with labels.
 
 | name | family | tiers | leaky | cv_topk_hit_rate | cv_pr_auc | holdout_topk_hit_rate | holdout_topk_recall | holdout_pr_auc |
 |---|---|---|---|---|---|---|---|---|
