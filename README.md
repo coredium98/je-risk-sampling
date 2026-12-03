@@ -38,9 +38,9 @@ Roles:
 - Claude: authors and reviews PRs.
 - Codex: authors and reviews PRs.
 
-Review rule: no PR is reviewed only by its author. Every agent PR gets Zacharie's Approve with real comments before merge. Squash merges are disabled.
+Review rule: no PR is reviewed only by its author. Every agent PR gets Zacharie's approval, recorded as his own review comment ("Approved — Zacharie"), before he merges it; GitHub does not let a PR's author click Approve, and all PRs are opened from his account. Squash merges are disabled.
 
-Solo work was approved by the instructor; the AI-teammate setup is being confirmed in writing.
+Solo work was approved by the instructor. Zacharie, the only human on the team, approves and merges every PR.
 
 ## Data attribution
 
