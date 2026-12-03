@@ -8,7 +8,10 @@ version = "0.1.0"
 description = "Journal entry risk scoring, reproducible risk-based sampling, and population monitoring."
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
-dependencies = []
+dependencies = [
+    "numpy==2.4.6",
+    "pandas==3.1.2",
+]
 
 [project.optional-dependencies]
 dev = [
