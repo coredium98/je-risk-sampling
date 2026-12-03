@@ -29,7 +29,7 @@ def entry_amounts(lines: pd.DataFrame) -> pd.Series:
     return (entry_cents(lines) / 100).rename("amount_total")
 
 
-def _leading_digit(cents: int) -> int:
+def leading_digit(cents: int) -> int:
     return int(str(cents)[0]) if cents >= 1 else 0
 
 
@@ -114,7 +114,7 @@ def _tier_r(lines: pd.DataFrame, ref: ReferenceStats) -> pd.DataFrame:
     out["amount_log"] = np.log1p(amount)
     out["amount_pct_in_account"] = _percentile(amount, main, ref)
     # first digit of the cents total equals the first digit of the currency value (2000.00 -> 2)
-    out["first_digit"] = cents.map(_leading_digit)
+    out["first_digit"] = cents.map(leading_digit)
     out["is_round_100"] = (cents % 10_000 == 0).astype(int)
     out["n_lines"] = by_entry.size()
     out["n_debit_lines"] = (lines["cd_flag"] == "D").groupby(lines["posting_id"]).sum()
