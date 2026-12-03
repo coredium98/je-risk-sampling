@@ -49,7 +49,7 @@ def test_selection_ignores_holdout_and_leaky(experiments_tiny):
     assert not best.leaky and best.family in ("iforest", "lgbm")
     assert best == max(
         (r for r in experiments_tiny.values() if not r.leaky and r.family != "baseline"),
-        key=lambda r: r.cv_topk_hit_rate,
+        key=lambda r: (r.cv_topk_hit_rate, r.cv_pr_auc),
     )
 
 
@@ -156,6 +156,17 @@ def test_select_best_breaks_ties_by_cv_pr_auc():
         "iforest_RT": _result("iforest_RT", "iforest", "RT", 0.5, 0.3, 0.1),
     }
     assert select_best(results).name == "iforest_RT"
+
+
+def test_select_best_skips_a_leaky_run_with_the_highest_cv_score():
+    results = {
+        "lgbm_RTJ": _result("lgbm_RTJ", "lgbm", "RTJ", 0.9, 0.9, 0.9),
+        "iforest_RTJ": _result("iforest_RTJ", "iforest", "RTJ", 0.8, 0.8, 0.8),
+        "lgbm_RT": _result("lgbm_RT", "lgbm", "RT", 0.6, 0.5, 0.5),
+        "iforest_R": _result("iforest_R", "iforest", "R", 0.3, 0.3, 0.3),
+    }
+    best = select_best(results)
+    assert best.name == "lgbm_RT" and not best.leaky
 
 
 def test_select_best_requires_a_non_leaky_ml_run():
