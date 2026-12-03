@@ -50,9 +50,10 @@ filterwarnings = [
     # (mlflow/types/responses_helpers.py). MLflow's own suppression patches
     # warnings.showwarning, which `-W error` bypasses. Seen on mlflow 3.14.0, 3.16.1, 3.17.2 and
     # 3.18.0 (each installed and imported with -W error on 2026-12-03). Scope: the message,
-    # category and module (a prefix match on the module name) are narrow, but the trigger site is
-    # not, so the same warning would also be ignored if our own code reached
-    # mlflow.types.type_hints, for example a PythonModel.predict typed with Any.
+    # category and module are narrow (the message is matched from its start, allowing only
+    # MLflow's ANSI colour prefix; the module is matched exactly), but the trigger site is not, so
+    # the same warning would also be ignored if our own code reached mlflow.types.type_hints, for
+    # example a PythonModel.predict typed with Any.
     # Decision by Zacharie on 2026-12-03. Remove when tests/test_dependency_warnings.py fails.
-    "ignore:.*Any type hint is inferred as AnyType:UserWarning:mlflow.types.type_hints",
+    'ignore:(\x1b\[[0-9;]*m)?Any type hint is inferred as AnyType:UserWarning:mlflow\.types\.type_hints$',
 ]

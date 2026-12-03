@@ -3,10 +3,19 @@
 import subprocess
 import sys
 import tomllib
+import warnings
 from pathlib import Path
+
+import pytest
 
 PYPROJECT = Path(__file__).parents[1] / "pyproject.toml"
 MESSAGE = "Any type hint is inferred as AnyType"
+MODULE = "mlflow.types.type_hints"
+IGNORE = (
+    r"ignore:(\x1b\[[0-9;]*m)?Any type hint is inferred as AnyType"
+    r":UserWarning:mlflow\.types\.type_hints$"
+)
+ANSI_MESSAGE = f"\x1b[1;33m{MESSAGE}, and MLflow doesn't validate the data for this type.\x1b[0m"
 
 
 def _configured_filters() -> list[str]:
@@ -14,14 +23,28 @@ def _configured_filters() -> list[str]:
     return config["tool"]["pytest"]["ini_options"]["filterwarnings"]
 
 
-def _import_pyfunc(setup: str = "") -> subprocess.CompletedProcess:
+def _run(code: str) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [sys.executable, "-W", "error", "-c", f"{setup}import mlflow.pyfunc"],
+        [sys.executable, "-W", "error", "-c", code],
         check=False,
         capture_output=True,
         text=True,
         timeout=120,
     )
+
+
+def _ignore_setup() -> str:
+    """Python code applying the configured ignore with pytest's ini semantics (regexes)."""
+    action, message, category, module = IGNORE.split(":")
+    return (
+        "import warnings; "
+        f"warnings.filterwarnings({action!r}, message={message!r}, "
+        f"category={category}, module={module!r}); "
+    )
+
+
+def test_the_configured_filters_are_exactly_error_then_one_ignore():
+    assert _configured_filters() == ["error", IGNORE]
 
 
 def test_mlflow_pyfunc_import_still_warns():
@@ -31,22 +54,31 @@ def test_mlflow_pyfunc_import_still_warns():
     pyproject filter and this test. If another warning appears instead, it is a new dependency
     warning to investigate; do not remove the filter for that reason.
     """
-    result = _import_pyfunc()
+    result = _run("import mlflow.pyfunc")
     assert result.returncode != 0
     assert "UserWarning" in result.stderr and MESSAGE in result.stderr
 
 
 def test_the_filter_is_exactly_sufficient():
     """``-W error`` plus only the configured ignore lets ``mlflow.pyfunc`` import."""
-    ignores = [f for f in _configured_filters() if f.startswith("ignore:")]
-    assert len(ignores) == 1
-    action, message, category, module = ignores[0].split(":")
-    assert (category, module) == ("UserWarning", "mlflow.types.type_hints")
-    # Same regex semantics as pytest's ini filterwarnings (message and module are regexes).
-    setup = (
-        "import warnings; "
-        f"warnings.filterwarnings({action!r}, message={message!r}, "
-        f"category=UserWarning, module={module!r}); "
-    )
-    result = _import_pyfunc(setup)
+    result = _run(_ignore_setup() + "import mlflow.pyfunc")
     assert result.returncode == 0, result.stderr
+
+
+def test_the_configured_ignore_matches_the_ansi_message_in_process():
+    # pytest applies the configured filters to this test: the ignored warning passes silently.
+    warnings.warn_explicit(ANSI_MESSAGE, UserWarning, "type_hints.py", 1, module=MODULE)
+
+
+@pytest.mark.parametrize(
+    ("message", "module"),
+    [
+        ("another warning", MODULE),  # a different message from the same module
+        (ANSI_MESSAGE, MODULE + "_extra"),  # end anchor on the module
+        (ANSI_MESSAGE, "mlflowXtypesXtype_hints"),  # escaped dots
+        (f"prefix {MESSAGE}", MODULE),  # message anchored at its start
+    ],
+)
+def test_other_warnings_still_error(message, module):
+    with pytest.raises(UserWarning):
+        warnings.warn_explicit(message, UserWarning, "type_hints.py", 1, module=module)
