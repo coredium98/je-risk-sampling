@@ -84,11 +84,29 @@ def iforest_configs(n_trials: int, seed: int) -> list[dict]:
     return [dict(IFOREST_GRID[i]) for i in picks]
 
 
+def make_iforest(params: dict, seed: int) -> IsolationForest:
+    """Unfitted isolation forest for one configuration; shared by experiments and packaging."""
+    return IsolationForest(**params, random_state=seed)
+
+
+def make_lgbm(params: dict, seed: int) -> lgb.LGBMClassifier:
+    """Unfitted LightGBM classifier for one configuration; shared by experiments and packaging."""
+    return lgb.LGBMClassifier(
+        **params,
+        objective="binary",
+        random_state=seed,
+        deterministic=True,
+        force_row_wise=True,
+        n_jobs=1,
+        verbose=-1,
+    )
+
+
 def iforest_scores(
     x_fit: pd.DataFrame, x_score: pd.DataFrame, params: dict, seed: int
 ) -> np.ndarray:
     """Unsupervised: fit on features without labels; risk score is ``-score_samples``."""
-    model = IsolationForest(**params, random_state=seed)
+    model = make_iforest(params, seed)
     model.fit(x_fit)
     return -model.score_samples(x_score)
 
@@ -109,14 +127,6 @@ def lgbm_scores(
     x_fit: pd.DataFrame, y_fit: pd.Series, x_score: pd.DataFrame, params: dict, seed: int
 ) -> np.ndarray:
     """Supervised: fit on labelled entries; risk score is the positive-class probability."""
-    model = lgb.LGBMClassifier(
-        **params,
-        objective="binary",
-        random_state=seed,
-        deterministic=True,
-        force_row_wise=True,
-        n_jobs=1,
-        verbose=-1,
-    )
+    model = make_lgbm(params, seed)
     model.fit(x_fit, y_fit)
     return model.predict_proba(x_score)[:, 1]
