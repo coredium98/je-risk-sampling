@@ -10,8 +10,13 @@ def split_by_year(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Split into (2023, 2024) by the year of each entry's first line posting date.
 
     An entry (all lines sharing a ``posting_id``) is never split across the two frames.
+    Raises ``ValueError`` if any entry's first-line year is neither 2023 nor 2024.
     """
     first_year = df.groupby("posting_id", sort=False)["posting_date"].transform("first").dt.year
+    unsupported = ~first_year.isin([2023, 2024])
+    if unsupported.any():
+        ids = list(dict.fromkeys(df.loc[unsupported, "posting_id"]))[:5]
+        raise ValueError(f"entries outside 2023-2024 (first 5 posting_ids): {ids}")
     return df[first_year == 2023], df[first_year == 2024]
 
 

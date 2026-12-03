@@ -2,8 +2,8 @@
 __pycache__/
 *.py[cod]
 *.egg-info/
-build/
-dist/
+/build/
+/dist/
 .pytest_cache/
 .ruff_cache/
 .coverage
@@ -16,7 +16,7 @@ htmlcov/
 # Data and tracking artifacts
 /data/
 *.csv
-!tests/fixtures/*.csv
+!tests/fixtures/ledger_sample.csv
 mlruns/
 
 # Agent working files
