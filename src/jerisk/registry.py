@@ -11,6 +11,7 @@ import tempfile
 from dataclasses import dataclass
 from importlib.metadata import version as installed_version
 from pathlib import Path
+from typing import NamedTuple
 
 import mlflow
 import numpy as np
@@ -29,7 +30,7 @@ MODEL_NAME = "model"
 BUNDLE_DIR = "reference_bundle"
 PRODUCTION_K_FRACTION = 0.01  # the budget of ``jerisk.evaluation.topk.production_k``
 GATE_METRIC = "holdout_topk_hit_rate"
-HOLDOUT_MISMATCH = "holdout mismatch"
+DIGITS = list(range(1, 10))
 PACKAGE_DIR = Path(jerisk.__file__).resolve().parent
 
 # Runtime requirements of the pickled model. ``jerisk`` is not on PyPI and is not listed: its
@@ -66,13 +67,25 @@ def build_reference_bundle(
 def _write_bundle(bundle: ReferenceBundle, directory: Path) -> None:
     bundle.reference_features.to_parquet(directory / "reference_features.parquet")
     files = {
-        "digit_profile.json": {"digits": list(range(1, 10)), "profile": bundle.digit_profile},
+        "digit_profile.json": {"digits": DIGITS, "profile": bundle.digit_profile},
         "mad_threshold.json": {"mad_threshold": bundle.mad_threshold},
         "production_k_fraction.json": {"production_k_fraction": bundle.production_k_fraction},
     }
     for name, payload in files.items():
         payload = {k: np.asarray(v).tolist() for k, v in payload.items()}
         (directory / name).write_text(json.dumps(payload, indent=2) + "\n")
+
+
+def parse_digit_profile(payload: dict) -> np.ndarray:
+    """The nine first-digit shares of a ``digit_profile.json`` payload, layout checked."""
+    if payload.get("digits") != DIGITS:
+        raise ValueError(
+            f"digit_profile.json: expected digits {DIGITS}, got {payload.get('digits')}"
+        )
+    profile = np.asarray(payload.get("profile"), dtype=float)
+    if profile.shape != (9,):
+        raise ValueError(f"digit_profile.json: expected 9 digit shares, got shape {profile.shape}")
+    return profile
 
 
 def load_reference_bundle(version: str) -> ReferenceBundle:
@@ -85,12 +98,13 @@ def load_reference_bundle(version: str) -> ReferenceBundle:
             )
         )
 
-        def read(name: str, key: str):
-            return json.loads((root / name).read_text())[key]
+        def read(name: str, key: str | None = None):
+            payload = json.loads((root / name).read_text())
+            return payload if key is None else payload[key]
 
         return ReferenceBundle(
             reference_features=pd.read_parquet(root / "reference_features.parquet"),
-            digit_profile=np.asarray(read("digit_profile.json", "profile"), dtype=float),
+            digit_profile=parse_digit_profile(read("digit_profile.json")),
             mad_threshold=float(read("mad_threshold.json", "mad_threshold")),
             production_k_fraction=float(
                 read("production_k_fraction.json", "production_k_fraction")
@@ -103,31 +117,53 @@ def promote_if_better(candidate_metric: float, current_metric: float) -> bool:
     return candidate_metric >= current_metric
 
 
+class PromotionDecision(NamedTuple):
+    promoted: bool
+    code: str  # stable identifier, written literally below; never derived from ``reason``
+    reason: str  # human-readable explanation
+
+
 def promotion_decision(
     candidate_metric: float,
     current_metric: float | None,
     random_rate: float,
     same_holdout: bool = True,
-) -> tuple[bool, str]:
-    """Promotion decision and its reason.
+) -> PromotionDecision:
+    """Promotion decision, its code and its reason.
 
     Without a production version (``current_metric is None``) the candidate is the first version
-    of record and is always promoted, flagged when it does not beat the random baseline.
-    Otherwise the two hit rates are compared only when both runs were scored on the same frozen
-    holdout (equal ``holdout_hash`` tags); if not, the candidate is not promoted.
+    of record and is always promoted, flagged when it does not beat the random baseline (a hit
+    rate equal to random does not beat it). Otherwise the two hit rates are compared only when
+    both runs were scored on the same frozen holdout (equal ``holdout_hash`` tags); if not, the
+    candidate is not promoted.
 
     The frozen holdout is reused here by the gate: it already gave the final report of every run
     in Task 4a, and promotion decisions are reported separately from the independent evaluation.
     """
     if current_metric is None:
         if candidate_metric > random_rate:
-            return True, "first version"
-        return True, "first version; below random"
+            return PromotionDecision(True, "first_version", "first version")
+        return PromotionDecision(True, "first_version_below_random", "first version; below random")
     if not same_holdout:
-        return False, HOLDOUT_MISMATCH
-    promoted = promote_if_better(candidate_metric, current_metric)
-    sign = ">=" if promoted else "<"
-    return promoted, f"candidate {candidate_metric:.4f} {sign} production {current_metric:.4f}"
+        return PromotionDecision(False, "holdout_mismatch", "holdout mismatch")
+    if promote_if_better(candidate_metric, current_metric):
+        reason = f"candidate {candidate_metric:.4f} >= production {current_metric:.4f}"
+        return PromotionDecision(True, "not_worse", reason)
+    reason = f"candidate {candidate_metric:.4f} < production {current_metric:.4f}"
+    return PromotionDecision(False, "worse", reason)
+
+
+def check_packaged_parity(family: str, packaged_metric: float, logged_metric: float) -> None:
+    """Refuse a LightGBM package whose holdout hit rate differs from its run's logged value.
+
+    The isolation forest is exempt: clipping its scaled scores to [0, 1] can tie entries at the
+    top-K boundary, so its packaged value may legitimately differ.
+    """
+    if family == "lgbm" and not np.isclose(packaged_metric, logged_metric, rtol=0, atol=1e-12):
+        raise ValueError(
+            f"packaged model parity failed: holdout hit rate {packaged_metric} "
+            f"differs from the run's logged {logged_metric}"
+        )
 
 
 def _holdout_hit_rate(model: RiskModel, holdout_lines: pd.DataFrame) -> float:
@@ -170,8 +206,10 @@ def register_and_promote(
 
     The gate compares ``holdout_topk_hit_rate`` as logged on the candidate's run and on the
     current production version's run, and only when both runs carry the same ``holdout_hash``.
-    Returns ``(version, promoted, reason)``; the reason and decision are logged as run tags and
-    model version tags.
+    Returns ``(version, promoted, reason)``; the decision, its code and its reason are logged as
+    run tags and model version tags. A run that already holds a packaged model is refused, so
+    each version's reference bundle on its run can never be overwritten by a later registration.
+    For LightGBM, the packaged model must reproduce the run's logged holdout hit rate.
 
     Train/serve code skew: the model is logged with ``code_paths`` holding a copy of the
     ``jerisk`` package as it is at logging time (uncommitted changes included), and MLflow puts
@@ -182,6 +220,8 @@ def register_and_promote(
     ``jerisk`` before loading the model may keep using it.
     """
     client = mlflow.MlflowClient()
+    if client.list_artifacts(run_id, BUNDLE_DIR) or client.list_artifacts(run_id, MODEL_NAME):
+        raise ValueError(f"run {run_id} already holds a packaged model; register a run only once")
     candidate_run = client.get_run(run_id).data
     candidate_metric = candidate_run.metrics[GATE_METRIC]
     current_metric, same_holdout = None, True
@@ -192,9 +232,9 @@ def register_and_promote(
         same_holdout = candidate_run.tags.get("holdout_hash") == current_run.data.tags.get(
             "holdout_hash"
         )
-    promoted, reason = promotion_decision(
-        candidate_metric, current_metric, random_rate, same_holdout
-    )
+    decision = promotion_decision(candidate_metric, current_metric, random_rate, same_holdout)
+    packaged_metric = _holdout_hit_rate(model, holdout_lines)
+    check_packaged_parity(model.family, packaged_metric, candidate_metric)
 
     requirements = [f"{p}=={installed_version(p)}" for p in _RUNTIME_PACKAGES]
     with mlflow.start_run(run_id=run_id):
@@ -208,13 +248,17 @@ def register_and_promote(
         with tempfile.TemporaryDirectory() as tmp:
             _write_bundle(bundle, Path(tmp))
             mlflow.log_artifacts(tmp, artifact_path=BUNDLE_DIR)
-        mlflow.log_metric("packaged_holdout_topk_hit_rate", _holdout_hit_rate(model, holdout_lines))
+        mlflow.log_metric("packaged_holdout_topk_hit_rate", packaged_metric)
 
     version = mlflow.register_model(info.model_uri, REGISTERED_MODEL).version
-    if promoted:
+    if decision.promoted:
         client.set_registered_model_alias(REGISTERED_MODEL, PRODUCTION_ALIAS, version)
-    tags = {"promoted": str(promoted).lower(), "promotion_reason": reason}
+    tags = {
+        "promoted": str(decision.promoted).lower(),
+        "promotion_code": decision.code,
+        "promotion_reason": decision.reason,
+    }
     for key, value in tags.items():
         client.set_tag(run_id, key, value)
         client.set_model_version_tag(REGISTERED_MODEL, version, key, value)
-    return str(version), promoted, reason
+    return str(version), decision.promoted, decision.reason

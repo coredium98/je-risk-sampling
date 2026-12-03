@@ -15,11 +15,15 @@ from jerisk.features.build import entry_labels, fit_reference
 from jerisk.registry import (
     PRODUCTION_ALIAS,
     REGISTERED_MODEL,
+    build_reference_bundle,
+    check_packaged_parity,
     load_reference_bundle,
+    parse_digit_profile,
     promote_if_better,
     promotion_decision,
+    register_and_promote,
 )
-from jerisk.training.flow import training_flow
+from jerisk.training.flow import best_params, training_flow
 from jerisk.training.risk_model import RiskModel, fit_risk_model
 
 N_TRIALS = 2
@@ -134,6 +138,8 @@ def test_outcome_matches_the_registry(tiny_flow, packaged_tiny, tiny_parts):
     tags = client().get_run(tiny_flow.run_id).data.tags
     assert tags["promotion_reason"] == tiny_flow.reason
     assert tags["promoted"] == "true"
+    assert tags["promotion_code"] == "first_version"
+    assert version.tags["promotion_code"] == "first_version"
 
 
 def test_one_row_per_entry_and_extra_columns_ignored(packaged_tiny, holdout_lines):
@@ -175,22 +181,27 @@ def test_extra_audited_lines_need_validate_ledger(mlflow_tmp, sample_ledger):
 
 
 @pytest.mark.parametrize(
-    ("candidate", "current", "random_rate", "promoted", "reason"),
+    ("candidate", "current", "random_rate", "promoted", "code", "reason"),
     [
-        (0.5, None, 0.01, True, "first version"),
-        (0.01, None, 0.01, True, "first version; below random"),
-        (0.4, 0.3, 0.01, True, "candidate 0.4000 >= production 0.3000"),
-        (0.3, 0.3, 0.01, True, "candidate 0.3000 >= production 0.3000"),
-        (0.2, 0.3, 0.01, False, "candidate 0.2000 < production 0.3000"),
+        (0.5, None, 0.01, True, "first_version", "first version"),
+        (0.01, None, 0.01, True, "first_version_below_random", "first version; below random"),
+        (0.4, 0.3, 0.01, True, "not_worse", "candidate 0.4000 >= production 0.3000"),
+        (0.3, 0.3, 0.01, True, "not_worse", "candidate 0.3000 >= production 0.3000"),
+        (0.2, 0.3, 0.01, False, "worse", "candidate 0.2000 < production 0.3000"),
     ],
 )
-def test_promotion_decision(candidate, current, random_rate, promoted, reason):
-    assert promotion_decision(candidate, current, random_rate) == (promoted, reason)
+def test_promotion_decision(candidate, current, random_rate, promoted, code, reason):
+    assert promotion_decision(candidate, current, random_rate) == (promoted, code, reason)
 
 
 def test_promotion_requires_the_same_holdout():
-    assert promotion_decision(0.9, 0.3, 0.01, same_holdout=False) == (False, "holdout mismatch")
-    assert promotion_decision(0.9, None, 0.01, same_holdout=False) == (True, "first version")
+    assert promotion_decision(0.9, 0.3, 0.01, same_holdout=False) == (
+        False,
+        "holdout_mismatch",
+        "holdout mismatch",
+    )
+    first = promotion_decision(0.9, None, 0.01, same_holdout=False)
+    assert first == (True, "first_version", "first version")
 
 
 def test_risk_model_never_packages_tier_j(tiny_parts):
@@ -299,7 +310,9 @@ def test_different_holdout_is_not_promoted(mlflow_tmp):
     client().set_tag(first.run_id, "holdout_hash", "forged")
     second = training_flow(FIXTURE, n_trials=N_TRIALS)
     assert not second.promoted and second.reason == "holdout mismatch"
-    assert client().get_run(second.run_id).data.tags["promotion_reason"] == "holdout mismatch"
+    tags = client().get_run(second.run_id).data.tags
+    assert tags["promotion_reason"] == "holdout mismatch"
+    assert tags["promotion_code"] == "holdout_mismatch"
     alias = client().get_model_version_by_alias(REGISTERED_MODEL, PRODUCTION_ALIAS)
     assert str(alias.version) == first.version
 
@@ -327,3 +340,45 @@ def test_prefect_home_is_temporary(prefect_harness):
     from prefect.settings import get_current_settings
 
     assert Path(get_current_settings().home) == prefect_harness
+
+
+# --- fix round 2: remaining review minors -------------------------------------------------
+
+
+def test_a_run_is_registered_at_most_once(mlflow_tmp, tiny_parts):
+    outcome = training_flow(FIXTURE, n_trials=N_TRIALS)
+    train, holdout = tiny_parts
+    run = client().get_run(outcome.run_id)
+    model = fit_risk_model(
+        train, run.data.params["family"], run.data.params["tiers"], best_params(outcome.run_id), 42
+    )
+    bundle = build_reference_bundle(train, holdout, model)
+    versions_before = len(client().search_model_versions(f"name = '{REGISTERED_MODEL}'"))
+    with pytest.raises(ValueError, match="already"):
+        register_and_promote(outcome.run_id, model, bundle, holdout, random_rate=0.0)
+    assert len(client().search_model_versions(f"name = '{REGISTERED_MODEL}'")) == versions_before
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"digits": list(range(9)), "profile": [1 / 9] * 9},
+        {"digits": list(range(1, 10)), "profile": [1 / 8] * 8},
+        {"profile": [1 / 9] * 9},
+    ],
+)
+def test_digit_profile_layout_is_checked(payload):
+    with pytest.raises(ValueError, match="digit"):
+        parse_digit_profile(payload)
+
+
+def test_digit_profile_layout_accepted():
+    profile = parse_digit_profile({"digits": list(range(1, 10)), "profile": [1 / 9] * 9})
+    assert profile.shape == (9,) and profile.sum() == pytest.approx(1)
+
+
+def test_packaged_parity_is_required_for_lgbm():
+    check_packaged_parity("lgbm", 0.6078431372549019, 0.6078431372549019)
+    with pytest.raises(ValueError, match="parity"):
+        check_packaged_parity("lgbm", 0.5, 0.6078)
+    check_packaged_parity("iforest", 0.5, 0.6078)  # clipping can tie entries: not enforced
