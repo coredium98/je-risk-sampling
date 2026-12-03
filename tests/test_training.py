@@ -6,7 +6,13 @@ import pytest
 
 from jerisk.data.split import entry_ids_hash, holdout_split, split_by_year
 from jerisk.training.flow import EXPERIMENT_NAME, run_experiments
-from jerisk.training.models import ExperimentResult, data_sha, select_best
+from jerisk.training.models import (
+    IFOREST_GRID,
+    ExperimentResult,
+    data_sha,
+    iforest_configs,
+    select_best,
+)
 
 N_TRIALS = 2
 
@@ -193,3 +199,51 @@ def test_run_experiments_rejects_zero_trials(tiny_split, mlflow_uri):
     train, holdout, _ = tiny_split
     with pytest.raises(ValueError):
         run_experiments(train, holdout, n_trials=0)
+
+
+def _param_set(params: dict) -> frozenset:
+    return frozenset((k, str(v)) for k, v in params.items())
+
+
+def test_iforest_nested_runs_have_distinct_configurations(experiments_tiny):
+    experiment = mlflow.get_experiment_by_name(EXPERIMENT_NAME)
+    client = mlflow.MlflowClient()
+    for tiers in ("R", "RT", "RTJ"):
+        parent = experiments_tiny[f"iforest_{tiers}"].run_id
+        children = client.search_runs(
+            [experiment.experiment_id], filter_string=f"tags.mlflow.parentRunId = '{parent}'"
+        )
+        configs = {
+            _param_set({k: v for k, v in c.data.params.items() if k != "trial"}) for c in children
+        }
+        assert len(configs) == N_TRIALS
+
+
+def test_iforest_grid_only_varies_ranking_settings():
+    assert len(IFOREST_GRID) >= 40
+    assert {c["contamination"] for c in IFOREST_GRID} == {"auto"}
+    assert len({_param_set(c) for c in IFOREST_GRID}) == len(IFOREST_GRID)
+    assert {k for c in IFOREST_GRID for k in c} == {
+        "n_estimators",
+        "max_samples",
+        "max_features",
+        "contamination",
+    }
+
+
+@pytest.mark.parametrize("k", [1, 2, 20, len(IFOREST_GRID)])
+def test_iforest_draw_is_distinct_and_reproducible(k):
+    draw = iforest_configs(k, seed=42)
+    assert len({_param_set(c) for c in draw}) == k
+    assert draw == iforest_configs(k, seed=42)
+
+
+def test_iforest_draw_covers_the_grid_not_its_first_rows():
+    draw = iforest_configs(20, seed=42)
+    assert {_param_set(c) for c in draw} != {_param_set(c) for c in IFOREST_GRID[:20]}
+    assert draw != iforest_configs(20, seed=7)
+
+
+def test_iforest_draw_rejects_a_budget_larger_than_the_grid():
+    with pytest.raises(ValueError):
+        iforest_configs(len(IFOREST_GRID) + 1, seed=42)

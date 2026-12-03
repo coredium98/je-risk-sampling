@@ -60,23 +60,28 @@ def data_sha(lines: pd.DataFrame) -> str:
     return digest.hexdigest()
 
 
-# Isolation forest: a fixed grid enumerated in a fixed order. ``contamination`` is the outermost
-# axis, so the first 12 configurations cover every (n_estimators, max_samples) pair. It only sets
-# the ``predict`` threshold and does not change the ``score_samples`` ranking; it is kept to log
-# the full sklearn configuration. ``max_samples`` uses fractions so it never exceeds a fold size.
+# Isolation forest grid: only settings that change the ``score_samples`` ranking. ``contamination``
+# is fixed at "auto" because it only sets the ``predict`` threshold, never the ranking; it is kept
+# in each configuration so the full sklearn setting is logged. ``max_samples`` is "auto" or a
+# fraction, so it never exceeds a fold size. 4 x 4 x 3 = 48 configurations.
 IFOREST_GRID: tuple[dict, ...] = tuple(
-    {"contamination": c, "n_estimators": n, "max_samples": m}
-    for c, n, m in itertools.product(
-        ("auto", 0.01, 0.05), (100, 200, 400), ("auto", 0.25, 0.5, 1.0)
+    {"n_estimators": n, "max_samples": m, "max_features": f, "contamination": "auto"}
+    for n, m, f in itertools.product(
+        (50, 100, 200, 400), ("auto", 0.25, 0.5, 1.0), (0.5, 0.75, 1.0)
     )
 )
 
 
-def iforest_configs(n_trials: int) -> list[dict]:
-    """First ``n_trials`` grid configurations; the grid must be large enough for the budget."""
+def iforest_configs(n_trials: int, seed: int) -> list[dict]:
+    """``n_trials`` distinct grid configurations drawn without replacement by a seeded RNG.
+
+    The same seed always draws the same configurations in the same order; the draw spans the
+    whole grid rather than its first rows. Raises if the budget exceeds the grid size.
+    """
     if n_trials > len(IFOREST_GRID):
         raise ValueError(f"n_trials={n_trials} exceeds the {len(IFOREST_GRID)}-config grid")
-    return [dict(c) for c in IFOREST_GRID[:n_trials]]
+    picks = np.random.default_rng(seed).choice(len(IFOREST_GRID), size=n_trials, replace=False)
+    return [dict(IFOREST_GRID[i]) for i in picks]
 
 
 def iforest_scores(

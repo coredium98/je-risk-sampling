@@ -222,10 +222,13 @@ def _search(ctx: _Context, family: str, tiers: str, n_trials: int) -> list[dict]
     """Same budget for both families: ``n_trials`` configurations, each scored by CV.
 
     LightGBM uses Optuna TPE maximising the mean CV top-K hit rate; the isolation forest
-    takes the first ``n_trials`` configurations of its fixed grid.
+    draws ``n_trials`` distinct configurations of its fixed grid with a seeded RNG.
     """
     if family == "iforest":
-        return [_trial(ctx, family, tiers, i, p) for i, p in enumerate(iforest_configs(n_trials))]
+        return [
+            _trial(ctx, family, tiers, i, p)
+            for i, p in enumerate(iforest_configs(n_trials, ctx.seed))
+        ]
     trials: list[dict] = []
 
     def objective(trial: optuna.Trial) -> float:
