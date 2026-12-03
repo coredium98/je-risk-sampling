@@ -1,6 +1,6 @@
 # Journal Entry Risk Sampling
 
-An MLOps system that scores journal entries for audit risk, builds reproducible risk-based samples, and monitors the population: in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates.
+The goal: an MLOps system that will score journal entries for audit risk, build reproducible risk-based samples, and monitor the population, because in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates. **Status: in progress** — data, features, audit metrics and the frontend exist; training, the API, monitoring and the Compose stack do not yet.
 
 ## Problem
 
@@ -94,13 +94,13 @@ _To be completed._
 
 Roles:
 
-- Zacharie Houle: lead, design decisions, final review, sole merger, authors the audit-judgement parts.
+- Zacharie Houle: lead, design decisions, final review and approval of every PR, authors the audit-judgement parts. Merges are his decision; from PR #2 on, Claude executes them at his request, after his approval.
 - Claude: authors and reviews PRs.
 - Codex: authors and reviews PRs.
 
-Review rule: no PR is reviewed only by its author. Every agent PR gets Zacharie's Approve with real comments before merge. Squash merges are disabled.
+Review rule, adopted after PR #1: no PR is reviewed only by its author, and no PR is merged before an agent review **and** Zacharie's approval. PR #1 was merged without independent teammate review or recorded GitHub approval (only Claude's own internal review ran) — a recorded exception (see `docs/field-journal.md`, 2026-12-03, and [PR #1](https://github.com/coredium98/je-risk-sampling/pull/1)). GitHub states that "pull request authors cannot approve their own pull requests"; every PR here is opened from Zacharie's account `coredium98`, so Zacharie, acting from that account, cannot use GitHub's Approve. His approval is recorded as his own comment ("Approved — Zacharie") on the PR. Squash merges are disabled.
 
-Solo work was approved by the instructor; the AI-teammate setup is being confirmed in writing.
+Solo work was approved by the instructor. Zacharie is the only human on the team.
 
 ## Data attribution
 
