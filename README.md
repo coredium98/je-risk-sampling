@@ -98,7 +98,7 @@ Roles:
 - Claude: authors and reviews PRs.
 - Codex: authors and reviews PRs.
 
-Review rule, adopted after PR #1: no PR is reviewed only by its author, and no PR is merged before an agent review **and** Zacharie's approval. PR #1 was merged without any review — a recorded exception (see `docs/field-journal.md`, 2026-12-03, and [PR #1](https://github.com/coredium98/je-risk-sampling/pull/1)). GitHub states that "pull request authors cannot approve their own pull requests"; every PR here is opened from Zacharie's account `coredium98`, so Zacharie, acting from that account, cannot use GitHub's Approve. His approval is recorded as his own comment ("Approved — Zacharie") on the PR. Squash merges are disabled.
+Review rule, adopted after PR #1: no PR is reviewed only by its author, and no PR is merged before an agent review **and** Zacharie's approval. PR #1 was merged without independent teammate review or recorded GitHub approval (only Claude's own internal review ran) — a recorded exception (see `docs/field-journal.md`, 2026-12-03, and [PR #1](https://github.com/coredium98/je-risk-sampling/pull/1)). GitHub states that "pull request authors cannot approve their own pull requests"; every PR here is opened from Zacharie's account `coredium98`, so Zacharie, acting from that account, cannot use GitHub's Approve. His approval is recorded as his own comment ("Approved — Zacharie") on the PR. Squash merges are disabled.
 
 Solo work was approved by the instructor. Zacharie is the only human on the team.
 
