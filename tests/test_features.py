@@ -1,11 +1,16 @@
+import numpy as np
+import pandas as pd
 import pytest
 from helpers import make_entry
 
+from jerisk.data.schema import TRAINING_COLUMNS
+from jerisk.data.split import holdout_split, split_by_year
 from jerisk.features.build import (
     ReferenceStats,
     build_entry_features,
     entry_amounts,
     entry_labels,
+    fit_reference,
 )
 
 RT = frozenset({"R", "T"})
@@ -16,6 +21,41 @@ def test_known_entry_features(ref):
     f = f.iloc[0]
     assert f.is_weekend == 1 and f.is_after_hours == 1 and f.is_round_100 == 1
     assert f.first_digit == 2
+
+
+@pytest.mark.parametrize(
+    ("amount", "digit", "round_100"),
+    [
+        (0.01, 1, 0),
+        (0.05, 5, 0),
+        (9999.99, 9, 0),
+        (2000.00, 2, 1),
+        (2050.00, 2, 0),
+        (10_000_000.00, 1, 1),
+    ],
+)
+def test_amount_features_from_cents(ref, amount, digit, round_100):
+    f = build_entry_features(make_entry(amount=amount), ref, frozenset({"R"})).iloc[0]
+    assert f.first_digit == digit and f.is_round_100 == round_100
+
+
+def test_sub_cent_total_is_rejected(ref):
+    with pytest.raises(ValueError, match="x_1"):
+        build_entry_features(make_entry(amount=0.001), ref, RT)
+
+
+def test_reference_is_fitted_on_training_only(ref, sample_ledger):
+    train, holdout, _ = holdout_split(split_by_year(sample_ledger)[0])
+    assert ref == fit_reference(train)
+    # a user and an account that exist only in the holdout are unknown to a train-only reference
+    only = holdout[holdout["posting_id"] == holdout["posting_id"].iloc[0]].copy()
+    only["user"] = "HoldoutOnly"
+    only.loc[only["cd_flag"] == "D", "gl_account"] = 9998
+    fitted = fit_reference(pd.concat([train, only]))  # what a leaky fixture would learn
+    assert "HoldoutOnly" in fitted.users and 9998 in fitted.accounts
+    assert "HoldoutOnly" not in ref.users and 9998 not in ref.accounts
+    f = build_entry_features(only, ref, frozenset({"R"})).iloc[0]
+    assert f.user_unknown == 1 and f.account_unknown == 1
 
 
 def test_tier_R_has_no_time_or_jet(ref, sample_ledger):
@@ -45,14 +85,28 @@ def test_known_user_and_account_onehot(ref):
 
 def test_columns_stable_between_train_and_serve(ref, sample_ledger):
     full = build_entry_features(sample_ledger, ref, RT)
-    one = build_entry_features(make_entry(), ref, RT)
+    serving = make_entry()[list(TRAINING_COLUMNS)]  # exactly what the API can provide
+    one = build_entry_features(serving, ref, RT)
     assert list(full.columns) == list(one.columns)
+
+
+def test_entry_alone_equals_entry_in_batch(ref, sample_ledger):
+    # unknown account: scored through the pooled quantiles, alone or in a batch
+    extra = make_entry(amount=1234.56, gl_account=9999)
+    batch = pd.concat([sample_ledger, extra], ignore_index=True)
+    alone = build_entry_features(extra[list(TRAINING_COLUMNS)], ref, RT).loc["x_1"]
+    in_batch = build_entry_features(batch, ref, RT).loc["x_1"]
+    pd.testing.assert_series_equal(alone, in_batch, check_names=False)
+    pooled = np.asarray(ref.pooled_quantiles)
+    expected = np.searchsorted(pooled, 1234.56, side="right") / len(pooled)
+    assert alone["amount_pct_in_account"] == pytest.approx(expected)
+    assert 0 < expected < 1  # not a constant percentile
 
 
 def test_amount_is_sum_of_debits(sample_ledger):
     amounts = entry_amounts(sample_ledger)
     debits = sample_ledger[sample_ledger.cd_flag == "D"].groupby("posting_id")["amount"].sum()
-    assert amounts.loc[debits.index].equals(debits.rename(amounts.name))
+    pd.testing.assert_series_equal(amounts.loc[debits.index], debits.rename(amounts.name))
     f = entry_amounts(make_entry(amount=250.0))
     assert f.iloc[0] == 250.0
 

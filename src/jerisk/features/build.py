@@ -17,9 +17,20 @@ def _debits(lines: pd.DataFrame) -> pd.DataFrame:
     return lines[lines["cd_flag"] == "D"]
 
 
+def entry_cents(lines: pd.DataFrame) -> pd.Series:
+    """Sum of debit-line amounts per entry in integer cents (amounts are in cents by contract)."""
+    debits = _debits(lines)
+    cents = (debits["amount"] * 100).round().astype("int64")
+    return cents.groupby(debits["posting_id"]).sum().rename("amount_cents")
+
+
 def entry_amounts(lines: pd.DataFrame) -> pd.Series:
-    """Sum of debit-line amounts per entry, indexed by ``posting_id``."""
-    return _debits(lines).groupby("posting_id")["amount"].sum().rename("amount_total")
+    """Sum of debit-line amounts per entry, indexed by ``posting_id`` (derived from cents)."""
+    return (entry_cents(lines) / 100).rename("amount_total")
+
+
+def _leading_digit(cents: int) -> int:
+    return int(str(cents)[0]) if cents >= 1 else 0
 
 
 def entry_labels(lines: pd.DataFrame) -> pd.Series:
@@ -88,7 +99,11 @@ def _percentile(amounts: pd.Series, main: pd.Series, ref: ReferenceStats) -> pd.
 
 def _tier_r(lines: pd.DataFrame, ref: ReferenceStats) -> pd.DataFrame:
     by_entry = lines.groupby("posting_id")
+    cents = entry_cents(lines)
     amount = entry_amounts(lines)
+    sub_cent = cents.index[cents < 1].tolist()
+    if sub_cent:
+        raise ValueError(f"entries with a debit total below 1 cent: {sub_cent[:5]}")
     no_debit = sorted(set(lines["posting_id"]) - set(amount.index))
     if no_debit:
         raise ValueError(f"entries without a debit line: {no_debit[:5]}")
@@ -98,9 +113,9 @@ def _tier_r(lines: pd.DataFrame, ref: ReferenceStats) -> pd.DataFrame:
     out["amount_total"] = amount
     out["amount_log"] = np.log1p(amount)
     out["amount_pct_in_account"] = _percentile(amount, main, ref)
-    # 0 only for non-positive totals (not expected in valid ledgers)
-    out["first_digit"] = amount.map(lambda a: int(f"{a:.2f}".lstrip("0.")[0]) if a > 0 else 0)
-    out["is_round_100"] = ((amount * 100).round().astype("int64") % 10_000 == 0).astype(int)
+    # first digit of the cents total equals the first digit of the currency value (2000.00 -> 2)
+    out["first_digit"] = cents.map(_leading_digit)
+    out["is_round_100"] = (cents % 10_000 == 0).astype(int)
     out["n_lines"] = by_entry.size()
     out["n_debit_lines"] = (lines["cd_flag"] == "D").groupby(lines["posting_id"]).sum()
     out["n_credit_lines"] = out["n_lines"] - out["n_debit_lines"]
@@ -132,6 +147,7 @@ def _tier_t(lines: pd.DataFrame) -> pd.DataFrame:
     out = pd.DataFrame(index=first.index)
     out["is_weekend"] = (entered.dt.day_of_week >= 5).astype(int)
     out["posting_hour"] = entered.dt.hour
+    # 19:00 is inclusive: hour >= 19 counts as after hours
     out["is_after_hours"] = ((out["posting_hour"] < 7) | (out["posting_hour"] >= 19)).astype(int)
     out["delay_doc_to_post_days"] = (posted - first["document_date"]).dt.days
     out["delay_post_to_entry_days"] = (entered.dt.normalize() - posted).dt.days
