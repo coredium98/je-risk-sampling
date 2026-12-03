@@ -1,0 +1,148 @@
+"""Frontend: one-entry form that scores a journal entry through the Model API."""
+
+import os
+
+import httpx
+from api_contract import message_for
+from flask import Flask, render_template, request
+
+DEFAULT_API_URL = "http://api:8000"
+TIMEOUT_SECONDS = 5.0
+HEADER_FIELDS = ("posting_id", "posting_date", "document_date", "entered_date", "user", "text")
+BAND_LABELS = {"low": "Low risk", "review": "Review", "high": "High risk"}
+LINE_KEYS = ("gl_account", "amount", "cd_flag", "tax_rate")
+DEFAULT_LINES = [
+    {"gl_account": "", "amount": "", "cd_flag": "D", "tax_rate": "0"},
+    {"gl_account": "", "amount": "", "cd_flag": "C", "tax_rate": "0"},
+]
+
+
+class ServiceUnavailable(Exception):
+    """Network failure, 5xx, or an answer that does not follow the contract."""
+
+
+class ModelNotReady(Exception):
+    """The model API answered 503."""
+
+
+def _number(raw: str, cast):
+    """Cast a form value; keep the raw text when it is not a number so the API reports it."""
+    try:
+        return cast(raw)
+    except ValueError:
+        return raw
+
+
+def read_form(form) -> tuple[dict, list[dict]]:
+    header = {name: form.get(name, "").strip() for name in HEADER_FIELDS}
+    columns = [form.getlist(key) for key in LINE_KEYS]
+    lines = [dict(zip(LINE_KEYS, row, strict=True)) for row in zip(*columns, strict=False)]
+    return header, lines or [dict(line) for line in DEFAULT_LINES]
+
+
+def build_payload(header: dict, lines: list[dict]) -> dict:
+    payload = {name: value for name, value in header.items() if value}
+    entered = payload.get("entered_date", "")
+    if len(entered) == 16:  # datetime-local sends no seconds
+        payload["entered_date"] = entered + ":00"
+    payload["user"] = header["user"]
+    payload["text"] = header["text"]
+    out_lines = []
+    for line in lines:
+        item = {}
+        if line["gl_account"].strip():
+            item["gl_account"] = _number(line["gl_account"].strip(), int)
+        if line["amount"].strip():
+            item["amount"] = _number(line["amount"].strip(), float)
+        if line["cd_flag"].strip():
+            item["cd_flag"] = line["cd_flag"].strip()
+        item["tax_rate"] = _number(line["tax_rate"].strip() or "0", float)
+        out_lines.append(item)
+    payload["lines"] = out_lines
+    return payload
+
+
+def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None = None) -> Flask:
+    app = Flask(__name__)
+    base_url = api_url or os.environ.get("API_URL", DEFAULT_API_URL)
+    http = httpx.Client(base_url=base_url, timeout=TIMEOUT_SECONDS, transport=transport)
+
+    def api_ready() -> bool:
+        try:
+            response = http.get("/health")
+            return response.status_code == 200 and response.json().get("status") == "ready"
+        except (httpx.HTTPError, ValueError, AttributeError):
+            raise ServiceUnavailable from None
+
+    def score(payload: dict) -> tuple[dict | None, list[dict]]:
+        try:
+            response = http.post("/score", json=payload)
+        except httpx.HTTPError:
+            raise ServiceUnavailable from None
+        if response.status_code == 503:
+            raise ModelNotReady
+        try:
+            body = response.json()
+            if response.status_code == 200:
+                return {
+                    "score": float(body["score"]),
+                    "band": body["band"],
+                    "model_version": body.get("model_version"),
+                }, []
+            if response.status_code == 422:
+                return None, [(e.get("code"), str(e.get("field", ""))) for e in body["errors"]]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass
+        raise ServiceUnavailable
+
+    def placed_errors(raw: list, row_count: int) -> tuple[dict, list]:
+        """Messages keyed by field; fields with no input on the page go to a general list."""
+        known = set(HEADER_FIELDS) | {"lines"}
+        known |= {f"lines.{i}.{k}" for i in range(row_count) for k in LINE_KEYS}
+        by_field: dict[str, list[str]] = {}
+        general: list[str] = []
+        for code, field in raw:
+            message = message_for(code)
+            target = by_field.setdefault(field, []) if field in known else general
+            if message not in target:
+                target.append(message)
+        return by_field, general
+
+    @app.route("/", methods=["GET", "POST"])
+    def index():
+        context = {
+            "header": {name: "" for name in HEADER_FIELDS},
+            "lines": [dict(line) for line in DEFAULT_LINES],
+            "errors": {},
+            "general_errors": [],
+            "result": None,
+            "banner": None,
+            "disabled": False,
+        }
+        if request.method == "POST":
+            context["header"], context["lines"] = read_form(request.form)
+        try:
+            if not api_ready():
+                raise ModelNotReady
+            if request.method == "POST":
+                payload = build_payload(context["header"], context["lines"])
+                result, raw_errors = score(payload)
+                if result:
+                    result["label"] = BAND_LABELS.get(result["band"], result["band"])
+                    result["percent"] = f"{result['score'] * 100:.1f}%"
+                    context["result"] = result
+                else:
+                    context["errors"], context["general_errors"] = placed_errors(
+                        raw_errors, len(context["lines"])
+                    )
+        except ModelNotReady:
+            context["banner"] = "warming"
+            context["disabled"] = True
+        except ServiceUnavailable:
+            context["banner"] = "unavailable"
+        return render_template("score.html", **context)
+
+    return app
+
+
+app = create_app()

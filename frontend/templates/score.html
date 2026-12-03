@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% macro field_errors(name) %}
+  {% for message in errors.get(name, []) %}<p class="error" id="err-{{ name }}-{{ loop.index }}" role="alert">{{ message }}</p>{% endfor %}
+{% endmacro %}
+{% macro line_row(i, line) %}
+  <tr>
+    <td>
+      <label for="gl_account_{{ i }}">Account</label>
+      <input id="gl_account_{{ i }}" name="gl_account" inputmode="numeric" value="{{ line.gl_account }}">
+      {{ field_errors("lines.%d.gl_account"|format(i)) }}
+    </td>
+    <td>
+      <label for="amount_{{ i }}">Amount</label>
+      <input id="amount_{{ i }}" name="amount" inputmode="decimal" value="{{ line.amount }}">
+      {{ field_errors("lines.%d.amount"|format(i)) }}
+    </td>
+    <td>
+      <label for="cd_flag_{{ i }}">Debit/credit</label>
+      <select id="cd_flag_{{ i }}" name="cd_flag">
+        <option value="D"{% if line.cd_flag == "D" %} selected{% endif %}>Debit</option>
+        <option value="C"{% if line.cd_flag == "C" %} selected{% endif %}>Credit</option>
+      </select>
+      {{ field_errors("lines.%d.cd_flag"|format(i)) }}
+    </td>
+    <td>
+      <label for="tax_rate_{{ i }}">Tax rate</label>
+      <input id="tax_rate_{{ i }}" name="tax_rate" inputmode="decimal" value="{{ line.tax_rate }}">
+      {{ field_errors("lines.%d.tax_rate"|format(i)) }}
+    </td>
+  </tr>
+{% endmacro %}
+{% block content %}
+{% if banner == "warming" %}
+  <div class="banner warming" role="status">Model warming up. Please try again in a moment.</div>
+{% elif banner == "unavailable" %}
+  <div class="banner unavailable" role="alert">The scoring service is unavailable, please retry.</div>
+{% endif %}
+{% if result %}
+  <section class="result" aria-labelledby="result-title">
+    <h2 id="result-title">Risk score</h2>
+    <p><strong>{{ result.percent }}</strong> &mdash; {{ result.label }}</p>
+    <p class="small">Model version {{ result.model_version }}</p>
+  </section>
+{% endif %}
+{% for message in general_errors %}<p class="error" role="alert">{{ message }}</p>{% endfor %}
+<form method="post" action="/">
+  <fieldset{% if disabled %} disabled{% endif %}>
+    <legend>Entry</legend>
+    {% for name, label, kind in [("posting_id", "Posting ID (optional)", "text"), ("posting_date", "Posting date", "date"), ("document_date", "Document date", "date"), ("entered_date", "Entered at", "datetime-local"), ("user", "User", "text"), ("text", "Description", "text")] %}
+      <label for="{{ name }}">{{ label }}</label>
+      <input id="{{ name }}" name="{{ name }}" type="{{ kind }}" value="{{ header[name] }}">
+      {{ field_errors(name) }}
+    {% endfor %}
+    <h2>Lines</h2>
+    {{ field_errors("lines") }}
+    <table>
+      <tbody id="lines">
+        {% for line in lines %}{{ line_row(loop.index0, line) }}{% endfor %}
+      </tbody>
+    </table>
+    <p><button type="button" id="add-line">Add line</button></p>
+    <button type="submit">Score entry</button>
+  </fieldset>
+</form>
+<script>
+  document.getElementById("add-line").addEventListener("click", function () {
+    var body = document.getElementById("lines");
+    var row = body.lastElementChild.cloneNode(true);
+    var i = body.children.length;
+    row.querySelectorAll(".error").forEach(function (e) { e.remove(); });
+    row.querySelectorAll("input, select").forEach(function (el) {
+      el.id = el.name + "_" + i;
+      if (el.tagName === "INPUT") { el.value = el.name === "tax_rate" ? "0" : ""; }
+    });
+    row.querySelectorAll("label").forEach(function (l) {
+      l.htmlFor = l.nextElementSibling.id;
+    });
+    body.appendChild(row);
+  });
+</script>
+{% endblock %}
