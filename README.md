@@ -8,7 +8,7 @@ _To be completed._
 
 ## Architecture
 
-_To be completed._
+The full diagram and how to read it are in [docs/architecture.md](docs/architecture.md) (target architecture, updated as components land).
 
 ## Setup
 
