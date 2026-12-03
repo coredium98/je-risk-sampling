@@ -421,27 +421,28 @@ def best_params(run_id: str) -> dict:
     return chosen
 
 
-def audited_training_lines(extra: pd.DataFrame, ledger: pd.DataFrame) -> pd.DataFrame:
+def audited_training_lines(
+    extra: pd.DataFrame, train_lines: pd.DataFrame, holdout_lines: pd.DataFrame
+) -> pd.DataFrame:
     """Audited lines accepted for training, or an exception.
 
     ``validate_ledger(mode="training")`` must pass; its ``DataValidationError`` propagates with
-    its code. Ledger alerts (``ledger_alerts``) never reject. Each entry needs a ``posting_id``
-    unused in ``ledger`` (training part, frozen holdout and 2024), so the holdout and its hash
-    stay identical; and each entry must be a 2023 entry (first-line posting year), so 2024,
-    the monitoring year, never reaches training.
+    its code. Ledger alerts (``ledger_alerts``) never reject. No entry may reuse a ``posting_id``
+    of the training part or the frozen holdout, so the holdout and its hash stay identical.
+    Posting years are bounded by ``validate_ledger`` (2023-2024). Audited 2024 entries are
+    training data: they are DIB 2024 entries replayed by the simulator, so their ``posting_id``
+    also appears in the loaded 2024 lines by design, and retraining on released ground truth is
+    how audited data enters training (Task 9b).
     """
     validate_ledger(extra, mode="training")
-    reused = sorted(set(extra["posting_id"]) & set(ledger["posting_id"]))
+    taken = set(train_lines["posting_id"]) | set(holdout_lines["posting_id"])
+    reused = sorted(set(extra["posting_id"]) & taken)
     if reused:
         raise ValueError(
-            f"extra audited lines reuse {len(reused)} posting_id(s) of the ledger, "
-            f"first 5: {reused[:5]}"
+            f"extra audited lines reuse {len(reused)} posting_id(s) of the training part or the "
+            f"frozen holdout, first 5: {reused[:5]}"
         )
-    in_2023, in_2024 = split_by_year(extra)
-    if len(in_2024):
-        ids = list(dict.fromkeys(in_2024["posting_id"]))[:5]
-        raise ValueError(f"extra audited lines must be 2023 entries; 2024 entries: {ids}")
-    return in_2023
+    return extra
 
 
 @dataclass(frozen=True)
@@ -462,42 +463,44 @@ def training_flow(
     """Matrix, selection, packaging, registration and promotion, in one Prefect flow.
 
     ``data_path`` is a DIB ledger CSV; when None the checksum-verified download is used.
-    ``extra_audited_lines`` are audited 2023 ledger lines (see ``audited_training_lines``). They
-    join the training part of the tier sets without J (and the baselines) only: they carry no
-    JET flags, and the frozen holdout never changes. Every top-level run is tagged
-    ``extra_audited_entries`` (0 for the J tier sets), and runs that used them also
-    ``extra_audited_data_sha``. The tracking location comes from ``MLFLOW_TRACKING_URI``.
+    ``extra_audited_lines`` are audited ledger lines (see ``audited_training_lines``). They
+    join the training part of the R and RT tier sets only. The J tier sets train without them
+    (extras carry no JET flags), and the two baselines are fixed 2023 reference points that
+    never receive them. The frozen holdout never changes. Every top-level run is tagged
+    ``training_lines`` and ``extra_audited_entries`` (0 where extras are not used), and runs
+    that used them also ``extra_audited_data_sha``. The tracking location comes from ``MLFLOW_TRACKING_URI``.
 
     Single writer: run one ``training_flow`` per registered model at a time (see
     ``register_and_promote``).
     """
     lines = load_ledger(data_path if data_path is not None else fetch_dib(DEFAULT_CACHE_DIR))
     train, holdout, _ = holdout_split(split_by_year(lines)[0])  # frozen holdout, fixed seed
+    base_tags = {"training_lines": "2023 training part", "extra_audited_entries": "0"}
     if extra_audited_lines is None:
         fit_lines = train
-        results = run_experiments(
-            train, holdout, n_trials=n_trials, seed=SEED, run_tags={"extra_audited_entries": "0"}
-        )
+        results = run_experiments(train, holdout, n_trials=n_trials, seed=SEED, run_tags=base_tags)
     else:
-        extra = audited_training_lines(extra_audited_lines, lines)
+        extra = audited_training_lines(extra_audited_lines, train, holdout)
         fit_lines = pd.concat([train, extra], ignore_index=True)
         extra_tags = {
+            "training_lines": "2023 training part + extra audited lines",
             "extra_audited_entries": str(extra["posting_id"].nunique()),
             "extra_audited_data_sha": data_sha(extra),
         }
         non_j = tuple(t for t in TIER_SETS if not is_leaky(t))
         j_sets = tuple(t for t in TIER_SETS if is_leaky(t))
+        # Baselines and J tier sets: the 2023 training part only.
         results = run_experiments(
-            fit_lines, holdout, n_trials=n_trials, seed=SEED, tier_sets=non_j, run_tags=extra_tags
+            train, holdout, n_trials=n_trials, seed=SEED, tier_sets=j_sets, run_tags=base_tags
         )
         results |= run_experiments(
-            train,
+            fit_lines,
             holdout,
             n_trials=n_trials,
             seed=SEED,
-            tier_sets=j_sets,
+            tier_sets=non_j,
             baselines=False,
-            run_tags={"extra_audited_entries": "0"},
+            run_tags=extra_tags,
         )
     best = select_best(results)
     model = fit_risk_model(fit_lines, best.family, best.tiers, best_params(best.run_id), SEED)

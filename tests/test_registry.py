@@ -590,9 +590,12 @@ def test_extra_lines_reach_only_the_non_j_training_set(mlflow_tmp, extra_lines, 
     for name, run in runs.items():
         tags = run.data.tags
         assert tags["holdout_hash"] == holdout_hash  # the frozen holdout never moves
-        if "RTJ" in name:
+        if "RTJ" in name or name.startswith("baseline_"):
+            # Baselines are fixed 2023 reference points: they never receive extra lines.
             assert (tags["data_sha"], tags["extra_audited_entries"]) == (base_sha, "0")
+            assert tags["training_lines"] == "2023 training part"
         else:
+            assert tags["training_lines"] == "2023 training part + extra audited lines"
             assert (tags["data_sha"], tags["extra_audited_entries"]) == (with_extra, "3")
             assert tags["extra_audited_data_sha"] == data_sha(extra_lines)
     assert {"baseline_random", "baseline_jet", "lgbm_RT", "lgbm_RTJ"} <= set(runs)
@@ -609,20 +612,36 @@ def test_invalid_extra_lines_raise_the_validator_code(mlflow_tmp, extra_lines):
     assert mlflow.get_experiment_by_name(EXPERIMENT_NAME) is None  # nothing was run
 
 
-def test_extra_lines_overlapping_the_ledger_are_rejected(sample_ledger, extra_lines, tiny_parts):
+def test_extra_lines_overlapping_training_or_holdout_are_rejected(extra_lines, tiny_parts):
     train, holdout = tiny_parts
     for taken in (train["posting_id"].iloc[0], holdout["posting_id"].iloc[0]):
         clash = extra_lines.assign(posting_id=extra_lines["posting_id"].replace({"audit_1": taken}))
         with pytest.raises(ValueError, match="posting_id"):
-            audited_training_lines(clash, sample_ledger)
+            audited_training_lines(clash, train, holdout)
 
 
-def test_extra_lines_with_alerts_are_accepted(sample_ledger, extra_lines):
-    accepted = audited_training_lines(extra_lines, sample_ledger)
+def test_a_replayed_2024_ledger_entry_is_accepted(sample_ledger, tiny_parts):
+    """Audited 2024 extras are DIB 2024 entries replayed by the simulator: not a collision."""
+    train, holdout = tiny_parts
+    _, lines_2024 = split_by_year(sample_ledger)
+    replayed = lines_2024[lines_2024["posting_id"] == lines_2024["posting_id"].iloc[0]]
+    accepted = audited_training_lines(replayed, train, holdout)
+    assert set(accepted["posting_id"]) == set(replayed["posting_id"])
+
+
+def test_extra_lines_with_alerts_are_accepted(extra_lines, tiny_parts):
+    accepted = audited_training_lines(extra_lines, *tiny_parts)
     assert set(accepted["posting_id"]) == {"audit_1", "audit_2", "audit_3"}
 
 
-def test_extra_lines_must_be_2023_entries(sample_ledger, extra_lines):
-    later = pd.concat([extra_lines, _audited("audit_4", entered="2024-02-01 10:00:00")])
-    with pytest.raises(ValueError, match="2023"):
-        audited_training_lines(later, sample_ledger)
+def test_audited_2024_entry_reaches_training_and_holdout_is_unchanged(
+    mlflow_tmp, extra_lines, tiny_parts
+):
+    """Audited 2024 entries are training data: Task 9b retrains on released 2024 ground truth."""
+    _, holdout = tiny_parts
+    audited_2024 = pd.concat([extra_lines, _audited("audit_4", entered="2024-02-01 10:00:00")])
+    outcome = training_flow(FIXTURE, extra_audited_lines=audited_2024, n_trials=N_TRIALS)
+    assert "audit_4" in outcome.training_ids
+    tags = client().get_run(outcome.run_id).data.tags
+    assert tags["holdout_hash"] == entry_ids_hash(holdout["posting_id"])
+    assert tags["extra_audited_entries"] == "4"
