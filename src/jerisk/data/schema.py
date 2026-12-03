@@ -80,6 +80,8 @@ MARKING_MAX = 8
 # Columns checked for missing values besides the mode's required set: none. ``text`` is the one
 # required column allowed to be empty (an empty description is an alert, not a rejection).
 _NULLABLE_COLUMNS = frozenset({"text"})
+# An empty or whitespace-only identifier counts as missing; it would merge unrelated lines.
+_IDENTIFIER_COLUMNS = frozenset({"posting_id", "ref_id"})
 _DATE_COLUMNS = ("document_date", "posting_date", "entered_date")
 
 
@@ -125,10 +127,16 @@ def validate_ledger(df: pd.DataFrame, mode: Literal["full", "training"] = "full"
             "column_missing", f"missing required column(s): {', '.join(missing_cols)}"
         )
 
+    if len(df) == 0:
+        raise DataValidationError("extract_empty", "the ledger has no lines")
+
     for col in required:
         if col in _NULLABLE_COLUMNS:
             continue
-        if df[col].isna().any():
+        missing = df[col].isna()
+        if col in _IDENTIFIER_COLUMNS:
+            missing |= df[col].astype("string").str.strip() == ""
+        if missing.any():
             raise DataValidationError("value_missing", f"column {col}: missing value(s)")
 
     amount = df["amount"]
@@ -155,8 +163,8 @@ def validate_ledger(df: pd.DataFrame, mode: Literal["full", "training"] = "full"
             f"column cd_flag: only 'D' or 'C' allowed (entries: {_ids(df.loc[bad, 'posting_id'])})",
         )
 
-    sides = pd.crosstab(df["posting_id"], flags)
-    one_sided = sides[(sides.get("D", 0) == 0) | (sides.get("C", 0) == 0)].index
+    sides = pd.crosstab(df["posting_id"], flags).reindex(columns=["D", "C"], fill_value=0)
+    one_sided = sides[(sides["D"] == 0) | (sides["C"] == 0)].index
     if len(one_sided):
         raise DataValidationError(
             "entry_one_sided",
@@ -223,7 +231,11 @@ def _validate_dates(df: pd.DataFrame) -> None:
     for col in _DATE_COLUMNS:
         if not pd.api.types.is_datetime64_any_dtype(df[col]):
             raise DataValidationError("date_incoherent", f"column {col}: must be a datetime")
-    posting, document, entered = df["posting_date"], df["document_date"], df["entered_date"]
+        if df[col].dt.tz is not None:
+            raise DataValidationError("date_incoherent", f"column {col}: must be timezone-naive")
+    posting = df["posting_date"].dt.normalize()
+    document = df["document_date"].dt.normalize()
+    entered = df["entered_date"]
     out_of_year = ~posting.dt.year.isin(FISCAL_YEARS)
     if out_of_year.any():
         raise DataValidationError(
@@ -255,25 +267,28 @@ def ledger_alerts(df: pd.DataFrame) -> pd.DataFrame:
     the entries a journal entry test exists to find. Codes: ``user_unknown`` (user outside
     ``KNOWN_USERS``), ``text_missing`` (empty or blank ``text`` on any line),
     ``entered_after_year_end`` (entered in a later calendar year than the posting date).
-    Columns that are absent produce no alert for that code.
+    Never raises on validated input; a frame missing a column it needs raises
+    ``DataValidationError`` (``column_missing``).
     """
+    needed = ("posting_id", "user", "text", "entered_date", "posting_date")
+    absent = [c for c in needed if c not in df.columns]
+    if absent:
+        raise DataValidationError(
+            "column_missing", f"missing column(s) needed for alerts: {', '.join(absent)}"
+        )
     found: list[pd.DataFrame] = []
 
     def add(mask: pd.Series, code: str) -> None:
         ids = df.loc[mask, "posting_id"].drop_duplicates()
         found.append(pd.DataFrame({"posting_id": ids, "code": code}))
 
-    if "user" in df:
-        add(~df["user"].isin(KNOWN_USERS), "user_unknown")
-    if "text" in df:
-        add(df["text"].isna() | (df["text"].astype("string").str.strip() == ""), "text_missing")
-    if "entered_date" in df and "posting_date" in df:
-        entered_year = pd.to_datetime(df["entered_date"], errors="coerce").dt.year
-        posting_year = pd.to_datetime(df["posting_date"], errors="coerce").dt.year
-        add(entered_year > posting_year, "entered_after_year_end")
+    add(~df["user"].isin(KNOWN_USERS), "user_unknown")
+    add(df["text"].isna() | (df["text"].astype("string").str.strip() == ""), "text_missing")
+    entered_year = pd.to_datetime(df["entered_date"], errors="coerce").dt.year
+    posting_year = pd.to_datetime(df["posting_date"], errors="coerce").dt.year
+    add(entered_year > posting_year, "entered_after_year_end")
 
-    out = pd.concat(found, ignore_index=True) if found else pd.DataFrame(columns=_ALERT_COLUMNS)
-    return out[list(_ALERT_COLUMNS)].reset_index(drop=True)
+    return pd.concat(found, ignore_index=True)[list(_ALERT_COLUMNS)]
 
 
 _ALERT_COLUMNS = ("posting_id", "code")

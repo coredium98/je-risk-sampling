@@ -517,3 +517,76 @@ def test_full_dib_passes_validation():
     ledger = load_ledger(DIB_CACHE)
     validate_ledger(ledger)
     validate_ledger(ledger, mode="training")
+
+
+# --- Task 1b fix round 1 ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("mode", ["full", "training"])
+def test_empty_frame_typed_fails(sample_ledger, mode):
+    _fails(sample_ledger.iloc[:0], "extract_empty", "no lines", mode=mode)
+
+
+@pytest.mark.parametrize("mode", ["full", "training"])
+def test_empty_frame_object_dtype_fails(sample_ledger, mode):
+    _fails(sample_ledger.iloc[:0].astype(object), "extract_empty", "no lines", mode=mode)
+
+
+def test_empty_frame_with_missing_column_reports_the_column(sample_ledger):
+    _fails(sample_ledger.iloc[:0].drop(columns=["label"]), "column_missing", "label")
+
+
+@pytest.mark.parametrize("column", ["posting_id", "ref_id"])
+@pytest.mark.parametrize("blank", ["", "   "])
+def test_blank_identifier_counts_as_missing(column, blank):
+    ledger = _balanced("i_1", 10.0).astype({column: "object"})
+    ledger.loc[0, column] = blank
+    _fails(ledger, "value_missing", column)
+
+
+def test_blank_posting_id_fails_in_training_mode():
+    ledger = _balanced("i_2", 10.0).astype({"posting_id": "object"})
+    ledger.loc[:, "posting_id"] = ""
+    _fails(ledger, "value_missing", "posting_id", mode="training")
+
+
+def test_blank_text_is_still_not_a_rejection():
+    ledger = _balanced("i_3", 10.0).astype({"text": "object"})
+    ledger["text"] = ""
+    validate_ledger(ledger)
+
+
+def test_entry_spanning_two_years_passes():
+    ledger = _balanced("y_1", 10.0)
+    ledger["posting_date"] = pd.to_datetime(["2023-12-31", "2024-01-01"])
+    ledger["document_date"] = pd.to_datetime(["2023-12-31", "2023-12-31"])
+    ledger["entered_date"] = pd.to_datetime("2024-01-02 08:00:00")
+    validate_ledger(ledger)
+
+
+def test_document_time_of_day_does_not_matter():
+    ledger = _balanced("dd_1", 10.0)
+    ledger["document_date"] = pd.to_datetime("2023-05-02 15:00:00")
+    validate_ledger(ledger)
+
+
+@pytest.mark.parametrize("column", ["document_date", "posting_date", "entered_date"])
+def test_timezone_aware_date_fails_with_a_code(column):
+    ledger = _balanced("tz_1", 10.0)
+    ledger[column] = ledger[column].dt.tz_localize("UTC")
+    _fails(ledger, "date_incoherent", column)
+
+
+def test_alerts_on_a_frame_missing_a_needed_column_raise_with_a_code():
+    with pytest.raises(DataValidationError, match="posting_id") as exc:
+        ledger_alerts(pd.DataFrame({"user": ["Z"]}))
+    assert exc.value.code == "column_missing"
+
+
+def test_alerts_on_an_empty_validated_frame_are_empty(sample_ledger):
+    assert ledger_alerts(sample_ledger.iloc[:0]).empty
+
+
+def test_unknown_mode_is_a_caller_error(sample_ledger):
+    with pytest.raises(ValueError, match="mode"):
+        validate_ledger(sample_ledger, mode="other")
