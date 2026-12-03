@@ -32,15 +32,24 @@ def _sha256(path: Path) -> str:
 
 
 def _download(url: str, dest: Path) -> None:
+    """Stream ``url`` to ``dest`` within ``DOWNLOAD_DEADLINE_S``.
+
+    ``read1`` returns after at most one socket receive, so each blocking call is bounded by
+    ``DOWNLOAD_TIMEOUT_S``; the deadline is checked after every call, EOF included. The
+    worst-case overrun is therefore one socket timeout, never an unbounded stall.
+    """
     deadline = time.monotonic() + DOWNLOAD_DEADLINE_S
     with (
         urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT_S) as response,
         open(dest, "wb") as out,
     ):
-        while chunk := response.read(_CHUNK):
-            out.write(chunk)
+        while True:
+            chunk = response.read1(_CHUNK)
             if time.monotonic() > deadline:
                 raise TimeoutError(f"download exceeded deadline of {DOWNLOAD_DEADLINE_S}s")
+            if not chunk:
+                return
+            out.write(chunk)
 
 
 def fetch_dib(cache_dir: Path) -> Path:

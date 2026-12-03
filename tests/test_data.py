@@ -98,6 +98,8 @@ class _FakeResponse:
     def read(self, size=-1):
         return next(self._chunks, b"")
 
+    read1 = read
+
 
 def test_download_passes_finite_timeout(tmp_path, monkeypatch):
     seen = {}
@@ -130,6 +132,37 @@ def test_fetch_enforces_total_deadline(tmp_path, monkeypatch):
     with pytest.raises(TimeoutError, match="deadline"):
         fetch_dib(tmp_path)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_fetch_deadline_checked_at_late_eof(tmp_path, monkeypatch):
+    # Codex re-review: the last read returns EOF after the deadline has passed.
+    payload = b"abc"
+    monkeypatch.setattr(download, "DIB_SHA256", hashlib.sha256(payload).hexdigest())
+    clock = iter([0, 0] + [301] * 100)  # deadline set, chunk check in time, then late EOF
+    monkeypatch.setattr(download.time, "monotonic", lambda: next(clock))
+    response = _FakeResponse(iter([payload]))
+    monkeypatch.setattr(download.urllib.request, "urlopen", lambda url, timeout=None: response)
+    with pytest.raises(TimeoutError, match="deadline"):
+        fetch_dib(tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_download_reads_with_read1(tmp_path, monkeypatch):
+    # read1 returns after at most one socket receive, so one blocking call is bounded by
+    # DOWNLOAD_TIMEOUT_S; read(n) can loop over many receives.
+    calls = []
+
+    class Spy(_FakeResponse):
+        def read(self, size=-1):
+            raise AssertionError("read() must not be used")
+
+        def read1(self, size=-1):
+            calls.append(size)
+            return next(self._chunks, b"")
+
+    monkeypatch.setattr(download.urllib.request, "urlopen", lambda url, timeout=None: Spy([b"a"]))
+    download._download("http://example.invalid/x", tmp_path / "x")
+    assert calls
 
 
 def _ledger(rows):
