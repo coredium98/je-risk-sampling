@@ -12,3 +12,34 @@
 - Language: Zacharie decided on 2026-12-03 that the project is English-only, effective that day. (Claude's prompt to Codex for #6 said "2026-12-04" by mistake; corrected on GitHub with a visible note.) Commit messages pushed before that date stay in French as history, rather than rewriting branches whose commit IDs are cited in reviews; PR titles, descriptions and Claude's comments were translated, each marked as a translation. Codex re-posts its own French text itself, so its words stay its own.
 - Merges: Zacharie asked Claude to execute the merges after his approvals. #2, #4, #6, #3 and #5 were merged that way on 2026-12-03, each with a merge commit after bringing the branch up to date with `main` (required by branch protection) and a green `ci`.
 - Running the full suite locally on `main` right after these merges showed a flaky test (about 1 run in 2 on macOS; Linux CI passed): an `OSError` escaping a test server thread. Fixed in [#9](https://github.com/coredium98/je-risk-sampling/pull/9). Same-platform CI alone did not catch it.
+
+## 2026-12-03 — Task 4a experiment matrix (full DIB)
+
+Command: `python -m jerisk.training.flow --n-trials 20` (seed 42; 2023 training part: 40,851 entries, 338 positive; frozen holdout: 10,213 entries, 85 positive, K = 102). CV = 5-fold stratified inside the training part; each fold fits the feature reference (amount percentiles, account and user vocabulary) on its fitting entries only, and the final holdout evaluation uses the reference fitted on the whole training part. The holdout was scored once per run after tuning. Local MLflow under `mlruns-local/` (not committed). Wall time 13 min 49 s on an Apple Silicon Mac (macOS, arm64), under heavy concurrent load.
+
+- `data_sha` (MLflow tag, rerun after the per-fold fix): `763f51802bad3c907ffc4084074eaafc50ce09a0f48e029b098ea6af787ea365`
+- `holdout_hash` (MLflow tag, rerun after the per-fold fix): `5332be7ba4fda4eaec77a94d4fce1034b3b549deef55b3425a2051cafb648f3e`
+- Pinned versions: mlflow 3.18.0, scikit-learn 1.9.1, lightgbm 4.7.0, optuna 5.1.0, sqlalchemy 2.0.58.
+- iforest is fitted without labels, configuration selected by labelled CV; lgbm is fitted and selected with labels.
+
+| name | family | tiers | leaky | cv_topk_hit_rate | cv_pr_auc | holdout_topk_hit_rate | holdout_topk_recall | holdout_pr_auc |
+|---|---|---|---|---|---|---|---|---|
+| baseline_random | baseline | none | false | 0.0083 | 0.0083 | 0.0083 | 0.0100 | 0.0083 |
+| baseline_jet | baseline | RT | false | 0.1516 | 0.0734 | 0.2165 | 0.2598 | 0.1419 |
+| iforest_R | iforest | R | false | 0.1195 | 0.0569 | 0.0686 | 0.0824 | 0.0477 |
+| iforest_RT | iforest | RT | false | 0.1561 | 0.0999 | 0.1078 | 0.1294 | 0.0767 |
+| iforest_RTJ | iforest | RTJ | true | 0.2244 | 0.1380 | 0.1863 | 0.2235 | 0.1150 |
+| lgbm_R | lgbm | R | false | 0.3902 | 0.2703 | 0.4020 | 0.4824 | 0.2537 |
+| lgbm_RT | lgbm | RT | false | 0.5976 | 0.6823 | 0.6078 | 0.7294 | 0.6495 |
+| lgbm_RTJ | lgbm | RTJ | true | 0.6659 | 0.7557 | 0.6667 | 0.8000 | 0.7911 |
+
+- Each ML family had 20 distinct configurations per tier set (checked in MLflow); iforest's `contamination` is fixed at "auto" because it only sets the predict() threshold and does not affect the ranking.
+- `baseline_random`'s PR-AUC columns hold label prevalence, the no-skill PR reference level, not the expected average precision of a random ranking.
+- Rerun after the Codex review of PR #10 (per-fold reference): the baselines are unchanged (JET uses no reference-dependent feature); every ML row's CV PR-AUC changed, and its CV hit rate too except iforest_RT; on the holdout, iforest_R changed (new winning configuration) and so did the holdout PR-AUC of lgbm_R and lgbm_RTJ (different winning configurations, since TPE now sees different CV values); iforest_RT, iforest_RTJ and lgbm_RT kept their holdout numbers. The selected model is unchanged.
+
+![MLflow comparison of the eight Task 4a runs (CV and holdout metrics)](img/task4a-mlflow-comparison.jpg)
+
+The screenshot above was taken from the per-fold reference rerun (the run recorded in this table).
+
+- Selected model (CV top-K hit rate, ties by CV PR-AUC, non-leaky ML runs only): **lgbm_RT**.
+- The R → RT → RTJ gap is a sensitivity analysis of how much the models relearn the rules behind the labels, not proof that they detect real anomalies.

@@ -74,6 +74,8 @@ How to read it: [docs/architecture.md](docs/architecture.md).
 
 _To be completed._
 
+LightGBM on macOS needs the OpenMP runtime: `brew install libomp`. Linux and the Docker images do not.
+
 ## Teardown
 
 _To be completed._
