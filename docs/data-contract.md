@@ -82,7 +82,9 @@ The JET flags `promptly`, `weekend`, `nwh`, `top_n` and `high_cash` are never us
 - PCAOB, AS 1105.10 and Audit Focus on journal entries: https://pcaobus.org/resources/staff-publications/audit-focus/audit-focus-journal-entries
 - PCAOB, AS 2401: https://pcaobus.org/oversight/standards/auditing-standards/details/AS2401
 - IAASB, ISA 240 (Revised), effective for periods beginning on or after 15 December 2026: https://ifacweb.blob.core.windows.net/publicfiles/2025-07/IAASB-ISA-240-Revised-Fraud.pdf
-- Journal of Accountancy (2021, 2007) and ICAEW guidance: cited by title in the working notes; no URL was recorded for them.
+- Journal of Accountancy (2021), journal-entry testing in Excel: https://www.journalofaccountancy.com/issues/2021/nov/journal-entry-testing-excel/
+- Journal of Accountancy (2007), a risk-based approach to journal entry testing: https://www.journalofaccountancy.com/issues/2007/jul/ariskbasedapproachtojournalentrytesting/
+- ICAEW, journals testing — meeting ISA 240 and the role of automated software tools: https://www.icaew.com/technical/audit-and-assurance/audit/risk-assessment-internal-control-and-response/journals-testing-meeting-isa-240-and-the-role-of-automated-software-tools
 
 ## Authorship
 
