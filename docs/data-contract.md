@@ -75,7 +75,7 @@ These controls are normal practice, but this dataset cannot support them, so the
 
 ## Out of contract
 
-The JET flags `promptly`, `weekend`, `nwh`, `top_n` and `high_cash` are never used to train the served model. They stay in the full schema as columns, and the rule-based baseline uses them, but they are not features. Training on them would teach the model the rules it is meant to be compared against.
+The JET flags `promptly`, `weekend`, `nwh`, `top_n` and `high_cash` are never used to train the served model. They stay in the full schema as columns but are not features.
 
 ## Sources
 
