@@ -20,3 +20,12 @@ def ref(sample_ledger: pd.DataFrame):
 
     train, _holdout, _hash = holdout_split(split_by_year(sample_ledger)[0])
     return fit_reference(train)
+
+
+@pytest.fixture(scope="session")
+def prefect_harness():
+    """Temporary Prefect API and database for tests that run a Prefect flow."""
+    from prefect.testing.utilities import prefect_test_harness
+
+    with prefect_test_harness():
+        yield

@@ -4,18 +4,25 @@ Matrix: ``baseline_random``, ``baseline_jet`` and ``{iforest, lgbm} x {R, RT, RT
 selection use 5-fold stratified CV inside the training part only; the frozen holdout is scored
 once per run, after tuning, for the final report.
 
-Run on the full DIB data with ``python -m jerisk.training.flow --n-trials N``.
+``training_flow`` (a Prefect flow) runs the matrix, packages the selected configuration as a
+``RiskModel``, registers it as ``je-risk`` with its reference bundle and applies the promotion
+gate to alias ``production``.
+
+Run on the full DIB data with ``python -m jerisk.training.flow --n-trials N``; add
+``--register`` to run ``training_flow`` instead of the bare matrix.
 """
 
 import argparse
 import os
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import mlflow
 import numpy as np
 import optuna
 import pandas as pd
+from prefect import flow
 from sklearn.metrics import average_precision_score
 from sklearn.model_selection import StratifiedKFold
 
@@ -29,6 +36,7 @@ from jerisk.evaluation.topk import (
     topk_recall,
 )
 from jerisk.features.build import ReferenceStats, build_entry_features, entry_labels, fit_reference
+from jerisk.registry import build_reference_bundle, register_and_promote
 from jerisk.training.models import (
     IFOREST_GRID,
     ML_FAMILIES,
@@ -40,11 +48,14 @@ from jerisk.training.models import (
     select_best,
     suggest_lgbm_params,
 )
+from jerisk.training.risk_model import fit_risk_model
 
 EXPERIMENT_NAME = "je-risk-sampling"
 N_FOLDS = 5
 TIER_SETS: tuple[str, ...] = ("R", "RT", "RTJ")
 LOCAL_TRACKING_URI = "sqlite:///mlruns-local/mlflow.db"
+DEFAULT_CACHE_DIR = Path.home() / ".cache" / "jerisk"
+SEED = 42
 
 # Scores entries ``score_ids`` from a model fitted on entries ``fit_ids``.
 ScoreFn = Callable[[pd.Index, pd.Index], pd.Series]
@@ -305,11 +316,86 @@ def matrix_table(results: dict[str, ExperimentResult]) -> str:
     return "\n".join(rows)
 
 
+def _parse_param(text: str):
+    """Inverse of MLflow's ``str()`` on a logged parameter: int, then float, else the string.
+
+    A value written with a decimal point stays a float ("1.0" -> 1.0): for ``max_samples`` an
+    int means a sample count and a float a fraction.
+    """
+    for convert in (int, float):
+        try:
+            return convert(text)
+        except ValueError:
+            continue
+    return text
+
+
+def best_params(run_id: str) -> dict:
+    """Configuration chosen by a Task 4a ML run, read back from its ``best_*`` parameters."""
+    logged = mlflow.MlflowClient().get_run(run_id).data.params
+    prefix = "best_"
+    chosen = {
+        k.removeprefix(prefix): _parse_param(v)
+        for k, v in logged.items()
+        if k.startswith(prefix) and k != "best_trial"
+    }
+    if not chosen:
+        raise ValueError(f"run {run_id} has no best_* parameters")
+    return chosen
+
+
+@dataclass(frozen=True)
+class TrainingOutcome:
+    version: str  # registered version of ``je-risk``
+    run_id: str  # selected Task 4a run that carries the model and its reference bundle
+    promoted: bool
+    reason: str
+    training_ids: frozenset[str]  # entries of the training part
+
+
+@flow(name="training_flow")
+def training_flow(
+    data_path: Path | None = None,
+    extra_audited_lines: pd.DataFrame | None = None,
+    n_trials: int = 20,
+) -> TrainingOutcome:
+    """Matrix, selection, packaging, registration and promotion, in one Prefect flow.
+
+    ``data_path`` is a DIB ledger CSV; when None the checksum-verified download is used.
+    ``extra_audited_lines`` is reserved for audited lines that pass ``validate_ledger`` and is
+    not supported yet. The tracking location comes from ``MLFLOW_TRACKING_URI``.
+    """
+    if extra_audited_lines is not None:
+        raise NotImplementedError("extra_audited_lines needs validate_ledger (Task 1b)")
+    lines = load_ledger(data_path if data_path is not None else fetch_dib(DEFAULT_CACHE_DIR))
+    train, holdout, _ = holdout_split(split_by_year(lines)[0])  # frozen holdout, fixed seed
+    results = run_experiments(train, holdout, n_trials=n_trials, seed=SEED)
+    best = select_best(results)
+    model = fit_risk_model(train, best.family, best.tiers, best_params(best.run_id), seed=SEED)
+    bundle = build_reference_bundle(train, holdout, model)
+    random_rate = results["baseline_random"].holdout_topk_hit_rate
+    version, promoted, reason = register_and_promote(
+        best.run_id, model, bundle, holdout, random_rate
+    )
+    return TrainingOutcome(
+        version=version,
+        run_id=best.run_id,
+        promoted=promoted,
+        reason=reason,
+        training_ids=frozenset(train["posting_id"]),
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Run the training experiment matrix.")
     parser.add_argument("--n-trials", type=int, default=20)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--cache-dir", type=Path, default=Path.home() / ".cache" / "jerisk")
+    parser.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
+    parser.add_argument(
+        "--register",
+        action="store_true",
+        help="run training_flow (matrix, packaging, registry, promotion); uses seed 42",
+    )
     args = parser.parse_args(argv)
 
     os.environ.setdefault("MLFLOW_TRACKING_URI", LOCAL_TRACKING_URI)
@@ -320,6 +406,13 @@ def main(argv: list[str] | None = None) -> None:
             mlflow.create_experiment(
                 EXPERIMENT_NAME, artifact_location=(local / "artifacts").resolve().as_uri()
             )
+
+    if args.register:
+        if args.seed != SEED:
+            parser.error(f"--register always uses seed {SEED}")
+        outcome = training_flow(fetch_dib(args.cache_dir), n_trials=args.n_trials)
+        print(outcome)
+        return
 
     lines_2023, _ = split_by_year(load_ledger(fetch_dib(args.cache_dir)))
     train, holdout, _ = holdout_split(lines_2023)  # frozen holdout, fixed seed
