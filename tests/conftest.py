@@ -15,7 +15,8 @@ def sample_ledger() -> pd.DataFrame:
 
 @pytest.fixture(scope="session")
 def ref(sample_ledger: pd.DataFrame):
-    from jerisk.data.split import split_by_year
+    from jerisk.data.split import holdout_split, split_by_year
     from jerisk.features.build import fit_reference
 
-    return fit_reference(split_by_year(sample_ledger)[0])
+    train, _holdout, _hash = holdout_split(split_by_year(sample_ledger)[0])
+    return fit_reference(train)
