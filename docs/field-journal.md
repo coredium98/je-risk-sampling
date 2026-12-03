@@ -15,7 +15,7 @@
 
 ## 2026-12-03 — Task 4a experiment matrix (full DIB)
 
-Command: `python -m jerisk.training.flow --n-trials 20` (seed 42; 2023 training part: 40,851 entries, 338 positive; frozen holdout: 10,213 entries, 85 positive, K = 102; holdout hash `5332be7b…`). CV = 5-fold stratified inside the training part; the holdout was scored once per run after tuning. Local MLflow under `mlruns-local/` (not committed). Wall time 8 min 20 s on an Apple Silicon Mac (macOS, arm64).
+Command: `python -m jerisk.training.flow --n-trials 20` (seed 42; 2023 training part: 40,851 entries, 338 positive; frozen holdout: 10,213 entries, 85 positive, K = 102; holdout hash `5332be7b…`). CV = 5-fold stratified inside the training part; the holdout was scored once per run after tuning. Local MLflow under `mlruns-local/` (not committed). Wall time 10 min 42 s on an Apple Silicon Mac (macOS, arm64).
 
 | name | family | tiers | leaky | cv_topk_hit_rate | cv_pr_auc | holdout_topk_hit_rate | holdout_topk_recall | holdout_pr_auc |
 |---|---|---|---|---|---|---|---|---|
@@ -23,10 +23,11 @@ Command: `python -m jerisk.training.flow --n-trials 20` (seed 42; 2023 training 
 | baseline_jet | baseline | RT | false | 0.1516 | 0.0734 | 0.2165 | 0.2598 | 0.1419 |
 | iforest_R | iforest | R | false | 0.1016 | 0.0498 | 0.0784 | 0.0941 | 0.0480 |
 | iforest_RT | iforest | RT | false | 0.1561 | 0.1091 | 0.1078 | 0.1294 | 0.0767 |
-| iforest_RTJ | iforest | RTJ | true | 0.2220 | 0.1383 | 0.2157 | 0.2588 | 0.1248 |
+| iforest_RTJ | iforest | RTJ | true | 0.2171 | 0.1361 | 0.1863 | 0.2235 | 0.1150 |
 | lgbm_R | lgbm | R | false | 0.3893 | 0.2621 | 0.4020 | 0.4824 | 0.2617 |
 | lgbm_RT | lgbm | RT | false | 0.5951 | 0.6837 | 0.6078 | 0.7294 | 0.6495 |
 | lgbm_RTJ | lgbm | RTJ | true | 0.6707 | 0.7734 | 0.6667 | 0.8000 | 0.7938 |
 
+- Each ML family had 20 distinct configurations per tier set (checked in MLflow); iforest's `contamination` is fixed at "auto" because it only sets the predict() threshold and does not affect the ranking.
 - Selected model (CV top-K hit rate, ties by CV PR-AUC, non-leaky ML runs only): **lgbm_RT**.
 - The R → RT → RTJ gap is a sensitivity analysis of how much the models relearn the rules behind the labels, not proof that they detect real anomalies.
