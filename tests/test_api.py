@@ -639,3 +639,11 @@ def test_rollback_during_load_discards_the_withdrawn_candidate(registry, rt_mode
     assert holder.refresh_failures._value.get() == 0  # superseded, not a failure
     assert holder.refresh() and holder.version == "1"
     assert loads == [f"models:/{REGISTERED_MODEL}/2"]  # v1 still served, nothing reloaded
+
+
+def test_openapi_documents_the_score_request_body(client):
+    body = client.get("/openapi.json").json()["paths"]["/score"]["post"]["requestBody"]
+    schema = body["content"]["application/json"]["schema"]
+    assert {"posting_date", "lines"} <= set(schema["properties"])
+    assert "gl_account" in schema["properties"]["lines"]["items"]["properties"]
+    assert "$ref" not in str(schema)

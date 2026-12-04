@@ -57,6 +57,28 @@ from jerisk.data.schema import TRAINING_COLUMNS, DataValidationError, validate_l
 DEFAULT_REFRESH_SECONDS = 60
 
 
+def _inline_schema(model) -> dict:
+    """JSON schema of ``model`` with its ``$defs`` inlined, for the OpenAPI request body.
+
+    ``/score`` reads its body raw (exact decimals), so FastAPI cannot derive the request schema;
+    it is declared here so the API docs still show it.
+    """
+    schema = model.model_json_schema()
+    defs = schema.pop("$defs", {})
+
+    def resolve(node):
+        if isinstance(node, dict):
+            ref = node.get("$ref", "")
+            if ref.startswith("#/$defs/"):
+                return resolve(defs[ref.removeprefix("#/$defs/")])
+            return {key: resolve(value) for key, value in node.items()}
+        if isinstance(node, list):
+            return [resolve(item) for item in node]
+        return node
+
+    return resolve(schema)
+
+
 def entry_record(entry: JournalEntryIn, posting_id: str) -> tuple[dict, list[dict]]:
     """The entry as stored: JSON header and lines, together exactly ``TRAINING_COLUMNS``."""
     header = {
@@ -181,7 +203,16 @@ def create_app(
 
     # The body is read raw and validated by ``parse_entry`` (exact decimals, contract errors for
     # undecodable bodies) rather than by FastAPI's float-based JSON parsing.
-    @app.post("/score", response_model=ScoreOut)
+    @app.post(
+        "/score",
+        response_model=ScoreOut,
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {"application/json": {"schema": _inline_schema(JournalEntryIn)}},
+            }
+        },
+    )
     async def score(request: Request):
         result = await run_in_threadpool(parse_and_score, await request.body())
         if result is None:
