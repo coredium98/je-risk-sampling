@@ -6,6 +6,8 @@ per-test SQLite API database, with the fixtures of ``test_api``.
 
 import hashlib
 import json
+import shutil
+import subprocess
 from datetime import date
 
 import pandas as pd
@@ -299,13 +301,27 @@ def test_snapshot_is_canonical_json_and_hashed(conn_with_entries, holder):
     p = build_sample(D1, D2, 25, conn_with_entries, holder)
     row = stored_row(conn_with_entries, p.id)
     snapshot = json.loads(row.snapshot)
-    assert set(snapshot) == {"entries", "k", "model_version", "run_id"}
+    assert set(snapshot) == {
+        "entries",
+        "k",
+        "model_version",
+        "run_id",
+        "period_start",
+        "period_end",
+        "selected",
+    }
     assert [pid for pid, _ in snapshot["entries"]] == sorted(p.population_ids)
-    assert (snapshot["k"], snapshot["model_version"], snapshot["run_id"]) == (
-        25,
-        p.model_version,
-        p.run_id,
-    )
+    assert (
+        snapshot["k"],
+        snapshot["model_version"],
+        snapshot["run_id"],
+        snapshot["period_start"],
+        snapshot["period_end"],
+    ) == (25, p.model_version, p.run_id, D1.isoformat(), D2.isoformat())
+    # Everything the paper shows: each selected entry with its score and reasons, in rank order.
+    assert snapshot["selected"] == [
+        [e.posting_id, e.score, [dict(r) for r in e.reasons]] for e in p.selected
+    ]
     assert row.snapshot == json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
     assert row.data_hash == hashlib.sha256(row.snapshot).hexdigest() == p.data_hash
     assert (row.period_start, row.period_end, row.k) == (D1, D2, 25)
@@ -593,7 +609,7 @@ HOSTILE_ID = "x](javascript:alert(1)) <img src=x> | *b*\r\nnext"
 def test_hostile_posting_id_is_literal_text_in_the_markdown(engine, holder):
     store(engine, [handmade(HOSTILE_ID, "2024-02-07T10:00:00", 123.45)])
     text = build_sample(D1, D2, 1, engine, holder).to_markdown()
-    escaped = r"x\]\(javascript:alert\(1\)\) &lt;img src=x&gt; \| \*b\*  next"
+    escaped = r"x\]\(javascript\:alert\(1\)\) &lt;img src=x&gt; \| \*b\*  next"
     (row,) = [line for line in text.splitlines() if line.startswith("| 1 |")]
     assert escaped in row
     cells = row.replace(r"\|", "")
@@ -606,3 +622,139 @@ def test_cell_escapes_every_markdown_metacharacter():
     assert working_paper._cell("a&b<c>d\\e`f*g_h[i]j(k)l#m|n!o") == (
         r"a&amp;b&lt;c&gt;d\\e\`f\*g\_h\[i\]j\(k\)l\#m\|n\!o"
     )
+
+
+def test_cell_escapes_autolink_characters():
+    """GFM autolinks need ':' (URLs), '.' (www.) or '@' (emails); '~' is strikethrough."""
+    assert working_paper._cell("https://evil.example/x") == r"https\://evil\.example/x"
+    assert working_paper._cell("www.evil.example") == r"www\.evil\.example"
+    assert working_paper._cell("a@b.example ~s~") == r"a\@b\.example \~s\~"
+
+
+AUTOLINK_IDS = ["https://evil.example/x", "www.evil.example", "a@b.example"]
+
+
+def test_autolink_posting_ids_render_no_link(engine, holder):
+    store(
+        engine,
+        [handmade(pid, "2024-02-07T10:00:00", 123.45 + i) for i, pid in enumerate(AUTOLINK_IDS)],
+    )
+    text = build_sample(D1, D2, 3, engine, holder).to_markdown()
+    for pid in AUTOLINK_IDS:
+        assert pid not in text and working_paper._cell(pid) in text
+    pandoc = shutil.which("pandoc")
+    if pandoc is None:
+        pytest.skip("pandoc is not installed: the rendering check needs it")
+    html = subprocess.run(
+        [pandoc, "-f", "gfm", "-t", "html"], input=text, capture_output=True, text=True, check=True
+    ).stdout
+    assert "<a" not in html and "<img" not in html
+
+
+def test_markdown_numbers_go_through_the_escaping_helper(conn_small, holder, monkeypatch):
+    p = build_sample(D1, D2, 2, conn_small, holder)
+    seen = []
+    real = working_paper._cell
+    monkeypatch.setattr(working_paper, "_cell", lambda v: seen.append(v) or real(v))
+    text = p.to_markdown()
+    assert p.id in seen and p.k in seen and len(p.population_ids) in seen
+    assert all(f"{e.score:.4f}" in seen and e.rank in seen for e in p.selected)
+    assert r"0\." in text  # scores are written escaped too
+
+
+# --- tamper evidence (decision 2026-12-04: the snapshot covers everything shown) ------------
+
+
+def tamper(engine, paper_id: int, **values) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            db.working_papers.update().where(db.working_papers.c.id == paper_id).values(**values)
+        )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"period_start": date(2023, 12, 1)},
+        {"period_end": date(2024, 4, 30)},
+        {"k": 3},
+        {"model_version": "9"},
+        {"run_id": "other"},
+    ],
+    ids=["period_start", "period_end", "k", "model_version", "run_id"],
+)
+def test_edited_column_is_a_snapshot_mismatch(conn_flags, holder, change):
+    p = build_sample(D1, D2, 4, conn_flags, holder)
+    tamper(conn_flags, p.id, **change)
+    with pytest.raises(SnapshotMismatch):
+        regenerate(p.id, conn_flags)
+
+
+def test_edited_reasons_are_a_snapshot_mismatch(conn_flags, holder):
+    p = build_sample(D1, D2, 100, conn_flags, holder)
+    selected = [dict(item) for item in stored_row(conn_flags, p.id).selected]
+    target = next(i for i, item in enumerate(selected) if item["reasons"])
+    selected[target] = {**selected[target], "reasons": []}
+    tamper(conn_flags, p.id, selected=selected)
+    with pytest.raises(SnapshotMismatch):
+        regenerate(p.id, conn_flags)
+
+
+def test_edited_score_in_selection_is_a_snapshot_mismatch(conn_flags, holder):
+    p = build_sample(D1, D2, 100, conn_flags, holder)
+    selected = [dict(item) for item in stored_row(conn_flags, p.id).selected]
+    selected[0] = {**selected[0], "score": 0.0}
+    tamper(conn_flags, p.id, selected=selected)
+    with pytest.raises(SnapshotMismatch):
+        regenerate(p.id, conn_flags)
+
+
+def test_untouched_paper_regenerates_with_the_same_hash(conn_flags, holder):
+    p = build_sample(D1, D2, 100, conn_flags, holder)
+    first, second = regenerate(p.id, conn_flags), regenerate(p.id, conn_flags)
+    assert first == second == p
+    row = stored_row(conn_flags, p.id)
+    assert hashlib.sha256(row.snapshot).hexdigest() == row.data_hash == p.data_hash
+
+
+# --- review fixes: integrity errors and models without a reference --------------------------
+
+
+def test_tampered_paper_is_an_explicit_integrity_error(api, database_url, caplog):
+    paper = api.post("/sample", json=body()).json()
+    engine = sa.create_engine(database_url)
+    try:
+        tamper(engine, paper["id"], period_end=date(2024, 6, 30))
+    finally:
+        engine.dispose()
+    for path in (f"/sample/{paper['id']}", f"/sample/{paper['id']}.md"):
+        r = api.get(path)
+        assert r.status_code == 500
+        assert r.json() == {
+            "code": "paper_integrity_failed",
+            "detail": "working paper integrity check failed",
+        }
+    logged = [r for r in caplog.records if r.name == "jerisk.api.main" and r.levelname == "ERROR"]
+    assert len(logged) == 2 and "integrity check failed" in logged[0].getMessage()
+
+
+def test_model_without_reference_fails_fast(conn_small, registry, monkeypatch):
+    register(ConstantModel(0.5))
+    holder = ModelHolder(refresh_seconds=60, registry=CollectorRegistry())
+    assert holder.refresh()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("the period must not be read before the reference is checked")
+
+    monkeypatch.setattr(db, "entries_lines", forbidden)
+    with pytest.raises(working_paper.ModelNotReadyForSampling):
+        build_sample(D1, D2, 2, conn_small, holder)
+    assert count(conn_small, db.working_papers) == 0
+
+
+def test_api_model_without_reference_is_503(registry, make_client, database_url):
+    register(ConstantModel(0.5))
+    client = make_client()
+    r = client.post("/sample", json=body())
+    assert r.status_code == 503
+    assert r.json() == {"detail": "model not ready for sampling"}

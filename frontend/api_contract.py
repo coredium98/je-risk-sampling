@@ -54,3 +54,12 @@ POSTING_ID_CONFLICT_MESSAGE = (
 # years of ``jerisk.data.schema.FISCAL_YEARS``). The frontend image does not install ``jerisk``,
 # so the bounds are repeated here; tests/test_frontend.py checks that both agree.
 AUDITED_PERIOD = ("2023-01-01", "2024-12-31")
+
+
+# 500 from GET /sample/{id} and /sample/{id}.md: the stored working paper no longer agrees with its
+# own data hash (it was altered after it was built). Keyed on the code, never on the detail text.
+PAPER_INTEGRITY_CODE = "paper_integrity_failed"
+PAPER_INTEGRITY_MESSAGE = (
+    "This working paper failed its integrity check: its stored content no longer matches its "
+    "data hash, so it may have been altered. Do not rely on it; build a new sample."
+)

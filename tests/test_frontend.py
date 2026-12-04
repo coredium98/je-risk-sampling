@@ -10,6 +10,7 @@ from api_contract import (
     AUDITED_PERIOD,
     ERROR_CODES,
     ERROR_MESSAGES,
+    PAPER_INTEGRITY_MESSAGE,
     POSTING_ID_CONFLICT_CODE,
     POSTING_ID_CONFLICT_MESSAGE,
 )
@@ -558,3 +559,22 @@ def test_sample_markdown_unknown_paper_is_404():
         return httpx.Response(404, json={"detail": "working paper not found"})
 
     assert client(make_app(handler)).get("/sample/8.md").status_code == 404
+
+
+def test_tampered_paper_download_explains_the_integrity_failure():
+    def handler(request):
+        body = {"code": "paper_integrity_failed", "detail": "x"}
+        return httpx.Response(500, json=body)
+
+    r = client(make_app(handler)).get("/sample/3.md")
+    assert r.status_code == 500
+    assert PAPER_INTEGRITY_MESSAGE in r.text
+    assert "attachment" not in r.headers.get("content-disposition", "")
+
+
+def test_other_download_failure_is_not_called_an_integrity_failure():
+    def handler(request):
+        return httpx.Response(500, json={"detail": "boom"})
+
+    r = client(make_app(handler)).get("/sample/3.md")
+    assert r.status_code == 502 and PAPER_INTEGRITY_MESSAGE not in r.text

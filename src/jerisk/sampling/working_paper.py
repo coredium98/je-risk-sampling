@@ -6,20 +6,25 @@ the holder's current ``(model, version, run_id)``, read once: a paper never mixe
 never reuses earlier predictions. Its re-scores are not written to ``predictions``, so
 monitoring never sees them; they live only in the paper's snapshot.
 
-The snapshot is the canonical JSON (sorted keys, no spaces, ASCII) of
-``{"entries": [[posting_id, score], ...] sorted by posting_id, "k", "model_version", "run_id"}``;
-scores are written with Python's shortest round-trip float representation, so reading them
-back gives the identical floats. ``data_hash`` is the SHA-256 of the snapshot bytes. The
-selection ranks by score descending, ties by ``posting_id`` ascending, and keeps the first K
-(all of the population when K is larger).
+The snapshot covers everything the paper shows (decision of 2026-12-04). It is the canonical
+JSON (sorted keys, no spaces, ASCII) of ``{"entries": [[posting_id, score], ...]`` (the whole
+population, sorted by posting_id), ``"selected": [[posting_id, score, reasons], ...]`` (rank
+order), ``"k"``, ``"model_version"``, ``"run_id"``, ``"period_start"``, ``"period_end"}``.
+Scores are written with Python's shortest round-trip float representation, so reading them back
+gives the identical floats. ``data_hash`` is the SHA-256 of the snapshot bytes. The selection
+ranks by score descending, ties by ``posting_id`` ascending, and keeps the first K (all of the
+population when K is larger).
 
 Each selected entry carries reasons: the rule flags that apply to it, computed with the Task 2
 feature definitions (``jerisk.features.build``) and the reference statistics of the paper's own
-model version. They are stored with the selection (``working_papers.selected``) and are not
-part of the snapshot; ``regenerate`` checks that the stored selection matches the one the
-snapshot gives and returns the stored reasons without recomputing features.
+model version. They are in the snapshot and also stored with the selection
+(``working_papers.selected``).
 
-``regenerate`` rebuilds a paper from its stored row only: no model, no ``scored_entries``.
+``regenerate`` rebuilds a paper from its stored row only (no model, no ``scored_entries``, no
+feature computation) and checks it: the hash, then every stored column the paper shows (K,
+version, run ID, period) and the stored selection (ranks, ids, scores, reasons) against the
+snapshot, and the snapshot's selection against the ranking of its population. Any difference
+raises ``SnapshotMismatch``.
 """
 
 import hashlib
@@ -51,6 +56,10 @@ class EmptyPopulation(Exception):
 
 class ModelNotReady(Exception):
     """The holder serves no model yet."""
+
+
+class ModelNotReadyForSampling(ModelNotReady):
+    """The served model carries no reference statistics, so its sample cannot be explained."""
 
 
 class SnapshotMismatch(Exception):
@@ -107,9 +116,7 @@ class WorkingPaper:
 
     def to_markdown(self) -> str:
         """The working paper as Markdown; the same stored paper always gives the same text."""
-        n = len(self.population_ids)
-        period = f"{self.period_start.isoformat()} to {self.period_end.isoformat()}"
-        version = _cell(self.model_version)
+        period = f"{_cell(self.period_start.isoformat())} to {_cell(self.period_end.isoformat())}"
         method = (
             f"Every journal entry posted in the period was scored with model version "
             f"{self.model_version}. "
@@ -120,18 +127,19 @@ class WorkingPaper:
             "1% of its account in the model's reference period."
         )
         snapshot = (
-            "The snapshot (posting IDs and scores of the whole population, model version, run "
-            "ID and K) is stored with this paper; the data hash identifies it."
+            "The snapshot (posting IDs and scores of the whole population, the selected entries "
+            "with their scores and reasons, K, model version, run ID and period) is stored with "
+            "this paper; the data hash identifies it, so any later change is detected."
         )
         lines = [
-            f"# Working paper {self.id}: risk-based journal entry sample",
+            f"# Working paper {_cell(self.id)}: risk-based journal entry sample",
             "",
             "| Field | Value |",
             "| --- | --- |",
-            f"| Period (posting date) | {_cell(period)} |",
-            f"| Population | {n} journal entries |",
-            f"| Sample size (K) | {self.k} (selected: {len(self.selected)}) |",
-            f"| Model | je-risk version {version} |",
+            f"| Period (posting date) | {period} |",
+            f"| Population | {_cell(len(self.population_ids))} journal entries |",
+            f"| Sample size (K) | {_cell(self.k)} (selected: {_cell(len(self.selected))}) |",
+            f"| Model | je-risk version {_cell(self.model_version)} |",
             f"| MLflow run ID | {_cell(self.run_id)} |",
             f"| Data hash (SHA-256 of the snapshot) | {_cell(self.data_hash)} |",
             f"| Created (UTC) | {_cell(_timestamp(self.created_at))} |",
@@ -150,26 +158,28 @@ class WorkingPaper:
         for entry in self.selected:
             reasons = "; ".join(reason["text"] for reason in entry.reasons) or "No rule flag"
             lines.append(
-                f"| {entry.rank} | {_cell(entry.posting_id)} | {entry.score:.4f} | "
+                f"| {_cell(entry.rank)} | {_cell(entry.posting_id)} | {_cell(f'{entry.score:.4f}')} | "
                 f"{_cell(reasons)} |"
             )
         return "\n".join(lines) + "\n"
 
 
-# Every value written into the Markdown goes through ``_cell``: HTML-significant characters
-# become entities and Markdown metacharacters are backslash-escaped, so a client-chosen value
-# (a posting ID sent to /score) renders as literal text: no link, image, HTML or broken table.
+# Every value written into the Markdown goes through ``_cell``, numbers included: HTML-significant
+# characters become entities and Markdown metacharacters are backslash-escaped, so a
+# client-chosen value (a posting ID sent to /score) renders as literal text: no link, image,
+# HTML, strikethrough or broken table. ':', '.' and '@' are escaped because GFM turns
+# "https://...", "www...." and "a@b.c" into links without any bracket.
 _MARKDOWN_ESCAPES = {
     "&": "&amp;",
     "<": "&lt;",
     ">": "&gt;",
     "\r": " ",
     "\n": " ",
-    **{char: "\\" + char for char in "\\`*_[]()#|!"},
+    **{char: "\\" + char for char in "\\`*_[]()#|!:.@~"},
 }
 
 
-def _cell(text: str) -> str:
+def _cell(text: object) -> str:
     """Text rendered literally in Markdown, inside a table cell or a paragraph."""
     return "".join(_MARKDOWN_ESCAPES.get(char, char) for char in str(text))
 
@@ -192,12 +202,24 @@ def rank_entries(scores: dict[str, float]) -> list[tuple[str, float]]:
     return sorted(scores.items(), key=lambda item: (-item[1], item[0]))
 
 
-def snapshot_bytes(scores: dict[str, float], model_version: str, run_id: str, k: int) -> bytes:
+def snapshot_bytes(
+    scores: dict[str, float],
+    selected: list[tuple[str, float, list[dict]]],
+    model_version: str,
+    run_id: str,
+    k: int,
+    period_start: date,
+    period_end: date,
+) -> bytes:
+    """The canonical snapshot of a paper; ``selected`` is ``(posting_id, score, reasons)``."""
     payload = {
         "entries": [[posting_id, scores[posting_id]] for posting_id in sorted(scores)],
+        "selected": [[pid, score, [dict(r) for r in reasons]] for pid, score, reasons in selected],
         "k": k,
         "model_version": model_version,
         "run_id": run_id,
+        "period_start": period_start.isoformat(),
+        "period_end": period_end.isoformat(),
     }
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
         "ascii"
@@ -262,7 +284,9 @@ def _reference(model) -> ReferenceStats:
     python_model = model.unwrap_python_model() if hasattr(model, "unwrap_python_model") else model
     reference = getattr(python_model, "reference", None)
     if not isinstance(reference, ReferenceStats):
-        raise TypeError("the served model carries no reference statistics to explain its sample")
+        raise ModelNotReadyForSampling(
+            "the served model carries no reference statistics to explain its sample"
+        )
     return reference
 
 
@@ -286,6 +310,7 @@ def build_sample(
     served = holder.current()  # read once: one (model, version, run_id) for the whole paper
     if served is None:
         raise ModelNotReady("no model is served yet")
+    reference = _reference(served.model)  # before the period is read: fail fast
     posting_date = db.scored_entries.c.header["posting_date"].as_string()
     with _transaction(conn) as connection:
         rows = connection.execute(
@@ -314,13 +339,21 @@ def build_sample(
         raise RuntimeError("the model gave a score outside [0, 1]")
     if k is None:
         k = production_k(len(population))
-    snapshot = snapshot_bytes(scores, served.version, served.run_id, k)
     ranked = rank_entries(scores)[:k]
     chosen = frame[frame["posting_id"].isin([pid for pid, _ in ranked])]
-    reasons = entry_reasons(chosen, _reference(served.model))
+    reasons = entry_reasons(chosen, reference)
     selected = tuple(
         SelectedEntry(rank, pid, score, tuple(reasons[pid]))
         for rank, (pid, score) in enumerate(ranked, start=1)
+    )
+    snapshot = snapshot_bytes(
+        scores,
+        [(e.posting_id, e.score, list(e.reasons)) for e in selected],
+        served.version,
+        served.run_id,
+        k,
+        period_start,
+        period_end,
     )
     created_at = datetime.now(UTC).replace(microsecond=0)
     data_hash = hashlib.sha256(snapshot).hexdigest()
@@ -370,21 +403,28 @@ def regenerate(paper_id: int, conn: sa.Engine | sa.Connection) -> WorkingPaper:
     if hashlib.sha256(snapshot).hexdigest() != row.data_hash:
         raise SnapshotMismatch(f"working paper {paper_id}: the snapshot does not match its hash")
     payload = json.loads(snapshot)
-    if (payload["k"], payload["model_version"], payload["run_id"]) != (
-        row.k,
-        row.model_version,
-        row.run_id,
-    ):
+    shown = (row.k, row.model_version, row.run_id, row.period_start, row.period_end)
+    in_snapshot = (
+        payload["k"],
+        payload["model_version"],
+        payload["run_id"],
+        date.fromisoformat(payload["period_start"]),
+        date.fromisoformat(payload["period_end"]),
+    )
+    if shown != in_snapshot:
         raise SnapshotMismatch(f"working paper {paper_id}: snapshot and columns disagree")
     scores = {str(pid): float(score) for pid, score in payload["entries"]}
-    ranked = rank_entries(scores)[: row.k]
-    stored = row.selected
-    if [item["posting_id"] for item in stored] != [pid for pid, _ in ranked]:
-        raise SnapshotMismatch(f"working paper {paper_id}: the stored selection differs")
     selected = tuple(
-        SelectedEntry(rank, pid, score, tuple(dict(r) for r in item["reasons"]))
-        for rank, ((pid, score), item) in enumerate(zip(ranked, stored, strict=True), start=1)
+        SelectedEntry(rank, str(pid), float(score), tuple(dict(r) for r in reasons))
+        for rank, (pid, score, reasons) in enumerate(payload["selected"], start=1)
     )
+    ranked = rank_entries(scores)[: row.k]
+    if [(e.posting_id, e.score) for e in selected] != ranked:
+        raise SnapshotMismatch(
+            f"working paper {paper_id}: the snapshot's selection is not its top K"
+        )
+    if list(row.selected) != [_selected_record(entry) for entry in selected]:
+        raise SnapshotMismatch(f"working paper {paper_id}: the stored selection differs")
     created_at = row.created_at
     if created_at.tzinfo is None:  # SQLite returns naive UTC timestamps
         created_at = created_at.replace(tzinfo=UTC)

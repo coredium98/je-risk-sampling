@@ -1,6 +1,6 @@
 # Journal Entry Risk Sampling
 
-The goal: an MLOps system that will score journal entries for audit risk, build reproducible risk-based samples, and monitor the population, because in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates. **Status: in progress** — the Compose stack trains, registers and smoke-tests a model, and serves it through the scoring API and the frontend. The traffic simulator replays the 2024 ledger through the API. Monitoring and the dashboards are planned.
+The goal: an MLOps system that will score journal entries for audit risk, build reproducible risk-based samples, and monitor the population, because in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates. **Status: in progress** — the Compose stack trains, registers and smoke-tests a model, and serves it through the scoring API and the frontend, which also builds reproducible risk-based samples (working papers). The traffic simulator replays the 2024 ledger through the API. Monitoring and the dashboards are planned.
 
 ## Problem
 
@@ -76,7 +76,13 @@ Run `docker compose up -d` from a clean clone. An `.env` file is optional. The f
 
 Allow **15–30 minutes for the first start** because it trains the full matrix with `TRAINING_TRIALS=20` (20 trials per model family and feature tier). On macOS Docker Desktop, the clean-clone run at `fc94c10` took **29 min 43 s** from starting Compose with empty volumes through the image build, 20 trials per family/tier, promotion and bootstrap exit. Later starts reuse a production model with a matching code digest. If the digest differs, bootstrap runs the training deployment once and checks the resulting production version before scoring.
 
-Once bootstrap has exited, the model API starts and the [frontend](http://localhost:8080) scores an entry typed in its form (posting dates in the audited period 2023–2024). The [API](http://localhost:8000/docs) serves `POST /score`, `GET /health` and `GET /metrics`; it picks up a newly promoted model within 60 seconds.
+Once bootstrap has exited, the model API starts and the [frontend](http://localhost:8080) scores an entry typed in its form (posting dates in the audited period 2023–2024). The [API](http://localhost:8000/docs) serves `POST /score`, `POST /sample`, `GET /sample/{id}`, `GET /sample/{id}.md`, `GET /health` and `GET /metrics`; it picks up a newly promoted model within 60 seconds.
+
+### Build a sample
+
+Open [Build a sample](http://localhost:8080/sample), choose a period of posting dates and a sample size K, and select **Build sample**. Leave K empty for the default of 1% of the period's scored entries, with a minimum of one. Every entry scored in the period is re-scored with the model version in production at that moment. The K highest scores are listed with their reasons, such as "Entered on a weekend" or "Amount in the top 1% of account 3400". A score ranks an entry for review: it is not a finding.
+
+Each sample is stored as a working paper. Download it as Markdown with the link under the result. The paper records the model version and its MLflow run ID, and keeps a snapshot of every score in the period, the selected entries with their reasons, K and the period. Its data hash is the SHA-256 of that snapshot. Opening the paper again rebuilds it from the snapshot alone, without the model or the stored entries, so it reads the same after new traffic or a newer model. If anything shown in the paper is changed in the database, the paper fails its integrity check and is reported as such instead of being shown.
 
 Open [Prefect](http://localhost:4200) and select **Deployments → training → Run** to train again. In [MLflow](http://localhost:5001), select **Model training → je-risk-sampling → Runs**. MLflow listens on port 5000 inside Compose. Its host port defaults to 5001. See [.env.example](.env.example) for port and trial-budget overrides.
 

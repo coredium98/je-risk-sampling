@@ -6,6 +6,8 @@ import os
 import httpx
 from api_contract import (
     AUDITED_PERIOD,
+    PAPER_INTEGRITY_CODE,
+    PAPER_INTEGRITY_MESSAGE,
     POSTING_ID_CONFLICT_CODE,
     POSTING_ID_CONFLICT_MESSAGE,
     message_for,
@@ -118,6 +120,15 @@ def valid_paper(body) -> dict:
         raise ServiceUnavailable from None
     paper = {name: body[name] for name in ("id", "k", "population", "data_hash", *text_fields)}
     return {**paper, "selected": selected}
+
+
+def _error_code(response: httpx.Response) -> object:
+    """The ``code`` of an error answer, or None when the body has none."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    return body.get("code") if isinstance(body, dict) else None
 
 
 def sample_payload(form) -> dict:
@@ -307,6 +318,8 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
             abort(502)
         if response.status_code == 404:
             abort(404)
+        if response.status_code == 500 and _error_code(response) == PAPER_INTEGRITY_CODE:
+            return Response(PAPER_INTEGRITY_MESSAGE, status=500, mimetype="text/plain")
         if response.status_code != 200:
             abort(502)
         return Response(

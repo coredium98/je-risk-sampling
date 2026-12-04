@@ -121,3 +121,37 @@ def test_json_number_amount_keeps_its_precision(api):
     assert ("amount_too_precise", "lines.0.amount") in [
         (e["code"], e["field"]) for e in r.json()["errors"]
     ]
+
+
+def test_sample_working_paper_on_postgres(api, conn):
+    """Task 13 on Postgres: JSONB period filter, identity insert, bytea snapshot, jsonb selection."""
+    run = uuid.uuid4().hex[:8]
+    for day in (10, 11, 12):
+        date = f"2023-07-{day}"
+        entry = with_fields(
+            VALID,
+            posting_id=f"ci-sample-{run}-{day}",
+            posting_date=date,
+            document_date=date,
+            entered_date=f"{date}T{'21' if day == 11 else '10'}:00:00",
+        )
+        assert api.post("/score", json=entry).status_code == 200
+    predictions = "SELECT count(*) FROM predictions"
+    before = conn.execute(sa.text(predictions)).scalar_one()
+    r = api.post("/sample", json={"period_start": "2023-07-10", "period_end": "2023-07-12", "k": 2})
+    assert r.status_code == 200
+    paper = r.json()
+    assert paper["population"] >= 3 and paper["k"] == 2 and len(paper["selected"]) == 2
+    assert paper["model_version"] == "1" and paper["run_id"]
+    conn.rollback()  # end the implicit transaction so the count reads the latest commit
+    assert conn.execute(sa.text(predictions)).scalar_one() == before
+    again = api.get(f"/sample/{paper['id']}")
+    assert again.status_code == 200 and again.json() == paper
+    markdown = api.get(f"/sample/{paper['id']}.md")
+    assert markdown.status_code == 200 and paper["data_hash"] in markdown.text
+    stored = conn.execute(
+        sa.text("SELECT data_hash, period_start, period_end FROM working_papers WHERE id = :i"),
+        {"i": paper["id"]},
+    ).one()
+    assert stored.data_hash == paper["data_hash"]
+    assert (str(stored.period_start), str(stored.period_end)) == ("2023-07-10", "2023-07-12")

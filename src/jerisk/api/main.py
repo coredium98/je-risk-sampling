@@ -11,7 +11,9 @@ Endpoints:
   (422 contract); the period's stored entries are re-scored under the current version, the K
   riskiest are selected with their reasons, and the stored working paper is answered. No entry
   in the period answers 422 ``period_empty`` and stores nothing; no served model answers 503.
-- ``GET /sample/{id}``: the stored paper, regenerated from its snapshot (no model needed).
+- ``GET /sample/{id}``: the stored paper, regenerated from its snapshot (no model needed). A
+  paper that fails its integrity check answers 500 ``{"code": "paper_integrity_failed",
+  "detail"}`` and is logged.
 - ``GET /sample/{id}.md``: the same paper as a Markdown download.
 - ``GET /health``: ``{"status": "ready" | "not_ready", "model_version"}``.
 - ``GET /metrics``: Prometheus metrics ``api_requests_total{endpoint,status}``,
@@ -30,6 +32,7 @@ environment: ``JERISK_DATABASE_URL`` (required), ``MODEL_REFRESH_SECONDS`` (defa
 usual ``MLFLOW_TRACKING_URI``.
 """
 
+import logging
 import os
 import time
 import uuid
@@ -64,6 +67,14 @@ from jerisk.data.schema import DataValidationError, validate_ledger
 from jerisk.sampling import working_paper
 
 DEFAULT_REFRESH_SECONDS = 60
+
+logger = logging.getLogger(__name__)
+
+# A stored working paper that fails its integrity check (``working_paper.SnapshotMismatch``):
+# answered 500, not 409, because the client can do nothing to resolve it; the stored record no
+# longer agrees with its own hash and must be investigated. The code is what clients key on.
+PAPER_INTEGRITY_CODE = "paper_integrity_failed"
+PAPER_INTEGRITY_DETAIL = "working paper integrity check failed"
 
 
 # The error envelope of ``/score`` (422 contract and 409 conflict), declared for the API docs.
@@ -250,14 +261,17 @@ def create_app(
             return JSONResponse(status_code=503, content={"detail": "model not ready"})
         return result
 
-    def sample_paper(raw: bytes) -> dict | None:
+    def sample_paper(raw: bytes) -> dict | str:
+        """The paper, or the 503 detail when no model can build one."""
         request = parse_sample(raw)
         try:
             paper = working_paper.build_sample(
                 request.period_start, request.period_end, request.k, engine, holder
             )
+        except working_paper.ModelNotReadyForSampling:
+            return "model not ready for sampling"
         except working_paper.ModelNotReady:
-            return None
+            return "model not ready"
         except working_paper.EmptyPopulation as exc:
             raise EntryRejected([error("period_empty", "period", str(exc))]) from None
         return paper.to_dict()
@@ -273,14 +287,22 @@ def create_app(
         },
         responses={
             422: {"description": "Invalid request or empty period", "content": _ERRORS_CONTENT},
-            503: {"description": "Model not ready"},
+            503: {"description": "Model not ready, or not ready for sampling"},
         },
     )
     async def sample(request: Request):
         result = await run_in_threadpool(sample_paper, await request.body())
-        if result is None:
-            return JSONResponse(status_code=503, content={"detail": "model not ready"})
+        if isinstance(result, str):
+            return JSONResponse(status_code=503, content={"detail": result})
         return result
+
+    @app.exception_handler(working_paper.SnapshotMismatch)
+    async def on_snapshot_mismatch(request: Request, exc: working_paper.SnapshotMismatch):
+        logger.error("working paper integrity check failed: %s", exc)
+        return JSONResponse(
+            status_code=500,
+            content={"code": PAPER_INTEGRITY_CODE, "detail": PAPER_INTEGRITY_DETAIL},
+        )
 
     def stored_paper(paper_id: str) -> working_paper.WorkingPaper | None:
         if not paper_id.isascii() or not paper_id.isdigit():
