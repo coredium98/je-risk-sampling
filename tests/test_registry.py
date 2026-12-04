@@ -524,6 +524,15 @@ def test_the_alias_is_set_while_the_promotion_lock_is_held(register_fake, monkey
     assert promoted and seen == ["held"]
 
 
+def test_the_lock_directory_must_be_private(mlflow_tmp, monkeypatch):
+    shared = mlflow_tmp / "shared-locks"
+    shared.mkdir(mode=0o777)
+    shared.chmod(0o777)
+    monkeypatch.setenv("JERISK_LOCK_DIR", str(shared))
+    with pytest.raises(PermissionError, match="private"), promotion_lock():
+        pass
+
+
 def test_a_competing_promotion_waits_and_is_gated_against_the_new_alias(register_fake):
     """Codex's interleaving: another writer moves the alias while a promotion is in progress."""
     first_run, first, _, _ = register_fake()

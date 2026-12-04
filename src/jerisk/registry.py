@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -235,11 +236,19 @@ def _production_version(client: mlflow.MlflowClient) -> str | None:
 
 
 def _lock_path(registry_uri: str) -> Path:
-    """Lock file shared by every promotion into the registry at ``registry_uri`` on this host."""
-    directory = Path(
-        os.environ.get("JERISK_LOCK_DIR") or Path(tempfile.gettempdir()) / "jerisk-locks"
-    )
-    directory.mkdir(parents=True, exist_ok=True)
+    """Lock file shared by every promotion into the registry at ``registry_uri`` on this host.
+
+    The default directory sits in the system temp directory, which other users can share, so it
+    is created private (mode 0700) and refused unless it is a real directory owned by this user.
+    """
+    default = Path(tempfile.gettempdir()) / f"jerisk-locks-{os.getuid()}"
+    directory = Path(os.environ.get("JERISK_LOCK_DIR") or default)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise PermissionError(
+            f"lock directory {directory} must be a private directory of this user"
+        )
     key = hashlib.sha256(f"{registry_uri}\n{REGISTERED_MODEL}".encode()).hexdigest()[:16]
     return directory / f"promotion-{key}.lock"
 
@@ -254,7 +263,10 @@ def promotion_lock(blocking: bool = True) -> Iterator[None]:
     or code that sets the alias through MLflow directly. With ``blocking=False`` a held lock
     raises ``BlockingIOError`` instead of waiting.
     """
-    with open(_lock_path(mlflow.get_registry_uri()), "a") as handle:
+    fd = os.open(
+        _lock_path(mlflow.get_registry_uri()), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600
+    )
+    with os.fdopen(fd, "r+") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
         try:
             yield
