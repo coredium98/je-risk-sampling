@@ -105,11 +105,12 @@ def store_scoring(
     """
     now = datetime.now(UTC)
     with engine.begin() as conn:
+        # RETURNING, not rowcount: psycopg reports rowcount -1 for an ignored insert.
         inserted = conn.execute(
-            _insert_entry_if_new(engine),
+            _insert_entry_if_new(engine).returning(scored_entries.c.posting_id),
             {"posting_id": posting_id, "header": header, "lines": lines, "received_at": now},
-        ).rowcount
-        if not inserted:
+        ).first()
+        if inserted is None:
             stored = conn.execute(
                 sa.select(scored_entries.c.header, scored_entries.c.lines)
                 .where(scored_entries.c.posting_id == posting_id)
