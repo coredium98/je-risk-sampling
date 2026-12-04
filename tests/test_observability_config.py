@@ -102,9 +102,10 @@ def test_datasources():
     postgres = sources[POSTGRES_UID]
     assert (postgres["type"], postgres["url"]) == ("grafana-postgresql-datasource", "postgres:5432")
     assert postgres["jsonData"]["database"] == "jerisk"
-    # Credentials come from the environment (dev defaults in docker-compose.yml), never literals.
-    assert postgres["user"] == "$POSTGRES_USER"
-    assert postgres["secureJsonData"]["password"] == "$POSTGRES_PASSWORD"
+    # The read-only role (db/zz-grafana-readonly.sh), never the owner account; its credentials
+    # come from the environment (dev defaults in docker-compose.yml), never literals.
+    assert postgres["user"] == "$GRAFANA_PG_USER"
+    assert postgres["secureJsonData"]["password"] == "$GRAFANA_PG_PASSWORD"
 
 
 def test_dashboard_provider_points_at_the_mounted_directory():
@@ -262,7 +263,11 @@ def test_compose_mounts_configuration_read_only(compose):
         "./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"
         in (services["prometheus"]["volumes"])
     )
-    assert "./grafana/provisioning:/etc/grafana/provisioning:ro" in services["grafana"]["volumes"]
+    # One mount per provisioned kind: the image's other provisioning directories (plugins,
+    # access-control) stay in place, so Grafana does not log a missing-directory error.
+    for kind in ("datasources", "dashboards", "alerting"):
+        mount = f"./grafana/provisioning/{kind}:/etc/grafana/provisioning/{kind}:ro"
+        assert mount in services["grafana"]["volumes"]
 
 
 def test_compose_grafana_variables_have_dev_defaults(compose):
@@ -280,3 +285,52 @@ def test_cd_publishes_the_alert_sink_image():
         "context": "alert_sink",
         "dockerfile": "alert_sink/Dockerfile",
     } in (matrix)
+
+
+# --- Read-only database role for Grafana ---------------------------------------------------
+
+READONLY_SCRIPT = ROOT / "db" / "zz-grafana-readonly.sh"
+INITDB = "/docker-entrypoint-initdb.d/"
+
+
+def test_grafana_gets_only_the_read_only_credentials(compose):
+    environment = compose["services"]["grafana"]["environment"]
+    assert environment["GRAFANA_PG_USER"] == "${GRAFANA_PG_USER:-grafana_ro}"
+    assert environment["GRAFANA_PG_PASSWORD"] == "${GRAFANA_PG_PASSWORD:-grafana-ro-dev}"
+    assert not {"POSTGRES_USER", "POSTGRES_PASSWORD"} & set(environment)
+
+
+def test_postgres_creates_the_read_only_role_after_the_schema(compose):
+    postgres = compose["services"]["postgres"]
+    assert postgres["environment"]["GRAFANA_PG_USER"] == "${GRAFANA_PG_USER:-grafana_ro}"
+    assert (
+        postgres["environment"]["GRAFANA_PG_PASSWORD"] == "${GRAFANA_PG_PASSWORD:-grafana-ro-dev}"
+    )
+    scripts = [v.split(":")[1] for v in postgres["volumes"] if f":{INITDB}" in v]
+    assert scripts == [f"{INITDB}init.sql", f"{INITDB}zz-grafana-readonly.sh"]
+    assert f"./db/zz-grafana-readonly.sh:{INITDB}zz-grafana-readonly.sh:ro" in postgres["volumes"]
+    # The image runs init scripts in name order under the en_US.utf8 locale, which ignores
+    # punctuation at first level: the role script must sort after init.sql either way.
+    names = [Path(script).name for script in scripts]
+    assert sorted(names) == names
+    assert sorted(names, key=lambda n: re.sub(r"[^a-z0-9]", "", n)) == names
+
+
+def test_read_only_script_is_executable():
+    # Executable *.sh init scripts are run; non-executable ones are sourced by the entrypoint.
+    assert READONLY_SCRIPT.stat().st_mode & 0o111
+
+
+def test_read_only_script_grants_select_only():
+    sql = " ".join(READONLY_SCRIPT.read_text().split())
+    for statement in [
+        'CREATE ROLE :"ro_user" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT',
+        'GRANT CONNECT ON DATABASE :"db" TO :"ro_user"',
+        'GRANT USAGE ON SCHEMA public TO :"ro_user"',
+        'GRANT SELECT ON ALL TABLES IN SCHEMA public TO :"ro_user"',
+        'ALTER DEFAULT PRIVILEGES FOR ROLE :"owner" IN SCHEMA public GRANT SELECT ON TABLES TO :"ro_user"',
+        "REVOKE CONNECT ON DATABASE mlflow FROM PUBLIC",
+    ]:
+        assert statement in sql, statement
+    for forbidden in ("INSERT", "UPDATE", "DELETE", "ALL PRIVILEGES", "CREATE ON"):
+        assert f"GRANT {forbidden}" not in sql.upper(), forbidden

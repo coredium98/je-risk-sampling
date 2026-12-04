@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Read-only Postgres role for Grafana's PostgreSQL data source.
+#
+# Runs once, at database initialisation, after init.sql (the Postgres image runs
+# /docker-entrypoint-initdb.d scripts in name order; "zz-" sorts last in any locale).
+# Credentials: GRAFANA_PG_USER / GRAFANA_PG_PASSWORD (dev defaults in docker-compose.yml).
+# The role can read every table of the jerisk database, including tables the owner creates
+# later (default privileges), and cannot write, create objects or connect to mlflow.
+set -euo pipefail
+
+psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" \
+    -v owner="$POSTGRES_USER" \
+    -v db="$POSTGRES_DB" \
+    -v ro_user="$GRAFANA_PG_USER" \
+    -v ro_password="$GRAFANA_PG_PASSWORD" <<'EOSQL'
+CREATE ROLE :"ro_user" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
+    PASSWORD :'ro_password';
+GRANT CONNECT ON DATABASE :"db" TO :"ro_user";
+GRANT USAGE ON SCHEMA public TO :"ro_user";
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO :"ro_user";
+ALTER DEFAULT PRIVILEGES FOR ROLE :"owner" IN SCHEMA public
+    GRANT SELECT ON TABLES TO :"ro_user";
+-- MLflow's database: only its owner (the superuser) connects to it.
+REVOKE CONNECT ON DATABASE mlflow FROM PUBLIC;
+EOSQL

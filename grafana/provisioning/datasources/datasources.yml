@@ -15,16 +15,16 @@ datasources:
       prometheusType: Prometheus
       timeInterval: 15s
 
-  # The jerisk database (monitoring tables). Credentials are the Compose dev defaults, passed in
-  # through the grafana service's environment.
+  # The jerisk database (monitoring tables), through the read-only role created by
+  # db/zz-grafana-readonly.sh. Its credentials come from the grafana service's environment.
   - name: jerisk PostgreSQL
     uid: jerisk-postgres
     type: grafana-postgresql-datasource
     url: postgres:5432
-    user: $POSTGRES_USER
+    user: $GRAFANA_PG_USER
     editable: false
     secureJsonData:
-      password: $POSTGRES_PASSWORD
+      password: $GRAFANA_PG_PASSWORD
     jsonData:
       database: jerisk
       sslmode: disable
