@@ -503,7 +503,7 @@ def test_read_only_script_grants_select_only():
         'GRANT USAGE ON SCHEMA public TO :"ro_user"',
         'GRANT SELECT ON ALL TABLES IN SCHEMA public TO :"ro_user"',
         'ALTER DEFAULT PRIVILEGES FOR ROLE :"owner" IN SCHEMA public GRANT SELECT ON TABLES TO :"ro_user"',
-        "REVOKE CONNECT ON DATABASE mlflow FROM PUBLIC",
+        "REVOKE CONNECT, TEMPORARY ON DATABASE mlflow FROM PUBLIC",
         # No temporary tables for the read-only role (PUBLIC has TEMPORARY by default).
         'REVOKE TEMPORARY ON DATABASE :"db" FROM PUBLIC',
         # Only the jerisk database: PUBLIC can connect to (and create temporary tables in)
