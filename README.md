@@ -76,6 +76,8 @@ _To be completed._
 
 LightGBM on macOS needs the OpenMP runtime: `brew install libomp`. Linux and the Docker images do not.
 
+The training flow (`python -m jerisk.training.flow --register`) is a Prefect flow. Without a Prefect server it starts a temporary one whose database lives in `PREFECT_HOME` (default `~/.prefect`, shared by every Prefect project on the machine). Set a per-project home to keep it separate, for example `PREFECT_HOME=$PWD/.prefect-local python -m jerisk.training.flow --register` (`.prefect-local/` is git-ignored). The tests always use a temporary `PREFECT_HOME`.
+
 ## Teardown
 
 _To be completed._

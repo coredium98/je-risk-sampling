@@ -22,3 +22,4 @@ mlruns/
 # Agent working files
 .superpowers/
 /mlruns-local/
+/.prefect-local/
