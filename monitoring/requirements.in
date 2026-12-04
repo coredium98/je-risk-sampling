@@ -1,0 +1,16 @@
+# Direct requirements of the monitoring image. requirements.txt is the full lock, compiled with
+#   uv pip compile requirements.in --universal --python-version 3.11 \
+#     --exclude-newer 2026-11-20 --no-header -o requirements.txt
+# (--exclude-newer keeps every pinned release at least two weeks old on 2026-12-04), and
+# requirements-test.txt likewise from requirements-test.in. Evidently 0.7.23 does not import
+# with pandas 3 (evidentlyai/evidently#1974), hence pandas 2 here.
+evidently==0.7.23
+pandas==2.3.3
+# numpy 2 deprecates numpy.core, which evidently/legacy/tests/utils.py uses at import time.
+numpy==1.26.4
+# litestar 2.23 deprecates litestar.di.Dependency, which evidently/legacy/ui/managers uses at import.
+litestar==2.22.0
+psycopg[binary]==3.3.9
+sqlalchemy==2.0.58
+# pandas[parquet] (an Evidently requirement) pulls pyarrow; 26 requires numpy 2, 25.0.1 does not.
+pyarrow==25.0.1

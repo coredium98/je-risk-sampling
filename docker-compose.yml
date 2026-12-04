@@ -6,6 +6,8 @@ x-client: &client
   PREFECT_API_URL: http://prefect:4200/api
   MLFLOW_TRACKING_URI: http://mlflow:5000
 
+x-database-url: &database-url postgresql+psycopg://${POSTGRES_USER:-jerisk}:${POSTGRES_PASSWORD:-jerisk-dev}@postgres:5432/jerisk
+
 x-health: &health
   interval: 10s
   timeout: 5s
@@ -79,9 +81,12 @@ services:
     environment:
       <<: *client
       TRAINING_TRIALS: ${TRAINING_TRIALS:-20}
+      JERISK_DATABASE_URL: *database-url
+      LABEL_DELAY_SEC: ${LABEL_DELAY_SEC:-180}
     volumes:
       - dib-cache:/root/.cache/jerisk
     depends_on:
+      postgres: {condition: service_healthy}
       mlflow: {condition: service_healthy}
       prefect: {condition: service_healthy}
     healthcheck:
@@ -105,7 +110,7 @@ services:
       dockerfile: docker/api.Dockerfile
     image: ${COMPOSE_PROJECT_NAME:-jerisk}-api:local
     environment:
-      JERISK_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-jerisk}:${POSTGRES_PASSWORD:-jerisk-dev}@postgres:5432/jerisk
+      JERISK_DATABASE_URL: *database-url
       MLFLOW_TRACKING_URI: http://mlflow:5000
       MODEL_REFRESH_SECONDS: ${MODEL_REFRESH_SECONDS:-60}
     ports:
@@ -118,6 +123,20 @@ services:
       <<: *health
       # Healthy only once a model is served (status "ready").
       test: [CMD, python, -c, "import json, urllib.request as u; assert json.load(u.urlopen('http://localhost:8000/health', timeout=3))['status'] == 'ready'"]
+
+  # Evidently (pandas 2) apart from jerisk (pandas 3): reads the windows the flows container
+  # prepares and writes drift share, precision and recall to monitoring_metrics.
+  monitoring:
+    build:
+      context: monitoring
+      target: runtime
+    image: ${COMPOSE_PROJECT_NAME:-jerisk}-monitoring:local
+    environment:
+      JERISK_DATABASE_URL: *database-url
+      MONITORING_INTERVAL_SEC: ${MONITORING_INTERVAL_SEC:-120}
+    depends_on:
+      postgres: {condition: service_healthy}
+    restart: on-failure
 
   frontend:
     build:
