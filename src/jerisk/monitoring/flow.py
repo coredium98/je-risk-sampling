@@ -116,6 +116,23 @@ TRANSIENT_ERRORS = (
 _MISSING = ErrorCode.Name(RESOURCE_DOES_NOT_EXIST)
 
 
+def _is_transient(exc: BaseException) -> bool:
+    """True when ``exc`` or an exception it was raised from is a ``TRANSIENT_ERRORS``.
+
+    MLflow wraps an unreachable server in ``MlflowException`` (with the ``requests`` error as
+    ``__cause__`` for a timeout, as the implicit ``__context__`` otherwise), so the chain is
+    followed rather than the outer type alone.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, TRANSIENT_ERRORS):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def _is_missing(exc: Exception) -> bool:
     return isinstance(exc, MlflowException) and exc.error_code == _MISSING
 
@@ -526,11 +543,14 @@ def run_monitoring_once(
         """``step()``; None when it failed and the loop must stop."""
         try:
             return step()
-        except TRANSIENT_ERRORS:
-            logger.warning("%s of window %s failed, retrying next run", what, end, exc_info=True)
         except Exception as exc:
-            logger.exception("%s of window %s failed unexpectedly", what, end)
-            unexpected.append(exc)
+            if _is_transient(exc):
+                logger.warning(
+                    "%s of window %s failed, retrying next run", what, end, exc_info=True
+                )
+            else:
+                logger.exception("%s of window %s failed unexpectedly", what, end)
+                unexpected.append(exc)
         return None
 
     result = MonitoringRun()

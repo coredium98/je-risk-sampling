@@ -14,6 +14,7 @@ import mlflow
 import numpy as np
 import pandas as pd
 import pytest
+import requests
 import sqlalchemy as sa
 from conftest import FIXTURE
 from fixtures.make_monitoring_fixture import FIXTURE_DIR, monitoring_fixture_frames
@@ -754,3 +755,26 @@ def test_calibration_on_another_holdout_is_unavailable_but_the_window_is_measure
     assert _rows(engine, tables.monitoring_calibration_windows) == []
     (data,) = _passes(engine).values()
     assert data["status"] == "insufficient_data"
+
+
+def _mlflow_unreachable() -> Exception:
+    """What MLflow raises when its server is down: an MlflowException over a requests error."""
+    from mlflow.exceptions import MlflowException
+
+    try:
+        try:
+            raise requests.exceptions.ConnectionError("connection refused")
+        except requests.exceptions.ConnectionError as e:  # as mlflow/utils/rest_utils.py
+            raise MlflowException(f"API request failed with exception {e}")
+    except MlflowException as wrapped:
+        return wrapped
+
+
+def test_unreachable_mlflow_is_transient_not_a_failed_run(engine, stream, run_once, model):
+    """Scoped re-review of 9a: the wrapped connection error must take the transient path."""
+    fill_window(engine, stream[:30], T0, version="2", label=0)
+    now = T0 + timedelta(minutes=6)
+    result = run_once(engine, now, load_model=failing_model(model, "2", _mlflow_unreachable()))
+    assert result.data_passes == []  # nothing marked unavailable, no exception raised
+    retry = run_once(engine, now)
+    assert retry.data_passes == [T0 + timedelta(minutes=5)]

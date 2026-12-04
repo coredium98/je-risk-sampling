@@ -171,8 +171,9 @@ reads the prepared windows and writes these metrics to `monitoring_metrics`:
 For each model version it also calibrates the drift-share threshold on normal traffic, the
 same way the first-digit threshold is calibrated. It takes 200 windows of 300 label-0 entries
 from the calibration half of the 2023 holdout, computes each window's drift share, and stores
-their 0.99 quantile in `monitoring_thresholds`. This takes about two minutes per new model
-version.
+their 0.99 quantile in `monitoring_thresholds`. On the small test fixture this took about two minutes per new model
+version; on the full 2023 reference (40,851 entries) it takes longer and has not been timed yet.
+While a version's threshold is pending, windows still get their drift share, judged once the threshold exists.
 
 Follow it with `docker compose logs -f monitoring`.
 
