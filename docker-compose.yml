@@ -149,8 +149,26 @@ services:
     depends_on:
       api: {condition: service_started}
 
+  simulator:
+    build:
+      context: .
+      dockerfile: simulator/Dockerfile
+    environment:
+      API_URL: http://api:8000
+      JERISK_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-jerisk}:${POSTGRES_PASSWORD:-jerisk-dev}@postgres:5432/jerisk
+      DRIFT: ${DRIFT:-off}
+      RATE_PER_SEC: ${RATE_PER_SEC:-2}
+      LABEL_DELAY_SEC: ${LABEL_DELAY_SEC:-180}
+    volumes:
+      - dib-cache:/root/.cache/jerisk
+      - simulator-control:/control
+    depends_on:
+      api: {condition: service_healthy}
+    restart: on-failure
+
 volumes:
   postgres-data:
   mlflow-artifacts:
   prefect-data:
   dib-cache:
+  simulator-control:

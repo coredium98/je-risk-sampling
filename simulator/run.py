@@ -148,10 +148,13 @@ def replay(
             engine = create_engine(os.environ["JERISK_DATABASE_URL"])
             resources.callback(engine.dispose)
         with engine.connect() as connection:
-            recorded = set(
-                connection.execute(text("SELECT posting_id FROM ground_truth")).scalars()
+            recorded = (
+                connection.execute(text("SELECT posting_id FROM ground_truth")).scalars().all()
             )
-        pending = ordered[~ordered.posting_id.isin(recorded)]
+        # groupby(sort=False) replays entries in order of first appearance, including date ties.
+        schedule = pd.Index(ordered.posting_id.unique())
+        last_recorded = schedule.get_indexer(recorded).max(initial=-1)
+        pending = ordered[ordered.posting_id.isin(schedule[last_recorded + 1 :])]
         if pending.empty:
             return 0
         wait_for_api(api_url)

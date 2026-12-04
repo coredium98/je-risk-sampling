@@ -1,6 +1,6 @@
 # Journal Entry Risk Sampling
 
-The goal: an MLOps system that will score journal entries for audit risk, build reproducible risk-based samples, and monitor the population, because in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates. **Status: in progress** — the Compose stack trains, registers and smoke-tests a model, and serves it through the scoring API and the frontend. Monitoring, the traffic simulator and the dashboards are planned.
+The goal: an MLOps system that will score journal entries for audit risk, build reproducible risk-based samples, and monitor the population, because in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates. **Status: in progress** — the Compose stack trains, registers and smoke-tests a model, and serves it through the scoring API and the frontend. The traffic simulator replays the 2024 ledger through the API. Monitoring and the dashboards are planned.
 
 ## Problem
 
@@ -118,13 +118,16 @@ _To be completed._ Dataset: DIB General Ledger Data, Zenodo DOI 10.5281/zenodo.2
 
 ### Traffic simulator
 
-The simulator replays the 2024 ledger once in posting-date order. At the default
+Start the default stack with `docker compose up -d`. Once the API is healthy,
+the simulator replays the 2024 ledger once in posting-date order. At the default
 rate it sends two entries per second. Only scoring fields reach the API. After a
 successful score, the simulator records the audit outcome in `ground_truth`.
 Consumers must select rows with `released_at <= now()`; the default delay is
-180 seconds from submission. On restart, replay skips every posting ID already present in ground truth.
+180 seconds from submission. On restart, replay continues after the furthest entry in the schedule
+with recorded ground truth. Enabling drift does not backfill skipped synthetic
+entries or retry earlier client rejections.
 Transport failures and server errors retry with exponential backoff for up to
-five minutes per entry; restart replay after a longer outage. Client errors are
+five minutes per entry. Compose restarts the simulator after a longer outage. Client errors are
 counted and logged with the posting ID and response, and replay continues.
 If the API stored a prediction but its response was lost, retrying can add a
 second prediction for that ID.
@@ -135,6 +138,10 @@ stable across restarts. For rows with `is_injected=1`, markings 1–4 identify
 fabricated amounts, round amounts, duplicates under new IDs, and after-hours
 entries by a new user, respectively. Original entries keep their DIB markings.
 
-When the simulator service is deployed, switch drift during replay with
+Switch drift during replay with
 `docker compose exec simulator sh -c 'echo on > /control/drift'`. Write `off`
 to the same file to disable injection. The simulator checks it every minute.
+
+Stop traffic with `docker compose stop simulator` and resume with
+`docker compose start simulator`. Use `docker compose down` to stop the stack.
+The control setting and ground truth persist in named volumes.
