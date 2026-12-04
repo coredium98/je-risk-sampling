@@ -19,6 +19,8 @@ CREATE TABLE predictions (
     latency_ms double precision NOT NULL CHECK (latency_ms >= 0)
 );
 CREATE INDEX predictions_latest ON predictions (posting_id, scored_at DESC, id DESC);
+-- Monitoring reads the predictions of recent windows (scored_at >= the last prepared window).
+CREATE INDEX predictions_scored_at ON predictions (scored_at);
 
 CREATE TABLE ground_truth (
     posting_id text PRIMARY KEY,
@@ -55,15 +57,63 @@ CREATE TABLE monitoring_reference_rows (
     PRIMARY KEY (model_version, posting_id)
 );
 
+-- status 'unavailable': the pass could not be computed for a permanent reason, recorded as a
+-- literal code in details.reason; the window is skipped and the gap stays visible.
 CREATE TABLE monitoring_passes (
     window_end timestamptz NOT NULL,
     kind text NOT NULL CHECK (kind IN ('data', 'performance')),
     window_start timestamptz NOT NULL,
-    model_version text NOT NULL REFERENCES monitoring_references,
-    status text NOT NULL CHECK (status IN ('ok', 'insufficient_data', 'single_class')),
+    model_version text NOT NULL,
+    status text NOT NULL
+        CHECK (status IN ('ok', 'insufficient_data', 'single_class', 'unavailable')),
     n_entries integer NOT NULL CHECK (n_entries >= 0),
     prepared_at timestamptz NOT NULL DEFAULT now(),
+    details jsonb NOT NULL DEFAULT '{}',
     PRIMARY KEY (window_end, kind)
+);
+
+-- Drift-share calibration of a model version: n_windows windows of window_size label-0 entries
+-- of the calibration half of the 2023 holdout (seeded), features from that version's model.
+CREATE TABLE monitoring_calibrations (
+    model_version text PRIMARY KEY REFERENCES monitoring_references,
+    status text NOT NULL CHECK (status IN ('ok', 'unavailable')),
+    q double precision NOT NULL,
+    n_windows integer NOT NULL,
+    window_size integer NOT NULL,
+    seed integer NOT NULL,
+    n_population integer NOT NULL,
+    details jsonb NOT NULL DEFAULT '{}',
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE monitoring_calibration_rows (
+    model_version text NOT NULL REFERENCES monitoring_calibrations,
+    posting_id text NOT NULL,
+    features jsonb NOT NULL,
+    PRIMARY KEY (model_version, posting_id)
+);
+
+CREATE TABLE monitoring_calibration_windows (
+    model_version text NOT NULL REFERENCES monitoring_calibrations,
+    window_index integer NOT NULL,
+    posting_ids jsonb NOT NULL,
+    PRIMARY KEY (model_version, window_index)
+);
+
+-- Written once per version by the monitoring container: the q-quantile of the calibration
+-- windows' drift shares (null when the calibration is unavailable).
+CREATE TABLE monitoring_thresholds (
+    model_version text NOT NULL REFERENCES monitoring_calibrations,
+    metric text NOT NULL,
+    value double precision,
+    status text NOT NULL CHECK (status IN ('ok', 'unavailable')),
+    q double precision NOT NULL,
+    n_windows integer NOT NULL,
+    window_size integer NOT NULL,
+    seed integer NOT NULL,
+    details jsonb NOT NULL DEFAULT '{}',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (model_version, metric)
 );
 
 CREATE TABLE monitoring_window_rows (

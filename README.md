@@ -1,6 +1,6 @@
 # Journal Entry Risk Sampling
 
-The goal: an MLOps system that will score journal entries for audit risk, build reproducible risk-based samples, and monitor the population, because in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates. **Status: in progress** — the Compose stack trains, registers and smoke-tests a model, and serves it through the scoring API and the frontend. The traffic simulator replays the 2024 ledger through the API. Monitoring and the dashboards are planned.
+The goal: an MLOps system that will score journal entries for audit risk, build reproducible risk-based samples, and monitor the population, because in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates. **Status: in progress** — the Compose stack trains, registers and smoke-tests a model, and serves it through the scoring API and the frontend. The traffic simulator replays the 2024 ledger through the API. Monitoring computes drift, first-digit and performance metrics per window; the dashboards and alerts are planned.
 
 ## Problem
 
@@ -145,3 +145,39 @@ to the same file to disable injection. The simulator checks it every minute.
 Stop traffic with `docker compose stop simulator` and resume with
 `docker compose start simulator`. Use `docker compose down` to stop the stack.
 The control setting and ground truth persist in named volumes.
+
+### Monitoring
+
+Two containers share the work. Every 2 minutes the `flows` container runs the Prefect
+deployment **monitoring_flow/monitoring**. It cuts the scored traffic into closed 5-minute
+windows and counts each entry once, at its latest prediction. For each window it loads the
+model version that scored most of the window's entries and builds the window's features with
+that model. It also runs the first-digit test and, once the audit labels are released
+(`LABEL_DELAY_SEC` + 60 s after the window closes), the top-K hit rate at the 1% budget. All
+of it is written to Postgres. A window with fewer than 300 entries is `insufficient_data`. A
+window that cannot be measured for good (model version missing, code digest mismatch, …) is
+written as `unavailable` with a reason code, and monitoring moves on. Training runs one at a
+time and never holds monitoring up.
+
+The `monitoring` container runs Evidently 0.7.23 on pandas 2. Evidently does not support
+pandas 3 yet ([evidently#1974](https://github.com/evidentlyai/evidently/issues/1974)), so it
+is kept apart from the rest of the code. Every `MONITORING_INTERVAL_SEC` (default 120) it
+reads the prepared windows and writes these metrics to `monitoring_metrics`:
+
+- the drift share (`DataDriftPreset`, the window against the model version's 2023 reference
+  features);
+- precision and recall of `score >= 0.5` against the released labels.
+
+For each model version it also calibrates the drift-share threshold on normal traffic, the
+same way the first-digit threshold is calibrated. It takes 200 windows of 300 label-0 entries
+from the calibration half of the 2023 holdout, computes each window's drift share, and stores
+their 0.99 quantile in `monitoring_thresholds`. This takes about two minutes per new model
+version.
+
+Follow it with `docker compose logs -f monitoring`.
+
+The monitoring tables are created by `db/init.sql`, and Postgres runs that script only when
+its volume is created. On a stack started before monitoring was added, run
+`docker compose down -v` once to recreate the volumes. This deletes the databases and the
+downloaded ledger, and the next start trains again. Until then the `monitoring` service keeps
+restarting.

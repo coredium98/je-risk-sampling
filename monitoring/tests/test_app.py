@@ -4,12 +4,15 @@ The feature tables in ``fixtures/`` are written by ``tests/fixtures/make_monitor
 (jerisk side) from the ledger fixture; the root suite checks they are up to date.
 """
 
+import importlib.util
 import json
+import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import app
+import numpy as np
 import pandas as pd
 import pytest
 import sqlalchemy as sa
@@ -26,8 +29,9 @@ def kinds():
 
 @pytest.fixture(scope="module")
 def frames():
+    names = ("reference", "clean", "injected", "calibration")
     return {
-        name: pd.read_csv(FIXTURES / f"{name}.csv") for name in ("reference", "clean", "injected")
+        name: pd.read_csv(FIXTURES / f"{name}.csv", dtype={"posting_id": str}) for name in names
     }
 
 
@@ -43,7 +47,9 @@ def records(frame):
     return json.loads(frame.to_json(orient="records"))
 
 
-def prepare(engine, kinds, reference, window=None, status="ok", end=WINDOW_END, version="1"):
+def prepare(
+    engine, kinds, reference, window=None, status="ok", end=WINDOW_END, version="1", details=None
+):
     """Write what the flows container writes for one data pass."""
     with engine.begin() as conn:
         exists = conn.execute(
@@ -69,7 +75,13 @@ def prepare(engine, kinds, reference, window=None, status="ok", end=WINDOW_END, 
             )
         conn.execute(
             app.monitoring_passes.insert(),
-            {"window_end": end, "kind": "data", "model_version": version, "status": status},
+            {
+                "window_end": end,
+                "kind": "data",
+                "model_version": version,
+                "status": status,
+                "details": details or {},
+            },
         )
         if window is not None:
             conn.execute(
@@ -108,8 +120,12 @@ def metrics(engine, kind):
         return {r["metric"]: dict(r) for r in rows}
 
 
-def test_app_does_not_import_jerisk():
-    assert "jerisk" not in sys.modules
+def test_image_does_not_contain_jerisk():
+    assert importlib.util.find_spec("jerisk") is None
+    shown = subprocess.run(
+        [sys.executable, "-m", "pip", "show", "jerisk"], capture_output=True, text=True, check=False
+    )
+    assert shown.returncode != 0
 
 
 def test_evidently_smoke(frames, kinds):
@@ -149,7 +165,7 @@ def test_injected_window_high_drift(frames, kinds):
 
 def test_ok_window_gets_its_drift_share(engine, frames, kinds):
     prepare(engine, kinds, frames["reference"], frames["clean"])
-    assert app.run_once(engine) == (1, 0)
+    assert app.run_once(engine) == (1, 0, 0)
     rows = metrics(engine, "drift")
     assert set(rows) == {"drift_share", "drifted_columns"}
     assert rows["drift_share"]["status"] == "ok" and rows["drift_share"]["value"] < 0.3
@@ -175,7 +191,7 @@ def test_each_window_is_written_once(engine, frames, kinds):
     prepare(engine, kinds, frames["reference"], frames["clean"])
     app.run_once(engine)
     before = metrics(engine, "drift")
-    assert app.run_once(engine) == (0, 0)
+    assert app.run_once(engine) == (0, 0, 0)
     assert metrics(engine, "drift") == before
     # A row already written (by another runner) is never overwritten.
     with engine.begin() as conn:
@@ -204,7 +220,7 @@ def test_reference_is_read_per_version(engine, frames, kinds):
         end=WINDOW_END + timedelta(minutes=5),
         version="2",
     )
-    assert app.run_once(engine) == (2, 0)
+    assert app.run_once(engine) == (2, 0, 0)
     with engine.connect() as conn:
         rows = conn.execute(
             sa.select(app.monitoring_metrics.c.value, app.monitoring_metrics.c.details)
@@ -219,7 +235,7 @@ def test_classification_pass(engine):
     scores = [0.9, 0.8, 0.2, 0.6, 0.1, 0.3, 0.7, 0.4, 0.05, 0.95] * 40
     labels = [1, 1, 0, 0, 0, 1, 1, 0, 0, 1] * 40
     prepare_performance(engine, scores, labels)
-    assert app.run_once(engine) == (0, 1)
+    assert app.run_once(engine) == (0, 1, 0)
     rows = metrics(engine, "classification")
     assert rows["precision"]["value"] == pytest.approx(0.8) and rows["precision"]["status"] == "ok"
     assert rows["recall"]["value"] == pytest.approx(0.8)
@@ -244,3 +260,123 @@ def test_performance_pass_not_ok_gets_no_values(engine, status):
         "precision": (None, status),
         "recall": (None, status),
     }
+
+
+def test_unavailable_window_gets_no_drift_value_and_keeps_its_reason(engine, frames, kinds):
+    prepare(
+        engine,
+        kinds,
+        frames["reference"],
+        status="unavailable",
+        details={"reason": "model_missing"},
+    )
+    assert app.run_once(engine) == (1, 0, 0)
+    rows = metrics(engine, "drift")
+    assert {m: (r["value"], r["status"]) for m, r in rows.items()} == {
+        "drift_share": (None, "unavailable"),
+        "drifted_columns": (None, "unavailable"),
+    }
+    assert rows["drift_share"]["details"]["reason"] == "model_missing"
+
+
+# --- drift-share threshold calibrated on normal windows --------------------------------------
+
+
+def prepare_calibration(engine, kinds, frames, windows, status="ok", details=None, version="1"):
+    """Write what the flows container writes for a version's calibration."""
+    prepare(engine, kinds, frames["reference"], frames["clean"], version=version)
+    with engine.begin() as conn:
+        conn.execute(
+            app.monitoring_calibrations.insert(),
+            {
+                "model_version": version,
+                "status": status,
+                "q": 0.99,
+                "n_windows": len(windows),
+                "window_size": 300,
+                "seed": 0,
+                "details": details or {},
+            },
+        )
+        if status != "ok":
+            return
+        population = frames["calibration"]
+        conn.execute(
+            app.monitoring_calibration_rows.insert(),
+            [
+                {"model_version": version, "posting_id": str(pid), "features": f}
+                for pid, f in zip(
+                    population["posting_id"], records(population.drop(columns="posting_id"))
+                )
+            ],
+        )
+        conn.execute(
+            app.monitoring_calibration_windows.insert(),
+            [
+                {"model_version": version, "window_index": i, "posting_ids": ids}
+                for i, ids in enumerate(windows)
+            ],
+        )
+
+
+@pytest.fixture(scope="module")
+def calibration_windows():
+    return json.loads((FIXTURES / "calibration_windows.json").read_text())
+
+
+@pytest.fixture(scope="module")
+def calibrated(tmp_path_factory, frames, kinds, calibration_windows):
+    """One database with the fixture model's 200 calibration windows, thresholds computed."""
+    engine = sa.create_engine(f"sqlite:///{tmp_path_factory.mktemp('calibration')}/m.db")
+    app.metadata.create_all(engine)
+    prepare_calibration(engine, kinds, frames, calibration_windows)
+    first = app.run_once(engine)
+    yield engine, first
+    engine.dispose()
+
+
+def thresholds(engine):
+    with engine.connect() as conn:
+        return conn.execute(sa.select(app.monitoring_thresholds)).mappings().all()
+
+
+def test_threshold_is_the_quantile_of_200_normal_windows(calibrated, calibration_windows):
+    engine, first = calibrated
+    assert first == (1, 0, 1)
+    (row,) = thresholds(engine)
+    assert len(calibration_windows) == 200 and {len(w) for w in calibration_windows} == {300}
+    assert (row["model_version"], row["metric"], row["status"]) == ("1", "drift_share", "ok")
+    assert (row["q"], row["n_windows"], row["window_size"], row["seed"]) == (0.99, 200, 300, 0)
+    shares = row["details"]["shares"]
+    assert len(shares) == 200
+    assert row["value"] == pytest.approx(app.calibrated_threshold(shares, 0.99))
+    assert row["value"] == pytest.approx(float(np.quantile(shares, 0.99)))
+
+
+def test_threshold_is_written_once(calibrated):
+    engine, _ = calibrated
+    before = thresholds(engine)
+    assert app.run_once(engine) == (0, 0, 0)
+    assert thresholds(engine) == before
+
+
+def test_clean_window_below_and_injected_window_above_the_threshold(calibrated, frames, kinds):
+    engine, _ = calibrated
+    (row,) = thresholds(engine)
+
+    def share(name):
+        return app.drift_result(
+            frames[name], frames["reference"], kinds["numerical"], kinds["categorical"]
+        )["share"]
+
+    assert share("clean") < row["value"] < share("injected")
+
+
+def test_unavailable_calibration_gets_no_threshold(engine, frames, kinds):
+    prepare_calibration(
+        engine, kinds, frames, [], status="unavailable", details={"reason": "holdout_mismatch"}
+    )
+    assert app.run_once(engine) == (1, 0, 1)
+    (row,) = thresholds(engine)
+    assert (row["value"], row["status"]) == (None, "unavailable")
+    assert row["details"]["reason"] == "holdout_mismatch"

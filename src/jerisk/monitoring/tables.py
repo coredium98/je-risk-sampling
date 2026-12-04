@@ -8,7 +8,11 @@ Prepared data, read by the ``monitoring`` container (Evidently, pandas 2, no ``j
 - ``monitoring_references``: one row per model version, with the column kinds Evidently needs;
   ``monitoring_reference_rows``: that version's 2023 reference feature table, one row per entry.
 - ``monitoring_passes``: one row per ``(window_end, kind)`` pass, ``kind`` in ``data`` or
-  ``performance``, written once; ``status`` is the window's drift or performance status.
+  ``performance``, written once; ``status`` is the window's drift or performance status, or
+  ``unavailable`` with a literal ``details.reason`` when it could not be computed for good.
+- ``monitoring_calibrations`` / ``_calibration_rows`` / ``_calibration_windows``: per version,
+  the normal windows the drift-share threshold is calibrated on; ``monitoring_thresholds``
+  holds that threshold, written by the monitoring container.
 - ``monitoring_window_rows``: the window's entries (latest prediction per ``posting_id``),
   their score and their features as the scoring model sees them, written with the data pass;
   ``monitoring_window_labels``: the labels released by the performance pass.
@@ -79,15 +83,76 @@ monitoring_passes = sa.Table(
     sa.Column("window_end", _TS, primary_key=True),
     sa.Column("kind", sa.Text, primary_key=True),
     sa.Column("window_start", _TS, nullable=False),
+    sa.Column("model_version", sa.Text, nullable=False),
+    sa.Column("status", sa.Text, nullable=False),
+    sa.Column("n_entries", sa.Integer, nullable=False),
+    sa.Column("prepared_at", _TS, nullable=False),
+    sa.Column("details", _JSON, nullable=False),
+)
+
+monitoring_calibrations = sa.Table(
+    "monitoring_calibrations",
+    metadata,
     sa.Column(
         "model_version",
         sa.Text,
         sa.ForeignKey("monitoring_references.model_version"),
-        nullable=False,
+        primary_key=True,
     ),
     sa.Column("status", sa.Text, nullable=False),
-    sa.Column("n_entries", sa.Integer, nullable=False),
-    sa.Column("prepared_at", _TS, nullable=False),
+    sa.Column("q", sa.Float, nullable=False),
+    sa.Column("n_windows", sa.Integer, nullable=False),
+    sa.Column("window_size", sa.Integer, nullable=False),
+    sa.Column("seed", sa.Integer, nullable=False),
+    sa.Column("n_population", sa.Integer, nullable=False),
+    sa.Column("details", _JSON, nullable=False),
+    sa.Column("created_at", _TS, nullable=False),
+)
+
+monitoring_calibration_rows = sa.Table(
+    "monitoring_calibration_rows",
+    metadata,
+    sa.Column(
+        "model_version",
+        sa.Text,
+        sa.ForeignKey("monitoring_calibrations.model_version"),
+        primary_key=True,
+    ),
+    sa.Column("posting_id", sa.Text, primary_key=True),
+    sa.Column("features", _JSON, nullable=False),
+)
+
+monitoring_calibration_windows = sa.Table(
+    "monitoring_calibration_windows",
+    metadata,
+    sa.Column(
+        "model_version",
+        sa.Text,
+        sa.ForeignKey("monitoring_calibrations.model_version"),
+        primary_key=True,
+    ),
+    sa.Column("window_index", sa.Integer, primary_key=True),
+    sa.Column("posting_ids", _JSON, nullable=False),
+)
+
+monitoring_thresholds = sa.Table(
+    "monitoring_thresholds",
+    metadata,
+    sa.Column(
+        "model_version",
+        sa.Text,
+        sa.ForeignKey("monitoring_calibrations.model_version"),
+        primary_key=True,
+    ),
+    sa.Column("metric", sa.Text, primary_key=True),
+    sa.Column("value", sa.Float),
+    sa.Column("status", sa.Text, nullable=False),
+    sa.Column("q", sa.Float, nullable=False),
+    sa.Column("n_windows", sa.Integer, nullable=False),
+    sa.Column("window_size", sa.Integer, nullable=False),
+    sa.Column("seed", sa.Integer, nullable=False),
+    sa.Column("details", _JSON, nullable=False),
+    sa.Column("created_at", _TS, nullable=False),
 )
 
 monitoring_window_rows = sa.Table(

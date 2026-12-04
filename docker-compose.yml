@@ -155,7 +155,7 @@ services:
       dockerfile: simulator/Dockerfile
     environment:
       API_URL: http://api:8000
-      JERISK_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-jerisk}:${POSTGRES_PASSWORD:-jerisk-dev}@postgres:5432/jerisk
+      JERISK_DATABASE_URL: *database-url
       DRIFT: ${DRIFT:-off}
       RATE_PER_SEC: ${RATE_PER_SEC:-2}
       LABEL_DELAY_SEC: ${LABEL_DELAY_SEC:-180}

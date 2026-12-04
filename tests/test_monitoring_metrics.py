@@ -5,6 +5,7 @@ tested by ``monitoring/tests``. Everything here runs on SQLite with a model fitt
 fixture; no MLflow server, no Prefect server.
 """
 
+import dataclasses
 import json
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
@@ -16,15 +17,31 @@ import pytest
 import sqlalchemy as sa
 from conftest import FIXTURE
 from fixtures.make_monitoring_fixture import FIXTURE_DIR, monitoring_fixture_frames
+from prefect.client.schemas.objects import ConcurrencyLimitStrategy
 
 from jerisk.api import db as api_db
 from jerisk.data.download import load_ledger
 from jerisk.data.split import holdout_split, split_by_year
 from jerisk.evaluation.topk import production_k, topk_hit_rate
 from jerisk.features.build import entry_amounts
-from jerisk.features.digits import digit_profile_test
+from jerisk.features.digits import (
+    CALIBRATION_N_WINDOWS,
+    CALIBRATION_Q,
+    CALIBRATION_SEED,
+    CALIBRATION_WINDOW,
+    calibration_windows,
+    clean_entry_amounts,
+    digit_profile_test,
+)
 from jerisk.monitoring import tables
-from jerisk.monitoring.flow import load_scoring_model, run_monitoring_once
+from jerisk.monitoring.flow import (
+    Unavailable,
+    check_holdout_identity,
+    load_calibration_holdout,
+    load_scoring_model,
+    load_version_bundle,
+    run_monitoring_once,
+)
 from jerisk.monitoring.metrics import (
     MAX_CATEGORIES,
     MIN_ENTRIES,
@@ -43,6 +60,7 @@ from jerisk.monitoring.metrics import (
 from jerisk.registry import (
     PACKAGE_DIR,
     build_reference_bundle,
+    calibration_half,
     code_digest,
     register_and_promote,
 )
@@ -330,14 +348,17 @@ def _rows(engine, table, **where):
 
 
 @pytest.fixture
-def run_once(model, bundle):
-    def run(engine, now):
+def run_once(model, bundle, parts):
+    """``run_monitoring_once`` with the fixture model, bundle and holdout for every version."""
+
+    def run(engine, now, **loaders):
+        defaults = {
+            "load_model": lambda version: model,
+            "load_bundle": lambda version: bundle,
+            "load_holdout": lambda version: parts[1],
+        }
         return run_monitoring_once(
-            engine,
-            now=now,
-            load_model=lambda version: model,
-            load_bundle=lambda version: bundle,
-            label_delay_sec=LABEL_DELAY,
+            engine, now=now, label_delay_sec=LABEL_DELAY, **{**defaults, **loaders}
         )
 
     return run
@@ -427,7 +448,9 @@ def test_performance_pass_uses_the_data_pass_entries(engine, stream, run_once):
     assert {m["status"] for m in metrics.values()} == {"single_class"}
 
 
-def test_window_scored_by_two_versions_uses_the_majority_reference(engine, stream, model, bundle):
+def test_window_scored_by_two_versions_uses_the_majority_reference(
+    engine, stream, run_once, bundle
+):
     fill_window(engine, stream[:30], T0, version="1")
     fill_window(engine, stream[30:50], T0 + timedelta(seconds=1), version="2")
     asked = []
@@ -436,13 +459,7 @@ def test_window_scored_by_two_versions_uses_the_majority_reference(engine, strea
         asked.append(version)
         return bundle
 
-    run_monitoring_once(
-        engine,
-        now=T0 + timedelta(minutes=6),
-        load_model=lambda version: model,
-        load_bundle=load_bundle,
-        label_delay_sec=LABEL_DELAY,
-    )
+    run_once(engine, T0 + timedelta(minutes=6), load_bundle=load_bundle)
     assert asked == ["1"]
     (data_pass,) = _rows(engine, tables.monitoring_passes)
     assert data_pass["model_version"] == "1"
@@ -487,8 +504,27 @@ def test_scoring_model_built_from_other_code_is_refused(registry):
     version, run_id = registry
     mlflow.MlflowClient().set_tag(run_id, "code_digest", "0" * 64)
     assert code_digest(PACKAGE_DIR) != "0" * 64
-    with pytest.raises(RuntimeError, match="code"):
+    with pytest.raises(Unavailable) as refused:
         load_scoring_model(version)
+    assert refused.value.code == "code_digest_mismatch"
+
+
+def test_missing_model_version_is_unavailable(registry):
+    with pytest.raises(Unavailable) as missing:
+        load_scoring_model("999")
+    assert missing.value.code == "model_missing"
+    with pytest.raises(Unavailable) as missing_bundle:
+        load_version_bundle("999")
+    assert missing_bundle.value.code == "model_missing"
+
+
+def test_holdout_of_another_population_is_unavailable(registry, parts):
+    version, _run_id = registry
+    pd.testing.assert_frame_equal(load_calibration_holdout(version, FIXTURE), parts[1])
+    other = parts[1][parts[1]["posting_id"] != parts[1]["posting_id"].iloc[0]]
+    with pytest.raises(Unavailable) as mismatch:
+        check_holdout_identity(version, other)
+    assert mismatch.value.code == "holdout_mismatch"
 
 
 # --- the Evidently fixture is generated from this code --------------------------------------
@@ -496,9 +532,10 @@ def test_scoring_model_built_from_other_code_is_refused(registry):
 
 def test_committed_evidently_fixture_matches_the_generator():
     """``monitoring/tests/fixtures`` is what ``make_monitoring_fixture.py`` writes today."""
-    frames, kinds = monitoring_fixture_frames()
+    frames, kinds, windows = monitoring_fixture_frames()
     committed = json.loads((FIXTURE_DIR / "columns.json").read_text())
     assert committed == kinds
+    assert json.loads((FIXTURE_DIR / "calibration_windows.json").read_text()) == windows
     for name, frame in frames.items():
         stored = pd.read_csv(FIXTURE_DIR / f"{name}.csv")
         pd.testing.assert_frame_equal(stored, frame.reset_index(drop=True), check_dtype=False)
@@ -517,6 +554,8 @@ def test_runner_serves_training_alone_and_monitoring_every_two_minutes(monkeypat
     assert training.concurrency_limit == 1 and training.schedules == []
     assert (monitoring.flow_name, monitoring.name) == ("monitoring_flow", "monitoring")
     assert monitoring.concurrency_limit == 1
+    assert monitoring.concurrency_options.collision_strategy == ConcurrencyLimitStrategy.CANCEL_NEW
+    assert training.concurrency_options is None  # training runs queue (ENQUEUE, the default)
     (schedule,) = monitoring.schedules
     assert schedule.schedule.interval == timedelta(minutes=2)
 
@@ -538,4 +577,180 @@ def test_applied_deployments_keep_their_limits(prefect_harness):
     training, monitoring = asyncio.run(read())
     assert training.global_concurrency_limit.limit == 1 and training.schedules == []
     assert monitoring.global_concurrency_limit.limit == 1
+    assert monitoring.concurrency_options.collision_strategy == ConcurrencyLimitStrategy.CANCEL_NEW
     assert [s.schedule.interval for s in monitoring.schedules] == [timedelta(minutes=2)]
+
+
+# --- review fix 1: a window that cannot be computed for good is written "unavailable" -------
+
+
+def _passes(engine, kind="data"):
+    return {
+        r["window_end"].replace(tzinfo=UTC): r
+        for r in _rows(engine, tables.monitoring_passes, kind=kind)
+    }
+
+
+def failing_model(model, failing_version, error):
+    def load(version):
+        if version == failing_version:
+            raise error
+        return model
+
+    return load
+
+
+@pytest.mark.parametrize("code", ["model_missing", "code_digest_mismatch", "bundle_missing"])
+def test_unavailable_window_is_recorded_and_the_cursor_moves_on(
+    engine, stream, run_once, model, code
+):
+    fill_window(engine, stream[:30], T0, version="1", label=0)
+    fill_window(engine, stream[30:60], T0 + timedelta(minutes=5), version="2", label=0)
+    mature = T0 + timedelta(minutes=10, seconds=LABEL_DELAY + 60)
+    result = run_once(engine, mature, load_model=failing_model(model, "1", Unavailable(code)))
+    first, second = T0 + timedelta(minutes=5), T0 + timedelta(minutes=10)
+    assert result.data_passes == [first, second]
+    data = _passes(engine)
+    assert (data[first]["status"], data[first]["details"]) == ("unavailable", {"reason": code})
+    assert data[first]["model_version"] == "1" and data[first]["n_entries"] == 30
+    assert data[second]["status"] == "insufficient_data"
+    assert _rows(engine, tables.monitoring_window_rows, window_end=first) == []
+    metrics = {
+        r["metric"]: r
+        for r in _rows(engine, tables.monitoring_metrics, window_end=first, kind="data")
+    }
+    assert {m: (r["value"], r["status"]) for m, r in metrics.items() if m != "n_entries"} == {
+        "digit_mad": (None, "unavailable")
+    }
+    assert metrics["n_entries"]["details"]["reason"] == code
+    # The performance loop is reached; an unavailable data pass gives an unavailable one.
+    performance = _passes(engine, "performance")
+    assert result.performance_passes == [first, second]
+    assert performance[first]["status"] == "unavailable"
+    assert performance[first]["details"] == {"reason": "data_pass_unavailable"}
+    assert performance[second]["status"] == "insufficient_data"
+
+
+def test_reference_of_other_columns_is_unavailable(engine, stream, run_once, bundle):
+    fill_window(engine, stream[:20], T0)
+    narrow = dataclasses.replace(
+        bundle, reference_features=bundle.reference_features.drop(columns=["amount_log"])
+    )
+    run_once(engine, T0 + timedelta(minutes=6), load_bundle=lambda version: narrow)
+    (data,) = _passes(engine).values()
+    assert data["status"] == "unavailable" and data["details"] == {"reason": "reference_mismatch"}
+    assert _rows(engine, tables.monitoring_references) == []
+
+
+def test_unscorable_stored_entry_makes_its_window_unavailable(engine, stream, run_once):
+    fill_window(engine, stream[:20], T0)
+    with engine.begin() as conn:
+        posting_id = conn.execute(sa.select(api_db.scored_entries.c.posting_id).limit(1)).scalar()
+        _header, lines = stored_entry(stream[0])
+        bad = [{**line, "cd_flag": "X"} for line in lines]
+        conn.execute(
+            api_db.scored_entries.update()
+            .where(api_db.scored_entries.c.posting_id == posting_id)
+            .values(lines=bad)
+        )
+    run_once(engine, T0 + timedelta(minutes=6))
+    (data,) = _passes(engine).values()
+    assert data["status"] == "unavailable" and data["details"] == {"reason": "features_unavailable"}
+
+
+def test_transient_failure_retries_later_windows_and_keeps_the_performance_loop(
+    engine, stream, run_once, model
+):
+    fill_window(engine, stream[:30], T0, version="1", label=0)
+    run_once(engine, T0 + timedelta(minutes=6))  # first window prepared
+    fill_window(engine, stream[30:60], T0 + timedelta(minutes=5), version="2", label=0)
+    fill_window(engine, stream[60:90], T0 + timedelta(minutes=10), version="1", label=0)
+    down = sa.exc.OperationalError("SELECT 1", {}, ConnectionError("connection refused"))
+    now = T0 + timedelta(minutes=10, seconds=30)  # window 2 closed, window 1's labels mature
+    result = run_once(engine, now, load_model=failing_model(model, "2", down))
+    assert result.data_passes == []  # stopped at the failing window, nothing marked
+    assert result.performance_passes == [T0 + timedelta(minutes=5)]
+    assert set(_passes(engine)) == {T0 + timedelta(minutes=5)}
+    retry = run_once(engine, T0 + timedelta(minutes=16))
+    assert retry.data_passes == [T0 + timedelta(minutes=10), T0 + timedelta(minutes=15)]
+    assert {r["status"] for r in _passes(engine).values()} == {"insufficient_data"}
+
+
+def test_unexpected_error_is_raised_after_both_loops(engine, stream, run_once, model):
+    fill_window(engine, stream[:30], T0, version="1", label=0)
+    run_once(engine, T0 + timedelta(minutes=6))
+    fill_window(engine, stream[30:60], T0 + timedelta(minutes=5), version="2")
+    now = T0 + timedelta(minutes=10, seconds=30)  # window 2 closed, window 1's labels mature
+    with pytest.raises(KeyError):
+        run_once(engine, now, load_model=failing_model(model, "2", KeyError("bug")))
+    assert set(_passes(engine, "performance")) == {T0 + timedelta(minutes=5)}
+    assert set(_passes(engine)) == {T0 + timedelta(minutes=5)}
+
+
+# --- review fix 2: normal windows to calibrate the drift-share threshold --------------------
+
+
+def test_calibration_windows_are_prepared_once_per_version(engine, stream, run_once, parts, model):
+    fill_window(engine, stream[:20], T0)
+    fill_window(engine, stream[20:40], T0 + timedelta(minutes=5))
+    run_once(engine, T0 + timedelta(minutes=6))
+    run_once(engine, T0 + timedelta(minutes=11))
+    (calibration,) = _rows(engine, tables.monitoring_calibrations)
+    population = clean_entry_amounts(calibration_half(parts[1])).index
+    assert {
+        k: calibration[k]
+        for k in (
+            "model_version",
+            "status",
+            "q",
+            "n_windows",
+            "window_size",
+            "seed",
+            "n_population",
+        )
+    } == {
+        "model_version": "1",
+        "status": "ok",
+        "q": CALIBRATION_Q,
+        "n_windows": CALIBRATION_N_WINDOWS,
+        "window_size": CALIBRATION_WINDOW,
+        "seed": CALIBRATION_SEED,
+        "n_population": len(population),
+    }
+    assert (CALIBRATION_Q, CALIBRATION_N_WINDOWS, CALIBRATION_WINDOW, CALIBRATION_SEED) == (
+        0.99,
+        200,
+        300,
+        0,
+    )
+    rows = _rows(engine, tables.monitoring_calibration_rows)
+    assert sorted(r["posting_id"] for r in rows) == sorted(population)
+    features = model.features(
+        calibration_half(parts[1]).loc[lambda d: d.posting_id.isin(population)]
+    )
+    stored = {r["posting_id"]: r["features"] for r in rows}
+    some = population[0]
+    assert stored[some] == pytest.approx(features.loc[some].to_dict())
+    windows = sorted(
+        _rows(engine, tables.monitoring_calibration_windows), key=lambda r: r["window_index"]
+    )
+    # The same draws as the MAD threshold's calibration windows, over the same population.
+    expected = calibration_windows(np.asarray(population, dtype=object))
+    assert [r["posting_ids"] for r in windows] == [list(w) for w in expected]
+
+
+def test_calibration_on_another_holdout_is_unavailable_but_the_window_is_measured(
+    engine, stream, run_once
+):
+    fill_window(engine, stream[:20], T0)
+
+    def other_population(version):
+        raise Unavailable("holdout_mismatch")
+
+    run_once(engine, T0 + timedelta(minutes=6), load_holdout=other_population)
+    (calibration,) = _rows(engine, tables.monitoring_calibrations)
+    assert calibration["status"] == "unavailable"
+    assert calibration["details"] == {"reason": "holdout_mismatch"}
+    assert _rows(engine, tables.monitoring_calibration_windows) == []
+    (data,) = _passes(engine).values()
+    assert data["status"] == "insufficient_data"

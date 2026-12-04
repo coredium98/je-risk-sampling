@@ -6,6 +6,12 @@ of its latest prediction (``predictions_latest``: latest ``scored_at``, then hig
 A window is listed only once it is closed: ``now >= end + CLOSE_GRACE_SEC``, a margin for
 scoring transactions that commit a little after their ``scored_at``.
 
+Late-commit limit: the API sets ``scored_at`` before its transaction commits. A prediction
+committed more than ``CLOSE_GRACE_SEC`` (10 s) after its ``scored_at`` can land in a window that
+was already prepared; it is then never measured (the next window starts after it), and a
+data pass already written is never rewritten. Scoring transactions take milliseconds, so this
+needs a stalled database.
+
 Two passes per window, each written once by ``jerisk.monitoring.flow``:
 
 - data pass, at close: the window's status (``insufficient_data`` below ``MIN_ENTRIES``
@@ -16,8 +22,11 @@ Two passes per window, each written once by ``jerisk.monitoring.flow``:
   ``single_class`` when they are all equal, else ``ok``) and the top-K hit rate at the
   production budget, over the entries with a released label only.
 
-The drift share, precision and recall are computed by Evidently in the ``monitoring``
-container from the prepared tables (``jerisk.monitoring.tables``). Drift never reads
+The drift share, its calibrated threshold, precision and recall are computed by Evidently in
+the ``monitoring`` container from the prepared tables (``jerisk.monitoring.tables``). A
+performance pass with status ``ok`` can still carry a null precision: when no entry has
+``score >= 0.5``, precision is undefined and its row has ``details.reason =
+"no_predicted_positive"`` (dashboards and alerts must handle that case). Drift never reads
 ``ground_truth.is_injected``: the scored population is measured blind.
 """
 

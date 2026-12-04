@@ -10,13 +10,21 @@ pandas 2, apart from ``jerisk``; this module never imports ``jerisk``. The flows
   writes ``drift_share`` and ``drifted_columns``;
 - for each performance pass without a ``classification`` row, runs ``Precision`` and
   ``Recall`` on the entries with a released label (target ``label``, predicted label
-  ``score >= 0.5``) and writes ``precision`` and ``recall``.
+  ``score >= 0.5``) and writes ``precision`` and ``recall``;
+- for each model version whose calibration has no threshold yet, computes the drift share of
+  its calibration windows (200 windows of 300 label-0 entries of the 2023 holdout's calibration
+  half, prepared by the flows container) with the same ``DataDriftPreset`` and writes their
+  0.99 quantile to ``monitoring_thresholds``, with ``q``, ``n_windows``, ``window_size``,
+  ``seed`` and every window's share in ``details``. This replaces a fixed drift threshold.
 
-Each row's ``status`` is the pass's status, copied: a pass that is not ``ok`` (for example an
-``insufficient_data`` window) gets its rows with a null value and Evidently is not run. Each
+Each row's ``status`` is the pass's status, copied: a pass that is not ``ok`` (an
+``insufficient_data`` or ``unavailable`` window, a ``single_class`` performance pass) gets its
+rows with a null value, the pass's ``reason`` code in ``details`` when it has one, and Evidently
+is not run. Each
 ``(window_end, kind)`` is written once (``ON CONFLICT DO NOTHING``, one transaction). When no
-entry is predicted positive, precision is undefined: its value is null and ``details.reason``
-is ``no_predicted_positive`` (scikit-learn would otherwise report 0 with a warning).
+entry is predicted positive, precision is undefined: an ``ok`` performance pass then has a null
+precision with ``details.reason = "no_predicted_positive"`` (scikit-learn would otherwise report
+0 with a warning); dashboards and alerts must handle a null value under status ``ok``.
 
 Docs read for this version: https://docs.evidentlyai.com/metrics/preset_data_drift,
 https://docs.evidentlyai.com/metrics/customize_data_drift,
@@ -28,8 +36,10 @@ https://docs.evidentlyai.com/metrics/all_metrics.
 import logging
 import os
 import time
+from datetime import UTC, datetime
 from importlib.metadata import version
 
+import numpy as np
 import pandas as pd
 import sqlalchemy as sa
 from evidently import BinaryClassification, DataDefinition, Dataset, Report
@@ -81,6 +91,46 @@ monitoring_passes = sa.Table(
     sa.Column("kind", sa.Text, primary_key=True),
     sa.Column("model_version", sa.Text, nullable=False),
     sa.Column("status", sa.Text, nullable=False),
+    sa.Column("details", _JSON, nullable=False, default=dict),
+)
+monitoring_calibrations = sa.Table(
+    "monitoring_calibrations",
+    metadata,
+    sa.Column("model_version", sa.Text, primary_key=True),
+    sa.Column("status", sa.Text, nullable=False),
+    sa.Column("q", sa.Float, nullable=False),
+    sa.Column("n_windows", sa.Integer, nullable=False),
+    sa.Column("window_size", sa.Integer, nullable=False),
+    sa.Column("seed", sa.Integer, nullable=False),
+    sa.Column("details", _JSON, nullable=False, default=dict),
+)
+monitoring_calibration_rows = sa.Table(
+    "monitoring_calibration_rows",
+    metadata,
+    sa.Column("model_version", sa.Text, primary_key=True),
+    sa.Column("posting_id", sa.Text, primary_key=True),
+    sa.Column("features", _JSON, nullable=False),
+)
+monitoring_calibration_windows = sa.Table(
+    "monitoring_calibration_windows",
+    metadata,
+    sa.Column("model_version", sa.Text, primary_key=True),
+    sa.Column("window_index", sa.Integer, primary_key=True),
+    sa.Column("posting_ids", _JSON, nullable=False),
+)
+monitoring_thresholds = sa.Table(
+    "monitoring_thresholds",
+    metadata,
+    sa.Column("model_version", sa.Text, primary_key=True),
+    sa.Column("metric", sa.Text, primary_key=True),
+    sa.Column("value", sa.Float),
+    sa.Column("status", sa.Text, nullable=False),
+    sa.Column("q", sa.Float, nullable=False),
+    sa.Column("n_windows", sa.Integer, nullable=False),
+    sa.Column("window_size", sa.Integer, nullable=False),
+    sa.Column("seed", sa.Integer, nullable=False),
+    sa.Column("details", _JSON, nullable=False),
+    sa.Column("created_at", _TS, nullable=False),
 )
 monitoring_window_rows = sa.Table(
     "monitoring_window_rows",
@@ -184,15 +234,13 @@ def classification_result(labelled: pd.DataFrame) -> dict:
 # --- database -------------------------------------------------------------------------------
 
 
-def _insert_ignoring_conflicts(conn):
+def _insert_ignoring_conflicts(conn, table=monitoring_metrics):
+    """``INSERT ... ON CONFLICT DO NOTHING`` on the table's primary key (Postgres or SQLite)."""
     dialects = {"postgresql": postgresql, "sqlite": sqlite}
     if conn.dialect.name not in dialects:
         raise ValueError(f"unsupported database dialect {conn.dialect.name!r}")
-    return (
-        dialects[conn.dialect.name]
-        .insert(monitoring_metrics)
-        .on_conflict_do_nothing(index_elements=["window_end", "kind", "metric"])
-    )
+    keys = [column.name for column in table.primary_key.columns]
+    return dialects[conn.dialect.name].insert(table).on_conflict_do_nothing(index_elements=keys)
 
 
 def _pending(conn, pass_kind: str, metric_kind: str) -> list:
@@ -226,20 +274,16 @@ def _write(engine, prepared, kind: str, values: dict) -> None:
         conn.execute(_insert_ignoring_conflicts(conn), rows)
 
 
-def drift_pass(engine, prepared, references: dict) -> None:
-    """Write the ``drift`` rows of one data pass."""
-    details = {"model_version": prepared.model_version, "evidently_version": EVIDENTLY_VERSION}
-    if prepared.status != "ok":
-        _write(
-            engine,
-            prepared,
-            DRIFT,
-            {"drift_share": (None, details), "drifted_columns": (None, details)},
-        )
-        return
-    version = prepared.model_version
-    with engine.connect() as conn:
-        if version not in references:
+def _reason(row) -> dict:
+    """The pass's literal ``reason`` code, when it has one (``unavailable`` passes)."""
+    reason = (row.details or {}).get("reason")
+    return {} if reason is None else {"reason": reason}
+
+
+def _reference(engine, version: str, references: dict):
+    """``(numerical, categorical, reference features)`` of a version, cached per run."""
+    if version not in references:
+        with engine.connect() as conn:
             ref = conn.execute(
                 sa.select(monitoring_references).where(
                     monitoring_references.c.model_version == version
@@ -251,8 +295,28 @@ def drift_pass(engine, prepared, references: dict) -> None:
                     monitoring_reference_rows.c.model_version == version
                 )
             ).all()
-            references[version] = (numerical, categorical, _features(rows, numerical + categorical))
-        numerical, categorical, reference = references[version]
+        references[version] = (numerical, categorical, _features(rows, numerical + categorical))
+    return references[version]
+
+
+def drift_pass(engine, prepared, references: dict) -> None:
+    """Write the ``drift`` rows of one data pass."""
+    details = {
+        "model_version": prepared.model_version,
+        "evidently_version": EVIDENTLY_VERSION,
+        **_reason(prepared),
+    }
+    if prepared.status != "ok":
+        _write(
+            engine,
+            prepared,
+            DRIFT,
+            {"drift_share": (None, details), "drifted_columns": (None, details)},
+        )
+        return
+    version = prepared.model_version
+    numerical, categorical, reference = _reference(engine, version, references)
+    with engine.connect() as conn:
         rows = conn.execute(
             sa.select(monitoring_window_rows.c.features).where(
                 monitoring_window_rows.c.window_end == prepared.window_end
@@ -278,6 +342,7 @@ def classification_pass(engine, prepared) -> None:
         "model_version": prepared.model_version,
         "evidently_version": EVIDENTLY_VERSION,
         "prediction_threshold": PREDICTION_THRESHOLD,
+        **_reason(prepared),
     }
     if prepared.status != "ok":
         _write(
@@ -307,31 +372,98 @@ def classification_pass(engine, prepared) -> None:
     )
 
 
-def run_once(engine) -> tuple[int, int]:
-    """Process every pending pass; return ``(drift passes, classification passes)`` written.
+def calibrated_threshold(shares: list[float], q: float) -> float:
+    """The ``q``-quantile of the calibration windows' drift shares (``numpy.quantile``,
+    linear interpolation, as the MAD threshold)."""
+    return float(np.quantile(np.asarray(shares, dtype=float), q))
 
-    A window whose computation fails is logged and left pending, so the next run retries it.
+
+def threshold_pass(engine, calibration, references: dict) -> None:
+    """Write the drift-share threshold of one version, once, from its calibration windows."""
+    version = calibration.model_version
+    row = {
+        "model_version": version,
+        "metric": "drift_share",
+        "q": calibration.q,
+        "n_windows": calibration.n_windows,
+        "window_size": calibration.window_size,
+        "seed": calibration.seed,
+        "created_at": datetime.now(UTC),
+    }
+    details = {"evidently_version": EVIDENTLY_VERSION, **_reason(calibration)}
+    if calibration.status != "ok":
+        row |= {"value": None, "status": "unavailable", "details": details}
+    else:
+        numerical, categorical, reference = _reference(engine, version, references)
+        with engine.connect() as conn:
+            population = conn.execute(
+                sa.select(monitoring_calibration_rows).where(
+                    monitoring_calibration_rows.c.model_version == version
+                )
+            ).all()
+            windows = conn.execute(
+                sa.select(monitoring_calibration_windows)
+                .where(monitoring_calibration_windows.c.model_version == version)
+                .order_by(monitoring_calibration_windows.c.window_index)
+            ).all()
+        if len(windows) != calibration.n_windows:
+            raise RuntimeError(f"version {version}: {len(windows)} calibration windows prepared")
+        columns = numerical + categorical
+        features = pd.DataFrame(
+            [r.features for r in population],
+            columns=columns,
+            index=[r.posting_id for r in population],
+        )
+        started = time.monotonic()
+        shares = [
+            drift_result(features.loc[list(w.posting_ids)], reference, numerical, categorical)[
+                "share"
+            ]
+            for w in windows
+        ]
+        details |= {"shares": shares, "seconds": round(time.monotonic() - started, 1)}
+        row |= {
+            "value": calibrated_threshold(shares, calibration.q),
+            "status": "ok",
+            "details": details,
+        }
+    with engine.begin() as conn:
+        conn.execute(_insert_ignoring_conflicts(conn, monitoring_thresholds), row)
+
+
+def _pending_thresholds(conn) -> list:
+    c, th = monitoring_calibrations, monitoring_thresholds
+    written = sa.select(th.c.model_version).where(
+        th.c.model_version == c.c.model_version, th.c.metric == "drift_share"
+    )
+    return conn.execute(sa.select(c).where(~sa.exists(written)).order_by(c.c.model_version)).all()
+
+
+def run_once(engine) -> tuple[int, int, int]:
+    """Process every pending pass, then every pending calibration.
+
+    Returns ``(drift passes, classification passes, thresholds)`` written. A window or a
+    calibration whose computation fails is logged and left pending; the next run retries it.
     """
     references: dict = {}
-    done = [0, 0]
+    done = [0, 0, 0]
     with engine.connect() as conn:
         drift_pending = _pending(conn, DATA_PASS, DRIFT)
         classification_pending = _pending(conn, PERFORMANCE_PASS, CLASSIFICATION)
-    for i, (pending, step) in enumerate(
-        (
-            (drift_pending, lambda p: drift_pass(engine, p, references)),
-            (classification_pending, lambda p: classification_pass(engine, p)),
-        )
-    ):
-        for prepared in pending:
+        threshold_pending = _pending_thresholds(conn)
+    steps = (
+        (drift_pending, lambda p: drift_pass(engine, p, references)),
+        (classification_pending, lambda p: classification_pass(engine, p)),
+        (threshold_pending, lambda c: threshold_pass(engine, c, references)),
+    )
+    for i, (pending, step) in enumerate(steps):
+        for item in pending:
             try:
-                step(prepared)
+                step(item)
                 done[i] += 1
             except Exception:
-                logger.exception(
-                    "window %s: Evidently pass failed; retrying next run", prepared.window_end
-                )
-    return done[0], done[1]
+                logger.exception("Evidently step failed for %s; retrying next run", tuple(item)[:2])
+    return done[0], done[1], done[2]
 
 
 def main() -> None:
@@ -340,8 +472,13 @@ def main() -> None:
     engine = sa.create_engine(os.environ["JERISK_DATABASE_URL"], pool_pre_ping=True)
     logger.info("monitoring with evidently %s every %d s", EVIDENTLY_VERSION, interval)
     while True:
-        drift, classification = run_once(engine)
-        logger.info("wrote %d drift and %d classification pass(es)", drift, classification)
+        drift, classification, thresholds = run_once(engine)
+        logger.info(
+            "wrote %d drift pass(es), %d classification pass(es), %d threshold(s)",
+            drift,
+            classification,
+            thresholds,
+        )
         time.sleep(interval)
 
 

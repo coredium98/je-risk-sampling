@@ -30,13 +30,29 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 
 import mlflow
+import numpy as np
 import pandas as pd
+import requests
 import sqlalchemy as sa
+from mlflow.exceptions import MlflowException
+from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST, ErrorCode
 from prefect import flow
 from sqlalchemy.engine import Engine
 
+from jerisk.data.download import fetch_dib, load_ledger
+from jerisk.data.schema import TRAINING_COLUMNS
+from jerisk.data.split import entry_ids_hash, holdout_split, split_by_year
+from jerisk.features.digits import (
+    CALIBRATION_N_WINDOWS,
+    CALIBRATION_Q,
+    CALIBRATION_SEED,
+    CALIBRATION_WINDOW,
+    calibration_windows,
+    clean_entry_amounts,
+)
 from jerisk.monitoring import tables as t
 from jerisk.monitoring.metrics import (
     DEFAULT_LABEL_DELAY_SEC,
@@ -58,14 +74,17 @@ from jerisk.registry import (
     PACKAGE_DIR,
     REGISTERED_MODEL,
     ReferenceBundle,
+    calibration_half,
     code_digest,
     load_reference_bundle,
 )
+from jerisk.training.flow import DEFAULT_CACHE_DIR
 from jerisk.training.risk_model import RiskModel
 
 logger = logging.getLogger(__name__)
 
 DATA, PERFORMANCE = "data", "performance"
+UNAVAILABLE = "unavailable"
 
 
 @dataclass
@@ -74,26 +93,97 @@ class MonitoringRun:
     performance_passes: list[datetime] = field(default_factory=list)
 
 
+class Unavailable(Exception):
+    """A pass that cannot be computed for a permanent reason; ``code`` is written literally at
+    each raise site and stored as ``details.reason`` (never derived from a message)."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+# Failures that may clear on their own (database or MLflow server unreachable): nothing is
+# written, the run stops preparing windows and the next run retries from the same window.
+TRANSIENT_ERRORS = (
+    sa.exc.OperationalError,
+    sa.exc.InterfaceError,
+    sa.exc.DisconnectionError,
+    requests.exceptions.ConnectionError,
+    requests.exceptions.Timeout,
+    ConnectionError,
+    TimeoutError,
+)
+_MISSING = ErrorCode.Name(RESOURCE_DOES_NOT_EXIST)
+
+
+def _is_missing(exc: Exception) -> bool:
+    return isinstance(exc, MlflowException) and exc.error_code == _MISSING
+
+
+def _model_version(client: mlflow.MlflowClient, version: str):
+    try:
+        return client.get_model_version(REGISTERED_MODEL, version)
+    except MlflowException as exc:
+        if _is_missing(exc):
+            raise Unavailable("model_missing") from exc
+        raise
+
+
 def load_scoring_model(version: str) -> RiskModel:
     """The packaged ``RiskModel`` of ``je-risk`` version ``version``, built from this code."""
     client = mlflow.MlflowClient()
-    run_id = client.get_model_version(REGISTERED_MODEL, version).run_id
+    run_id = _model_version(client, version).run_id
     tag = client.get_run(run_id).data.tags.get("code_digest")
-    running = code_digest(PACKAGE_DIR)
-    if tag != running:
-        raise RuntimeError(
-            f"version {version} was built from other jerisk code (code_digest {tag!r}); "
-            f"this process runs {running!r}"
-        )
+    if tag != code_digest(PACKAGE_DIR):
+        raise Unavailable("code_digest_mismatch")
     return mlflow.pyfunc.load_model(f"models:/{REGISTERED_MODEL}/{version}").unwrap_python_model()
+
+
+def load_version_bundle(version: str) -> ReferenceBundle:
+    """``load_reference_bundle``, with a missing version or bundle reported as unavailable."""
+    _model_version(mlflow.MlflowClient(), version)
+    try:
+        return load_reference_bundle(version)
+    except (MlflowException, FileNotFoundError) as exc:
+        if isinstance(exc, FileNotFoundError) or _is_missing(exc):
+            raise Unavailable("bundle_missing") from exc
+        raise
+
+
+def check_holdout_identity(version: str, holdout_lines: pd.DataFrame) -> None:
+    """Refuse a holdout that is not the one the version's run was evaluated on."""
+    client = mlflow.MlflowClient()
+    run = client.get_run(_model_version(client, version).run_id)
+    expected = run.data.tags.get("holdout_hash", "")
+    if not expected:
+        raise Unavailable("holdout_unverified")
+    if entry_ids_hash(holdout_lines["posting_id"]) != expected:
+        raise Unavailable("holdout_mismatch")
+
+
+def load_calibration_holdout(version: str, data_path: Path | None = None) -> pd.DataFrame:
+    """The frozen 2023 holdout (training's split of the DIB ledger), checked against the
+    version's ``holdout_hash`` tag. ``data_path`` defaults to the checksum-verified download."""
+    path = data_path if data_path is not None else fetch_dib(DEFAULT_CACHE_DIR)
+    _train, holdout, _ = holdout_split(split_by_year(load_ledger(path))[0])
+    check_holdout_identity(version, holdout)
+    return holdout
 
 
 def _label_delay_sec() -> int:
     return int(os.environ.get("LABEL_DELAY_SEC", str(DEFAULT_LABEL_DELAY_SEC)))
 
 
-def _insert_reference(conn, version: str, bundle: ReferenceBundle, now: datetime) -> None:
-    """The version's reference feature table, written once per version."""
+def _reference_exists(conn, version: str) -> bool:
+    refs = t.monitoring_references
+    return (
+        conn.execute(sa.select(refs.c.model_version).where(refs.c.model_version == version)).first()
+        is not None
+    )
+
+
+def _insert_reference(conn, version: str, bundle: ReferenceBundle, now: datetime) -> bool:
+    """The version's reference feature table, written once per version; True when written."""
     reference = bundle.reference_features
     numerical, categorical = feature_kinds(reference)
     inserted = conn.execute(
@@ -108,15 +198,76 @@ def _insert_reference(conn, version: str, bundle: ReferenceBundle, now: datetime
         },
     ).first()
     if inserted is None:
-        return
+        return False
     rows = [
         {"model_version": version, "posting_id": str(posting_id), "features": features}
         for posting_id, features in zip(reference.index, as_json_records(reference))
     ]
     conn.execute(t.monitoring_reference_rows.insert(), rows)
+    return True
 
 
-def _insert_pass(conn, window: Window, kind: str, version: str, status: str, n: int, now) -> bool:
+@dataclass(frozen=True)
+class Calibration:
+    """Normal windows of a version for the drift-share threshold, or why there are none."""
+
+    features: pd.DataFrame | None  # label-0 calibration entries, as the version's model sees them
+    windows: list[list[str]]  # posting ids of each calibration window
+    reason: str | None  # literal code when unavailable
+
+
+def prepare_calibration(model: RiskModel, holdout_lines: pd.DataFrame) -> Calibration:
+    """``CALIBRATION_N_WINDOWS`` windows of ``CALIBRATION_WINDOW`` label-0 entries of the
+    calibration half of the holdout, drawn as the MAD threshold draws its windows."""
+    population = clean_entry_amounts(calibration_half(holdout_lines)).index
+    lines = holdout_lines[holdout_lines["posting_id"].isin(population)]
+    try:
+        features = model.features(lines[list(TRAINING_COLUMNS)])
+    except ValueError:
+        return Calibration(None, [], "features_unavailable")
+    ids = np.asarray([str(p) for p in population], dtype=object)
+    windows = [[str(p) for p in w] for w in calibration_windows(ids)]
+    return Calibration(features, windows, None)
+
+
+def _insert_calibration(conn, version: str, calibration: Calibration, now: datetime) -> None:
+    n = 0 if calibration.features is None else len(calibration.features)
+    conn.execute(
+        t.monitoring_calibrations.insert(),
+        {
+            "model_version": version,
+            "status": "ok" if calibration.reason is None else UNAVAILABLE,
+            "q": CALIBRATION_Q,
+            "n_windows": CALIBRATION_N_WINDOWS,
+            "window_size": CALIBRATION_WINDOW,
+            "seed": CALIBRATION_SEED,
+            "n_population": n,
+            "details": {} if calibration.reason is None else {"reason": calibration.reason},
+            "created_at": now,
+        },
+    )
+    if calibration.reason is not None:
+        return
+    features = calibration.features
+    conn.execute(
+        t.monitoring_calibration_rows.insert(),
+        [
+            {"model_version": version, "posting_id": str(pid), "features": record}
+            for pid, record in zip(features.index, as_json_records(features))
+        ],
+    )
+    conn.execute(
+        t.monitoring_calibration_windows.insert(),
+        [
+            {"model_version": version, "window_index": i, "posting_ids": ids}
+            for i, ids in enumerate(calibration.windows)
+        ],
+    )
+
+
+def _insert_pass(
+    conn, window: Window, kind: str, version: str, status: str, n: int, now, details=None
+) -> bool:
     """Insert the pass row; False when it already existed (the pass is then skipped)."""
     passes = t.monitoring_passes
     inserted = conn.execute(
@@ -129,6 +280,7 @@ def _insert_pass(conn, window: Window, kind: str, version: str, status: str, n: 
             "status": status,
             "n_entries": n,
             "prepared_at": now,
+            "details": details or {},
         },
     ).first()
     return inserted is not None
@@ -145,28 +297,68 @@ def _metric(window: Window, kind: str, metric: str, value, status: str, details:
     }
 
 
+def _unavailable_data_pass(engine, window, version, n, details, reason, now) -> bool:
+    details = {**details, "reason": reason}
+    with engine.begin() as conn:
+        if not _insert_pass(conn, window, DATA, version, UNAVAILABLE, n, now, {"reason": reason}):
+            return False
+        conn.execute(
+            t.monitoring_metrics.insert(),
+            [
+                _metric(window, DATA, "n_entries", n, UNAVAILABLE, details),
+                _metric(window, DATA, "digit_mad", None, UNAVAILABLE, details),
+            ],
+        )
+    return True
+
+
 def data_pass(
     engine: Engine,
     window: Window,
     now: datetime,
     load_model: Callable[[str], RiskModel],
     load_bundle: Callable[[str], ReferenceBundle],
+    load_holdout: Callable[[str], pd.DataFrame],
 ) -> bool:
-    """Prepare ``window`` for Evidently and write its ``data`` metrics, once."""
+    """Prepare ``window`` for Evidently and write its ``data`` metrics, once.
+
+    A permanent failure (``Unavailable``) writes the pass as ``unavailable`` with its reason;
+    any other exception propagates and nothing is written.
+    """
     with engine.connect() as conn:
         data = load_window(conn, window, now)
-    version = scoring_version(data.entries["model_version"])
-    bundle, model = load_bundle(version), load_model(version)
-    if list(bundle.reference_features.columns) != model.feature_columns:
-        raise ValueError(f"version {version}: reference columns differ from the model's")
-    metrics = compute_data_metrics(data, bundle)
-    features = window_features(data.entries, model)
-    scores = data.entries.set_index("posting_id")["score"]
+        version = scoring_version(data.entries["model_version"])
+        reference_exists = _reference_exists(conn, version)
+    n = len(data.entries)
     versions = {str(k): int(v) for k, v in data.entries["model_version"].value_counts().items()}
     details = {"model_version": version, "versions": versions}
+    try:
+        bundle, model = load_bundle(version), load_model(version)
+        if list(bundle.reference_features.columns) != model.feature_columns:
+            raise Unavailable("reference_mismatch")
+        try:
+            features = window_features(data.entries, model)
+        except ValueError as exc:
+            raise Unavailable("features_unavailable") from exc
+        try:
+            metrics = compute_data_metrics(data, bundle)
+        except ValueError as exc:
+            raise Unavailable("amounts_invalid") from exc
+    except Unavailable as exc:
+        logger.warning("window %s unavailable: %s", window.end, exc.code)
+        return _unavailable_data_pass(engine, window, version, n, details, exc.code, now)
+
+    calibration = None
+    if not reference_exists:
+        try:
+            calibration = prepare_calibration(model, load_holdout(version))
+        except Unavailable as exc:
+            calibration = Calibration(None, [], exc.code)
+    scores = data.entries.set_index("posting_id")["score"]
 
     with engine.begin() as conn:
-        _insert_reference(conn, version, bundle, now)
+        if _insert_reference(conn, version, bundle, now) and calibration is not None:
+            _insert_calibration(conn, version, calibration, now)
         if not _insert_pass(
             conn, window, DATA, version, metrics.drift_status, metrics.n_entries, now
         ):
@@ -213,8 +405,28 @@ def _pending_performance(conn) -> list:
 
 
 def performance_pass(engine: Engine, prepared, now: datetime) -> bool:
-    """Write the ``performance`` metrics of a prepared window, once, from its data-pass entries."""
+    """Write the ``performance`` metrics of a prepared window, once, from its data-pass entries.
+
+    The performance pass of an ``unavailable`` data pass is ``unavailable`` too
+    (``data_pass_unavailable``): there are no prepared entries to measure.
+    """
     window = Window(to_utc(prepared.window_start), to_utc(prepared.window_end), prepared.n_entries)
+    if prepared.status == UNAVAILABLE:
+        reason = {"reason": "data_pass_unavailable"}
+        details = {"model_version": prepared.model_version, **reason}
+        with engine.begin() as conn:
+            if not _insert_pass(
+                conn, window, PERFORMANCE, prepared.model_version, UNAVAILABLE, 0, now, reason
+            ):
+                return False
+            conn.execute(
+                t.monitoring_metrics.insert(),
+                [
+                    _metric(window, PERFORMANCE, metric, None, UNAVAILABLE, details)
+                    for metric in ("labelled_entries", "label_coverage", "topk_hit_rate")
+                ],
+            )
+        return True
     r, g = t.monitoring_window_rows, t.ground_truth
     released = sa.select(g.c.posting_id, g.c.label).where(g.c.released_at <= now).subquery()
     with engine.connect() as conn:
@@ -264,30 +476,62 @@ def performance_pass(engine: Engine, prepared, now: datetime) -> bool:
     return True
 
 
+def _cached(load: Callable[[str], object]) -> Callable[[str], object]:
+    """``load`` memoized per version for one run, failures included (one load per version)."""
+    done: dict[str, object] = {}
+
+    def get(version: str):
+        if version not in done:
+            try:
+                done[version] = load(version)
+            except Unavailable as exc:
+                done[version] = exc
+        value = done[version]
+        if isinstance(value, Unavailable):
+            raise value
+        return value
+
+    return get
+
+
 def run_monitoring_once(
     engine: Engine,
     now: datetime | None = None,
     *,
     load_model: Callable[[str], RiskModel] = load_scoring_model,
-    load_bundle: Callable[[str], ReferenceBundle] = load_reference_bundle,
+    load_bundle: Callable[[str], ReferenceBundle] = load_version_bundle,
+    load_holdout: Callable[[str], pd.DataFrame] = load_calibration_holdout,
     size_minutes: int = WINDOW_MINUTES,
     label_delay_sec: int | None = None,
 ) -> MonitoringRun:
-    """One monitoring pass over the database at ``engine`` (see the module docstring)."""
+    """One monitoring pass over the database at ``engine`` (see the module docstring).
+
+    Failures are told apart by type, never by message: ``Unavailable`` (raised with a literal
+    code where the failure is known to be permanent) is written as an ``unavailable`` pass and
+    the cursor moves on; ``TRANSIENT_ERRORS`` stop that loop, write nothing and return, so the
+    next run retries the same window; any other exception also stops that loop and writes
+    nothing, the performance loop still runs, and the exception is raised at the end so the
+    Prefect run is marked failed.
+    """
     now = datetime.now(UTC) if now is None else to_utc(now)
     delay = _label_delay_sec() if label_delay_sec is None else label_delay_sec
-    models: dict[str, RiskModel] = {}
-    bundles: dict[str, ReferenceBundle] = {}
+    model_of, bundle_of, holdout_of = (
+        _cached(load_model),
+        _cached(load_bundle),
+        _cached(load_holdout),
+    )
+    unexpected: list[Exception] = []
 
-    def model_of(version: str) -> RiskModel:
-        if version not in models:
-            models[version] = load_model(version)
-        return models[version]
-
-    def bundle_of(version: str) -> ReferenceBundle:
-        if version not in bundles:
-            bundles[version] = load_bundle(version)
-        return bundles[version]
+    def attempt(step: Callable[[], bool], what: str, end: datetime) -> bool | None:
+        """``step()``; None when it failed and the loop must stop."""
+        try:
+            return step()
+        except TRANSIENT_ERRORS:
+            logger.warning("%s of window %s failed, retrying next run", what, end, exc_info=True)
+        except Exception as exc:
+            logger.exception("%s of window %s failed unexpectedly", what, end)
+            unexpected.append(exc)
+        return None
 
     result = MonitoringRun()
     with engine.connect() as conn:
@@ -299,7 +543,14 @@ def run_monitoring_once(
         since = None if last is None else to_utc(last)
         windows = tumbling_windows(conn, size_minutes, now, since)
     for window in windows:
-        if data_pass(engine, window, now, model_of, bundle_of):
+        done = attempt(
+            lambda w=window: data_pass(engine, w, now, model_of, bundle_of, holdout_of),
+            "data pass",
+            window.end,
+        )
+        if done is None:
+            break
+        if done:
             result.data_passes.append(window.end)
 
     with engine.connect() as conn:
@@ -308,13 +559,22 @@ def run_monitoring_once(
         window = Window(
             to_utc(prepared.window_start), to_utc(prepared.window_end), prepared.n_entries
         )
-        if performance_ready(window, now, delay) and performance_pass(engine, prepared, now):
+        if not performance_ready(window, now, delay):
+            continue
+        done = attempt(
+            lambda p=prepared: performance_pass(engine, p, now), "performance pass", window.end
+        )
+        if done is None:
+            break
+        if done:
             result.performance_passes.append(window.end)
     logger.info(
         "monitoring: %d data pass(es), %d performance pass(es)",
         len(result.data_passes),
         len(result.performance_passes),
     )
+    if unexpected:
+        raise unexpected[0]
     return result
 
 

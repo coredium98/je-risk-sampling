@@ -1,8 +1,9 @@
 """Monitoring on Postgres, both containers (``docker-compose.ci.yml``, ``pytest -m integration``).
 
 The jerisk side (``run_monitoring_once``, run here against the stack's Postgres with the fixture
-model) prepares two windows; the stack's ``monitoring`` service (Evidently) must then write
-their ``drift`` rows: a value for the measured window, none for the insufficient one.
+model) prepares two windows and the version's calibration windows; the stack's ``monitoring``
+service (Evidently) must then write their ``drift`` rows (a value for the measured window, none
+for the insufficient one) and the version's calibrated drift-share threshold.
 """
 
 import os
@@ -25,7 +26,8 @@ from jerisk.training.risk_model import fit_risk_model
 
 pytestmark = pytest.mark.integration
 
-EVIDENTLY_TIMEOUT_S = float(os.environ.get("MONITORING_TIMEOUT_S", "120"))
+# The new version's 200 calibration windows take about 2 minutes of Evidently runs.
+EVIDENTLY_TIMEOUT_S = float(os.environ.get("MONITORING_TIMEOUT_S", "400"))
 
 
 @pytest.fixture(scope="module")
@@ -59,6 +61,7 @@ def test_windows_prepared_on_postgres_get_their_evidently_rows(engine):
         now=t0 + timedelta(minutes=11),
         load_model=lambda v: model,
         load_bundle=lambda v: bundle,
+        load_holdout=lambda v: holdout,
         label_delay_sec=180,
     )
     ends = [t0 + timedelta(minutes=5), t0 + timedelta(minutes=10)]
@@ -85,3 +88,17 @@ def test_windows_prepared_on_postgres_get_their_evidently_rows(engine):
     assert got[(ends[1], "drift", "drift_share")] == (None, "insufficient_data")
     assert got[(ends[0], "classification", "precision")] == (None, "single_class")
     assert len(got) == 6
+
+    th = tables.monitoring_thresholds
+    threshold = None
+    while time.monotonic() < deadline and threshold is None:
+        with engine.connect() as conn:
+            threshold = conn.execute(
+                sa.select(th.c.value, th.c.status, th.c.n_windows).where(
+                    th.c.model_version == version, th.c.metric == "drift_share"
+                )
+            ).first()
+        if threshold is None:
+            time.sleep(5)
+    assert threshold is not None, "no calibrated threshold before the deadline"
+    assert threshold.status == "ok" and 0 <= threshold.value <= 1 and threshold.n_windows == 200

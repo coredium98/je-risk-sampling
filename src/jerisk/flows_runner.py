@@ -2,7 +2,8 @@
 
 Training runs one at a time (deployment concurrency limit 1; extra runs wait in
 ``AwaitingConcurrencySlot``). Monitoring runs every 2 minutes in its own lane, also one at a
-time, so it never waits behind a 15-30 minute training run. The runner itself has no overall
+time, so it never waits behind a 15-30 minute training run; a monitoring run that comes due
+while the previous one is still running is cancelled (``CANCEL_NEW``) instead of queued. The runner itself has no overall
 limit: the two deployment limits bound it to one training and one monitoring run.
 """
 
@@ -10,6 +11,7 @@ import os
 from datetime import timedelta
 
 from prefect import serve
+from prefect.client.schemas.objects import ConcurrencyLimitConfig, ConcurrencyLimitStrategy
 from prefect.deployments.runner import RunnerDeployment
 from prefect.types.entrypoint import EntrypointType
 
@@ -32,7 +34,11 @@ def deployments() -> list[RunnerDeployment]:
         name=MONITORING_DEPLOYMENT,
         entrypoint_type=EntrypointType.MODULE_PATH,
         interval=MONITORING_INTERVAL,
-        concurrency_limit=1,
+        # A run due while the previous one still holds the slot is cancelled, not queued, so
+        # slow runs never pile up; the next run picks up whatever is pending.
+        concurrency_limit=ConcurrencyLimitConfig(
+            limit=1, collision_strategy=ConcurrencyLimitStrategy.CANCEL_NEW
+        ),
     )
     return [training, monitoring]
 

@@ -55,6 +55,14 @@ class ReferenceBundle:
     production_k_fraction: float  # review budget as a fraction of the population
 
 
+def calibration_half(holdout_lines: pd.DataFrame) -> pd.DataFrame:
+    """Calibration half of the frozen holdout: ``holdout_split(holdout, frac=0.5, seed=42)``'s
+    first part. The MAD threshold and the monitoring drift-share threshold calibrate on its
+    label-0 entries (``clean_entry_amounts``)."""
+    calibration, _acceptance, _ = holdout_split(holdout_lines, frac=0.5, seed=42)
+    return calibration
+
+
 def build_reference_bundle(
     train_lines: pd.DataFrame, holdout_lines: pd.DataFrame, model: RiskModel
 ) -> ReferenceBundle:
@@ -65,8 +73,9 @@ def build_reference_bundle(
     first part is the calibration half.
     """
     profile = first_digit_profile(entry_amounts(train_lines))
-    calibration, _acceptance, _ = holdout_split(holdout_lines, frac=0.5, seed=42)
-    threshold = calibrate_mad_threshold(clean_entry_amounts(calibration), profile)
+    threshold = calibrate_mad_threshold(
+        clean_entry_amounts(calibration_half(holdout_lines)), profile
+    )
     features = build_entry_features(train_lines, model.reference, set(model.tiers))
     return ReferenceBundle(features, profile, float(threshold), PRODUCTION_K_FRACTION)
 
