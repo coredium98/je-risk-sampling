@@ -28,6 +28,14 @@ dependencies = [
     "uvicorn==0.55.0",
     "prometheus-client==0.26.0",
     "psycopg[binary]==3.3.9",
+    # fastapi 0.165.1 imports opentelemetry._logs (fastapi/telemetry/_api.py), which
+    # opentelemetry 1.46 deprecates with a warning that fails `pytest -W error` at collection.
+    # Pinned at the last versions CI passed with (2026-12-04). fastapi 0.165.1 also imports the
+    # deprecated SDK namespace opentelemetry.sdk._logs (fastapi/telemetry/_runtime.py) on an
+    # optional path. Remove both pins only after a fastapi upgrade, a fresh unpinned resolution,
+    # a clean `pytest -W error` collection, and an import check of any SDK telemetry path enabled.
+    "opentelemetry-api==1.45.3",
+    "opentelemetry-sdk==1.45.3",
 ]
 
 [project.optional-dependencies]

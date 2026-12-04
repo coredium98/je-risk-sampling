@@ -16,6 +16,7 @@ Two layers validate an entry:
 
 import json
 import re
+import unicodedata
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Annotated, Literal, Self
@@ -208,6 +209,37 @@ MAX_SAMPLE_K = 2**31 - 1
 _MAX_K_DIGITS = len(str(MAX_SAMPLE_K))
 
 
+class FeedbackIn(BaseModel, extra="forbid"):
+    posting_id: str
+    decision: Literal["accept", "overrule"]
+    reason: Annotated[str, Field(min_length=1, max_length=1000)]
+
+    @field_validator("posting_id", "reason")
+    @classmethod
+    def _nonblank_database_text(cls, value: str, info: ValidationInfo) -> str:
+        if not value.strip() or "\x00" in value:
+            raise PydanticCustomError(
+                "field_invalid", f"{info.field_name} must be nonblank text without NUL"
+            )
+        return value
+
+    @field_validator("reason")
+    @classmethod
+    def _visible_reason(cls, value: str) -> str:
+        visible = False
+        for char in value:
+            category = unicodedata.category(char)
+            if category in {"Cc", "Cf"} and char not in "\r\n\t":
+                raise PydanticCustomError(
+                    "field_invalid", "reason contains a control or format character"
+                )
+            if category[0] in "LNPS":
+                visible = True
+        if not visible:
+            raise PydanticCustomError("field_invalid", "reason must contain a visible character")
+        return value
+
+
 class SampleIn(BaseModel):
     """``POST /sample``: a period of posting dates (both included) and the sample size K.
 
@@ -364,12 +396,30 @@ def _exact_int(token: str) -> int | UnrepresentableNumber:
         return UnrepresentableNumber(token)
 
 
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON object key")
+        result[key] = value
+    return result
+
+
 def _decode(raw: bytes):
     """A raw JSON body with exact numbers; not JSON is ``field_invalid`` on ``body``."""
     try:
-        return json.loads(raw, parse_float=_exact_float, parse_int=_exact_int)
+        return json.loads(
+            raw, parse_float=_exact_float, parse_int=_exact_int, object_pairs_hook=_unique_object
+        )
     except (ValueError, RecursionError) as exc:  # JSONDecodeError and UnicodeDecodeError
         raise EntryRejected([error("field_invalid", "body", f"body is not valid JSON: {exc}")])
+
+
+def parse_feedback(raw: bytes) -> FeedbackIn:
+    try:
+        return FeedbackIn.model_validate(_decode(raw))
+    except ValidationError as exc:
+        raise EntryRejected([pydantic_error(e) for e in exc.errors()]) from None
 
 
 def parse_sample(raw: bytes) -> SampleIn:

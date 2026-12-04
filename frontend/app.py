@@ -10,12 +10,14 @@ from api_contract import (
     PAPER_INTEGRITY_MESSAGE,
     POSTING_ID_CONFLICT_CODE,
     POSTING_ID_CONFLICT_MESSAGE,
+    POSTING_ID_UNKNOWN_CODE,
+    POSTING_ID_UNKNOWN_MESSAGE,
     SAMPLING_UNAVAILABLE_CODE,
     SAMPLING_UNAVAILABLE_MESSAGE,
     message_for,
 )
 from display import visible_text
-from flask import Flask, Response, abort, render_template, request
+from flask import Flask, Response, abort, redirect, render_template, request, url_for
 
 DEFAULT_API_URL = "http://api:8000"
 TIMEOUT_SECONDS = 5.0
@@ -173,7 +175,15 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
             raise ServiceUnavailable
         if not isinstance(band, str) or band not in BAND_LABELS:
             raise ServiceUnavailable
-        return {"score": float(value), "band": band, "model_version": body.get("model_version")}
+        posting_id = body["posting_id"]
+        if not isinstance(posting_id, str) or not posting_id.strip():
+            raise ServiceUnavailable
+        return {
+            "posting_id": posting_id,
+            "score": float(value),
+            "band": band,
+            "model_version": body.get("model_version"),
+        }
 
     def score(payload: dict) -> tuple[dict | None, list[dict]]:
         try:
@@ -252,6 +262,33 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
         return render_template(
             "score.html", period_start=period_start, period_end=period_end, **context
         )
+
+    @app.get("/feedback/recorded")
+    def feedback_recorded():
+        return render_template("feedback.html", saved=True)
+
+    @app.post("/feedback")
+    def feedback():
+        payload = {
+            name: request.form.get(name, "") for name in ("posting_id", "decision", "reason")
+        }
+        messages = []
+        try:
+            response = http.post("/feedback", json=payload)
+            if response.status_code == 201:
+                return redirect(url_for("feedback_recorded"), code=303)
+            elif response.status_code in (404, 422):
+                for item in response.json()["errors"]:
+                    code = item["code"]
+                    if code == POSTING_ID_UNKNOWN_CODE:
+                        messages.append(POSTING_ID_UNKNOWN_MESSAGE)
+                    else:
+                        messages.append(f"{item['field']}: {message_for(code)}")
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            pass
+        if not messages:
+            messages.append("Could not confirm feedback was recorded. Please check the service.")
+        return render_template("feedback.html", **payload, saved=False, messages=messages)
 
     def build_sample(payload: dict) -> tuple[dict | None, list]:
         try:
