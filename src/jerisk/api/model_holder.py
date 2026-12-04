@@ -2,7 +2,7 @@
 
 ``ModelHolder`` resolves alias ``production`` of ``je-risk`` to a version when it starts and
 then every ``refresh_seconds``. When the version changed, it loads the immutable
-``models:/je-risk/<version>`` and swaps ``(model, version)`` together under a lock, so a
+``models:/je-risk/<version>`` and swaps ``(model, version, run_id)`` together under a lock, so a
 request never sees a model with another version's number. When resolving, checking or loading
 fails, it keeps serving the previous model (or stays not ready when there is none), increments
 ``api_model_refresh_failures_total`` and logs the reason; the next tick tries again.
@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 class ServedModel(NamedTuple):
     model: Any  # mlflow.pyfunc.PyFuncModel
     version: str
+    run_id: str  # the MLflow run that holds this version (a version's run never changes)
 
 
 class CodeMismatchError(RuntimeError):
@@ -64,7 +65,7 @@ class ModelHolder:
         self._thread: threading.Thread | None = None
 
     def current(self) -> ServedModel | None:
-        """The served ``(model, version)`` pair, or None before the first successful load."""
+        """The served ``(model, version, run_id)``, or None before the first successful load."""
         with self._lock:
             return self._served
 
@@ -127,7 +128,7 @@ class ModelHolder:
             )
             return False
         with self._lock:
-            self._served = ServedModel(model, version)
+            self._served = ServedModel(model, version, run_id)
         self._refused = None
         logger.info("now serving %s version %s", REGISTERED_MODEL, version)
         return True

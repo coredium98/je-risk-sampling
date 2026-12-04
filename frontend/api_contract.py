@@ -14,6 +14,7 @@ ERROR_CODES = frozenset(
         "entry_one_sided",
         "entry_unbalanced",
         "field_invalid",
+        "period_empty",
     }
 )
 
@@ -29,6 +30,8 @@ ERROR_MESSAGES: dict[str, str] = {
     "entry_one_sided": _DEBIT_AND_CREDIT,
     "entry_unbalanced": "Debits and credits must balance",
     "field_invalid": "Please check this field",
+    # /sample only: no scored journal entry is posted in the chosen period.
+    "period_empty": "No scored journal entry is posted in this period; choose another period",
 }
 
 
@@ -51,3 +54,22 @@ POSTING_ID_CONFLICT_MESSAGE = (
 # years of ``jerisk.data.schema.FISCAL_YEARS``). The frontend image does not install ``jerisk``,
 # so the bounds are repeated here; tests/test_frontend.py checks that both agree.
 AUDITED_PERIOD = ("2023-01-01", "2024-12-31")
+
+
+# 500 from GET /sample/{id} and /sample/{id}.md: the stored working paper no longer agrees with its
+# own data hash (it was altered after it was built). Keyed on the code, never on the detail text.
+PAPER_INTEGRITY_CODE = "paper_integrity_failed"
+PAPER_INTEGRITY_MESSAGE = (
+    "This working paper failed its integrity check: its stored content no longer matches its "
+    "data hash, so it may have been altered. Do not rely on it; build a new sample."
+)
+
+
+# 503 codes of the Model API: no model served yet (a warm-up), or a served model that cannot
+# explain a sample (no reference statistics; not a warm-up). Keyed on the code, never the detail.
+MODEL_NOT_READY_CODE = "model_not_ready"
+SAMPLING_UNAVAILABLE_CODE = "sampling_unavailable"
+SAMPLING_UNAVAILABLE_MESSAGE = (
+    "Sampling is not available with the model currently served. Scoring single entries still "
+    "works; please try again after the next model update."
+)

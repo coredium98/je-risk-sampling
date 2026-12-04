@@ -1,0 +1,64 @@
+{% extends "base.html" %}
+{% block title %}Build a sample{% endblock %}
+{% macro field_errors(name) %}
+  {% for message in errors.get(name, []) %}<p class="error" id="err-{{ name }}-{{ loop.index }}" role="alert">{{ message }}</p>{% endfor %}
+{% endmacro %}
+{% block content %}
+<h2>Build a sample</h2>
+{% if banner == "warming" %}
+  <div class="banner warming" role="status">Model warming up. Please try again in a moment.</div>
+{% elif banner == "sampling_unavailable" %}
+  <div class="banner warming" role="status">{{ sampling_unavailable_message }}</div>
+{% elif banner == "unavailable" %}
+  <div class="banner unavailable" role="alert">The sampling service is unavailable, please retry.</div>
+{% endif %}
+{% for message in general_errors %}<p class="error" role="alert">{{ message }}</p>{% endfor %}
+<form method="post" action="/sample">
+  <fieldset{% if disabled %} disabled{% endif %}>
+    <legend>Period and sample size</legend>
+    <label for="period_start">Period start (posting date)</label>
+    <input id="period_start" name="period_start" type="date" value="{{ form.period_start }}" min="{{ period_start }}" max="{{ period_end }}">
+    {{ field_errors("period_start") }}
+    <label for="period_end">Period end (posting date, included)</label>
+    <input id="period_end" name="period_end" type="date" value="{{ form.period_end }}" min="{{ period_start }}" max="{{ period_end }}">
+    {{ field_errors("period_end") }}
+    <label for="k">Sample size K</label>
+    <input id="k" name="k" inputmode="numeric" value="{{ form.k }}" placeholder="1% of the period" aria-describedby="k_hint">
+    <p class="small" id="k_hint">Leave empty for the default: 1% of the period's scored entries (at least 1).</p>
+    {{ field_errors("k") }}
+    <p><button type="submit">Build sample</button></p>
+  </fieldset>
+</form>
+{% if paper %}
+  <section class="result" aria-labelledby="paper-title">
+    <h2 id="paper-title">Working paper {{ paper.id }}</h2>
+    <table>
+      <tbody>
+        <tr><th scope="row">Period</th><td>{{ paper.period_start | visible }} to {{ paper.period_end | visible }}</td></tr>
+        <tr><th scope="row">Population</th><td>{{ paper.population }} journal entries</td></tr>
+        <tr><th scope="row">Sample size (K)</th><td>{{ paper.k }}</td></tr>
+        <tr><th scope="row">Model version</th><td>{{ paper.model_version | visible }}</td></tr>
+        <tr><th scope="row">MLflow run ID</th><td><code>{{ paper.run_id | visible }}</code></td></tr>
+        <tr><th scope="row">Data hash</th><td><code>{{ paper.data_hash | visible }}</code></td></tr>
+        <tr><th scope="row">Created (UTC)</th><td>{{ paper.created_at | visible }}</td></tr>
+      </tbody>
+    </table>
+    <p><a href="/sample/{{ paper.id }}.md">Download the working paper (Markdown)</a></p>
+    <h3>Selected entries</h3>
+    <table>
+      <thead><tr><th>Rank</th><th>Posting ID</th><th>Score</th><th>Reasons</th></tr></thead>
+      <tbody>
+        {% for entry in paper.selected %}
+        <tr>
+          <td>{{ entry.rank }}</td>
+          <td>{{ entry.posting_id | visible }}</td>
+          <td>{{ entry.percent }}</td>
+          <td>{% if entry.reasons %}{{ entry.reasons | map("visible") | join("; ") }}{% else %}No rule flag{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    <p class="small">A score ranks an entry for review; it is not a finding.</p>
+  </section>
+{% endif %}
+{% endblock %}
