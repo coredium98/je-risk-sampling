@@ -7,9 +7,11 @@ never reuses earlier predictions. Its re-scores are not written to ``predictions
 monitoring never sees them; they live only in the paper's snapshot.
 
 The snapshot covers everything the paper shows (decision of 2026-12-04). It is the canonical
-JSON (sorted keys, no spaces, ASCII) of ``{"entries": [[posting_id, score], ...]`` (the whole
-population, sorted by posting_id), ``"selected": [[posting_id, score, reasons], ...]`` (rank
-order), ``"k"``, ``"model_version"``, ``"run_id"``, ``"period_start"``, ``"period_end"}``.
+JSON (sorted keys, no spaces, ASCII) of ``{"id", "created_at"`` (UTC, microseconds),
+``"entries": [[posting_id, score], ...]`` (the whole population, sorted by posting_id),
+``"selected": [[posting_id, score, reasons], ...]`` (rank order), ``"k"``, ``"model_version"``,
+``"run_id"``, ``"period_start"``, ``"period_end"}``. The row is inserted first, so that its id
+is known, and its snapshot and hash are written in the same transaction.
 Scores are written with Python's shortest round-trip float representation, so reading them back
 gives the identical floats. ``data_hash`` is the SHA-256 of the snapshot bytes. The selection
 ranks by score descending, ties by ``posting_id`` ascending, and keeps the first K (all of the
@@ -24,12 +26,18 @@ model version. They are in the snapshot and also stored with the selection
 feature computation) and checks it: the hash, then every stored column the paper shows (K,
 version, run ID, period) and the stored selection (ranks, ids, scores, reasons) against the
 snapshot, and the snapshot's selection against the ranking of its population. Any difference
-raises ``SnapshotMismatch``.
+raises ``SnapshotMismatch``, and so does a stored value of the wrong type or shape.
+
+Trust boundary: the snapshot and its hash live in the same row. A change to any value the paper
+shows is detected, but a wholesale replacement of the row (a new snapshot with its own new
+hash) can only be detected against an independently kept copy of the data hash, such as the
+downloaded paper.
 """
 
 import hashlib
 import json
 import math
+import unicodedata
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -81,7 +89,7 @@ class SelectedEntry:
 @dataclass(frozen=True)
 class WorkingPaper:
     id: int
-    created_at: datetime  # UTC, whole seconds
+    created_at: datetime  # UTC, microsecond precision
     period_start: date
     period_end: date
     k: int
@@ -118,8 +126,10 @@ class WorkingPaper:
         """The working paper as Markdown; the same stored paper always gives the same text."""
         period = f"{_cell(self.period_start.isoformat())} to {_cell(self.period_end.isoformat())}"
         method = (
-            f"Every journal entry posted in the period was scored with model version "
-            f"{self.model_version}. "
+            "Population: every distinct journal entry stored by this system when the sample was "
+            "built (entries received through its scoring API) whose posting date falls in the "
+            "period, both dates included. It is not necessarily the complete general ledger. "
+            f"Each of them was scored with model version {self.model_version}. "
             "The entries are ranked by score, highest first, ties by posting ID; the first K are "
             "selected. A score ranks an entry for review: it is not a finding. The reasons are "
             "the rule flags observed on each entry: entered on a weekend, entered after hours "
@@ -127,9 +137,15 @@ class WorkingPaper:
             "1% of its account in the model's reference period."
         )
         snapshot = (
-            "The snapshot (posting IDs and scores of the whole population, the selected entries "
-            "with their scores and reasons, K, model version, run ID and period) is stored with "
-            "this paper; the data hash identifies it, so any later change is detected."
+            "The snapshot (paper ID, creation time, posting IDs and scores of the whole "
+            "population, the selected entries with their scores and reasons, K, model version, "
+            "run ID and period) is stored with this paper, and the data hash is its SHA-256: a "
+            "later change to any of these values is detected when the paper is opened again."
+        )
+        trust = (
+            "The snapshot and its hash are stored in the same database row, so replacing the "
+            "whole row with another consistent one can only be detected by comparing with an "
+            "independently kept copy of the data hash, such as this downloaded paper."
         )
         lines = [
             f"# Working paper {_cell(self.id)}: risk-based journal entry sample",
@@ -149,6 +165,8 @@ class WorkingPaper:
             _cell(method),
             "",
             _cell(snapshot),
+            "",
+            _cell(trust),
             "",
             "## Selected entries",
             "",
@@ -173,19 +191,39 @@ _MARKDOWN_ESCAPES = {
     "&": "&amp;",
     "<": "&lt;",
     ">": "&gt;",
-    "\r": " ",
-    "\n": " ",
     **{char: "\\" + char for char in "\\`*_[]()#|!:.@~"},
 }
 
 
 def _cell(text: object) -> str:
     """Text rendered literally in Markdown, inside a table cell or a paragraph."""
-    return "".join(_MARKDOWN_ESCAPES.get(char, char) for char in str(text))
+    return "".join(_MARKDOWN_ESCAPES.get(char, char) for char in visible_text(text))
+
+
+# One visible representation for text that could otherwise display alike ("JE A" and "JE\nA"),
+# shared with the frontend (frontend/display.py, kept identical; a test compares them): a
+# backslash is shown as \\, newline, carriage return and tab as \n, \r and \t, and any other
+# control, format or line/paragraph separator character as \u{XXXX}.
+_VISIBLE_ESCAPES = {"\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+
+
+def visible_text(value: object) -> str:
+    """``value`` as text in which every character is visible and no two values look alike."""
+    out = []
+    for char in str(value):
+        if char in _VISIBLE_ESCAPES:
+            out.append(_VISIBLE_ESCAPES[char])
+        elif unicodedata.category(char) in _HIDDEN_CATEGORIES:
+            out.append(f"\\u{{{ord(char):04X}}}")
+        else:
+            out.append(char)
+    return "".join(out)
 
 
 def _timestamp(moment: datetime) -> str:
-    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    """UTC with microseconds: the fixed precision of ``created_at`` in the snapshot."""
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def _selected_record(entry: SelectedEntry) -> dict:
@@ -203,6 +241,8 @@ def rank_entries(scores: dict[str, float]) -> list[tuple[str, float]]:
 
 
 def snapshot_bytes(
+    paper_id: int,
+    created_at: datetime,
     scores: dict[str, float],
     selected: list[tuple[str, float, list[dict]]],
     model_version: str,
@@ -213,6 +253,8 @@ def snapshot_bytes(
 ) -> bytes:
     """The canonical snapshot of a paper; ``selected`` is ``(posting_id, score, reasons)``."""
     payload = {
+        "id": paper_id,
+        "created_at": _timestamp(created_at),
         "entries": [[posting_id, scores[posting_id]] for posting_id in sorted(scores)],
         "selected": [[pid, score, [dict(r) for r in reasons]] for pid, score, reasons in selected],
         "k": k,
@@ -346,32 +388,42 @@ def build_sample(
         SelectedEntry(rank, pid, score, tuple(reasons[pid]))
         for rank, (pid, score) in enumerate(ranked, start=1)
     )
-    snapshot = snapshot_bytes(
-        scores,
-        [(e.posting_id, e.score, list(e.reasons)) for e in selected],
-        served.version,
-        served.run_id,
-        k,
-        period_start,
-        period_end,
-    )
-    created_at = datetime.now(UTC).replace(microsecond=0)
-    data_hash = hashlib.sha256(snapshot).hexdigest()
+    shown = [(e.posting_id, e.score, list(e.reasons)) for e in selected]
+    created_at = datetime.now(UTC)
     with _transaction(conn) as connection:
-        result = connection.execute(
-            db.working_papers.insert().values(
+        # Insert first to learn the id, then bind id and creation time into the snapshot.
+        paper_id = connection.execute(
+            db.working_papers.insert()
+            .values(
                 created_at=created_at,
                 period_start=period_start,
                 period_end=period_end,
                 k=k,
                 model_version=served.version,
                 run_id=served.run_id,
-                snapshot=snapshot,
-                data_hash=data_hash,
+                snapshot=b"",
+                data_hash="",
                 selected=[_selected_record(entry) for entry in selected],
             )
+            .returning(db.working_papers.c.id)
+        ).scalar_one()
+        snapshot = snapshot_bytes(
+            paper_id,
+            created_at,
+            scores,
+            shown,
+            served.version,
+            served.run_id,
+            k,
+            period_start,
+            period_end,
         )
-        paper_id = int(result.inserted_primary_key[0])
+        data_hash = hashlib.sha256(snapshot).hexdigest()
+        connection.execute(
+            db.working_papers.update()
+            .where(db.working_papers.c.id == paper_id)
+            .values(snapshot=snapshot, data_hash=data_hash)
+        )
     return WorkingPaper(
         id=paper_id,
         created_at=created_at,
@@ -399,38 +451,70 @@ def regenerate(paper_id: int, conn: sa.Engine | sa.Connection) -> WorkingPaper:
         ).first()
     if row is None:
         raise PaperNotFound(f"no working paper {paper_id}")
+    try:
+        return _checked_paper(row)
+    except SnapshotMismatch:
+        raise
+    except (KeyError, IndexError, TypeError, ValueError, AttributeError) as exc:
+        raise SnapshotMismatch(
+            f"working paper {paper_id}: stored values have the wrong type or shape ({exc!r})"
+        ) from None
+
+
+def _checked_paper(row) -> WorkingPaper:
+    """The paper of a stored row, after every check; malformed values raise from the parsing."""
+    paper_id = row.id
     snapshot = bytes(row.snapshot)
     if hashlib.sha256(snapshot).hexdigest() != row.data_hash:
         raise SnapshotMismatch(f"working paper {paper_id}: the snapshot does not match its hash")
-    payload = json.loads(snapshot)
-    shown = (row.k, row.model_version, row.run_id, row.period_start, row.period_end)
-    in_snapshot = (
-        payload["k"],
-        payload["model_version"],
-        payload["run_id"],
-        date.fromisoformat(payload["period_start"]),
-        date.fromisoformat(payload["period_end"]),
-    )
-    if shown != in_snapshot:
-        raise SnapshotMismatch(f"working paper {paper_id}: snapshot and columns disagree")
-    scores = {str(pid): float(score) for pid, score in payload["entries"]}
-    selected = tuple(
-        SelectedEntry(rank, str(pid), float(score), tuple(dict(r) for r in reasons))
-        for rank, (pid, score, reasons) in enumerate(payload["selected"], start=1)
-    )
-    ranked = rank_entries(scores)[: row.k]
-    if [(e.posting_id, e.score) for e in selected] != ranked:
-        raise SnapshotMismatch(
-            f"working paper {paper_id}: the snapshot's selection is not its top K"
-        )
-    if list(row.selected) != [_selected_record(entry) for entry in selected]:
-        raise SnapshotMismatch(f"working paper {paper_id}: the stored selection differs")
+    payload = json.loads(snapshot.decode("ascii"))
     created_at = row.created_at
     if created_at.tzinfo is None:  # SQLite returns naive UTC timestamps
         created_at = created_at.replace(tzinfo=UTC)
+    created_at = created_at.astimezone(UTC)
+    scores = {pid: score for pid, score in payload["entries"]}
+    shown = [(pid, score, reasons) for pid, score, reasons in payload["selected"]]
+    # Rebuilding the canonical bytes from the stored columns and the parsed lists must give
+    # the stored snapshot exactly: this checks id, creation time, K, version, run ID, period,
+    # and that the snapshot holds nothing else and nothing of another type.
+    expected = snapshot_bytes(
+        row.id,
+        created_at,
+        scores,
+        shown,
+        row.model_version,
+        row.run_id,
+        row.k,
+        row.period_start,
+        row.period_end,
+    )
+    if expected != snapshot or len(scores) != len(payload["entries"]):
+        raise SnapshotMismatch(f"working paper {paper_id}: snapshot and columns disagree")
+    if not all(isinstance(pid, str) for pid in scores) or not all(
+        isinstance(score, float) for score in scores.values()
+    ):
+        raise SnapshotMismatch(f"working paper {paper_id}: malformed population")
+    selected = tuple(
+        SelectedEntry(rank, pid, score, tuple(dict(r) for r in reasons))
+        for rank, (pid, score, reasons) in enumerate(shown, start=1)
+    )
+    if [(e.posting_id, e.score) for e in selected] != rank_entries(scores)[: row.k]:
+        raise SnapshotMismatch(
+            f"working paper {paper_id}: the snapshot's selection is not its top K"
+        )
+    if not all(
+        isinstance(r, dict)
+        and set(r) == {"code", "text"}
+        and all(isinstance(v, str) for v in r.values())
+        for e in selected
+        for r in e.reasons
+    ):
+        raise SnapshotMismatch(f"working paper {paper_id}: malformed reasons")
+    if row.selected != [_selected_record(entry) for entry in selected]:
+        raise SnapshotMismatch(f"working paper {paper_id}: the stored selection differs")
     return WorkingPaper(
         id=int(row.id),
-        created_at=created_at.astimezone(UTC),
+        created_at=created_at,
         period_start=row.period_start,
         period_end=row.period_end,
         k=int(row.k),

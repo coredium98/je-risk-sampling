@@ -10,10 +10,12 @@ import shutil
 import subprocess
 from datetime import date
 
+import httpx
 import pandas as pd
 import pytest
 import sqlalchemy as sa
 import test_api
+from api_payloads import VALID
 from constant_model import ConstantModel
 from fastapi.testclient import TestClient
 from prometheus_client import CollectorRegistry
@@ -302,6 +304,8 @@ def test_snapshot_is_canonical_json_and_hashed(conn_with_entries, holder):
     row = stored_row(conn_with_entries, p.id)
     snapshot = json.loads(row.snapshot)
     assert set(snapshot) == {
+        "id",
+        "created_at",
         "entries",
         "k",
         "model_version",
@@ -609,7 +613,8 @@ HOSTILE_ID = "x](javascript:alert(1)) <img src=x> | *b*\r\nnext"
 def test_hostile_posting_id_is_literal_text_in_the_markdown(engine, holder):
     store(engine, [handmade(HOSTILE_ID, "2024-02-07T10:00:00", 123.45)])
     text = build_sample(D1, D2, 1, engine, holder).to_markdown()
-    escaped = r"x\]\(javascript\:alert\(1\)\) &lt;img src=x&gt; \| \*b\*  next"
+    # CR and LF are shown as the visible escapes \r and \n (Markdown source: \\r\\n).
+    escaped = r"x\]\(javascript\:alert\(1\)\) &lt;img src=x&gt; \| \*b\*\\r\\nnext"
     (row,) = [line for line in text.splitlines() if line.startswith("| 1 |")]
     assert escaped in row
     cells = row.replace(r"\|", "")
@@ -620,7 +625,8 @@ def test_hostile_posting_id_is_literal_text_in_the_markdown(engine, holder):
 
 def test_cell_escapes_every_markdown_metacharacter():
     assert working_paper._cell("a&b<c>d\\e`f*g_h[i]j(k)l#m|n!o") == (
-        r"a&amp;b&lt;c&gt;d\\e\`f\*g\_h\[i\]j\(k\)l\#m\|n\!o"
+        # the backslash is first shown as \\ (visible text), then Markdown-escaped
+        r"a&amp;b&lt;c&gt;d\\\\e\`f\*g\_h\[i\]j\(k\)l\#m\|n\!o"
     )
 
 
@@ -757,4 +763,144 @@ def test_api_model_without_reference_is_503(registry, make_client, database_url)
     client = make_client()
     r = client.post("/sample", json=body())
     assert r.status_code == 503
-    assert r.json() == {"detail": "model not ready for sampling"}
+    assert r.json() == {"code": "sampling_unavailable", "detail": "model not ready for sampling"}
+
+
+# --- Codex review of PR #19 -----------------------------------------------------------------
+
+
+def test_snapshot_binds_the_id_and_creation_time(conn_flags, holder):
+    p = build_sample(D1, D2, 4, conn_flags, holder)
+    row = stored_row(conn_flags, p.id)
+    snapshot = json.loads(row.snapshot)
+    assert snapshot["id"] == p.id
+    assert snapshot["created_at"] == p.created_at.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    assert row.data_hash == hashlib.sha256(row.snapshot).hexdigest() == p.data_hash
+
+
+@pytest.mark.parametrize(
+    "shift",
+    [pd.Timedelta(days=1), pd.Timedelta(microseconds=1)],
+    ids=["one_day", "one_microsecond"],
+)
+def test_edited_creation_time_is_a_snapshot_mismatch(conn_flags, holder, shift):
+    p = build_sample(D1, D2, 4, conn_flags, holder)
+    tamper(conn_flags, p.id, created_at=(pd.Timestamp(p.created_at) + shift).to_pydatetime())
+    with pytest.raises(SnapshotMismatch):
+        regenerate(p.id, conn_flags)
+
+
+def test_reassigned_identity_is_a_snapshot_mismatch(conn_flags, holder):
+    """Codex's probe: the same row under a fresh id keeps its hash but must not regenerate."""
+    p = build_sample(D1, D2, 4, conn_flags, holder)
+    tamper(conn_flags, p.id, id=p.id + 100)
+    with pytest.raises(SnapshotMismatch):
+        regenerate(p.id + 100, conn_flags)
+
+
+def test_paper_states_the_population_and_the_trust_boundary(conn_small, holder):
+    text = build_sample(D1, D2, 2, conn_small, holder).to_markdown()
+    plain = text.replace("\\", "")
+    assert "Every journal entry posted in the period was scored" not in plain
+    assert "stored by this system when the sample was built" in plain
+    assert "not necessarily the complete general ledger" in plain
+    assert "independently kept copy of the data hash" in plain
+
+
+@pytest.mark.parametrize(
+    ("raw", "shown"),
+    [
+        ("JE A", "JE A"),
+        ("JE\nA", "JE\\nA"),
+        ("JE\rA\tB", "JE\\rA\\tB"),
+        ("a\\b", "a\\\\b"),
+        ("x\x00y\x7fz\x85", "x\\u{0000}y\\u{007F}z\\u{0085}"),
+    ],
+)
+def test_visible_text_is_unambiguous(raw, shown):
+    assert working_paper.visible_text(raw) == shown
+
+
+def test_frontend_shows_text_exactly_like_the_paper():
+    from display import visible_text as frontend_visible
+
+    for raw in ("JE A", "JE\nA", "JE\rA\tB", "a\\b", "x\x00y\x7fz\x85\u2028", "é"):
+        assert frontend_visible(raw) == working_paper.visible_text(raw)
+
+
+LOOKALIKE_IDS = ["JE A", "JE\nA"]
+
+
+def test_ids_that_looked_alike_differ_in_the_markdown(engine, holder):
+    store(
+        engine,
+        [handmade(pid, "2024-02-07T10:00:00", 123.45 + i) for i, pid in enumerate(LOOKALIKE_IDS)],
+    )
+    text = build_sample(D1, D2, 2, engine, holder).to_markdown()
+    rows = [line for line in text.splitlines() if line.startswith(("| 1 |", "| 2 |"))]
+    cells = sorted(row.split(" | ")[1] for row in rows)
+    assert cells == ["JE A", "JE\\\\nA"]  # Markdown source of the visible text JE\nA
+    pandoc = shutil.which("pandoc")
+    if pandoc is None:
+        pytest.skip("pandoc is not installed: the rendering check needs it")
+    html = subprocess.run(
+        [pandoc, "-f", "gfm", "-t", "html"], input=text, capture_output=True, text=True, check=True
+    ).stdout
+    assert "<td>JE A</td>" in html and "<td>JE\\nA</td>" in html
+
+
+@pytest.mark.parametrize(
+    "selected",
+    [None, {"posting_id": "x"}, "text", 3, [None], [{"posting_id": "x"}], [[1, 2]]],
+    ids=["null", "object", "string", "number", "null_item", "partial_item", "array_item"],
+)
+def test_malformed_stored_selection_is_a_snapshot_mismatch(conn_flags, holder, selected):
+    p = build_sample(D1, D2, 4, conn_flags, holder)
+    tamper(conn_flags, p.id, selected=selected)
+    with pytest.raises(SnapshotMismatch):
+        regenerate(p.id, conn_flags)
+
+
+@pytest.mark.parametrize(
+    "snapshot",
+    [b"null", b"[]", b"{", b'{"k":2}', b"\xff"],
+    ids=["null", "array", "truncated", "partial", "not_utf8"],
+)
+def test_malformed_snapshot_is_a_snapshot_mismatch(conn_flags, holder, snapshot):
+    """The hash is rewritten too, so only the shape check can refuse it."""
+    p = build_sample(D1, D2, 4, conn_flags, holder)
+    tamper(conn_flags, p.id, snapshot=snapshot, data_hash=hashlib.sha256(snapshot).hexdigest())
+    with pytest.raises(SnapshotMismatch):
+        regenerate(p.id, conn_flags)
+
+
+def test_null_selection_is_an_integrity_error_on_every_surface(api, database_url):
+    from api_contract import PAPER_INTEGRITY_MESSAGE
+    from app import create_app as create_frontend
+
+    paper = api.post("/sample", json=body()).json()
+    engine = sa.create_engine(database_url)
+    try:
+        tamper(engine, paper["id"], selected=None)
+    finally:
+        engine.dispose()
+    expected = {"code": "paper_integrity_failed", "detail": "working paper integrity check failed"}
+    for path in (f"/sample/{paper['id']}", f"/sample/{paper['id']}.md"):
+        r = api.get(path)
+        assert (r.status_code, r.json()) == (500, expected)
+
+    # The frontend download, wired to this API in process.
+    def forward(request: httpx.Request) -> httpx.Response:
+        answer = api.get(request.url.path)
+        return httpx.Response(answer.status_code, headers=answer.headers, content=answer.content)
+
+    frontend = create_frontend(api_url="http://api.test", transport=httpx.MockTransport(forward))
+    r = frontend.test_client().get(f"/sample/{paper['id']}.md")
+    assert r.status_code == 500 and PAPER_INTEGRITY_MESSAGE in r.get_data(as_text=True)
+
+
+def test_503_bodies_carry_a_stable_code(client_no_model):
+    for path, payload in (("/sample", body()), ("/score", VALID)):
+        r = client_no_model.post(path, json=payload)
+        assert r.status_code == 503
+        assert r.json() == {"code": "model_not_ready", "detail": "model not ready"}

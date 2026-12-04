@@ -126,11 +126,12 @@ def test_json_number_amount_keeps_its_precision(api):
 def test_sample_working_paper_on_postgres(api, conn):
     """Task 13 on Postgres: JSONB period filter, identity insert, bytea snapshot, jsonb selection."""
     run = uuid.uuid4().hex[:8]
-    for day in (10, 11, 12):
-        date = f"2023-07-{day}"
+    # 09 and 13 sit just outside the period: the date filter must exclude them.
+    for day in (9, 10, 11, 12, 13):
+        date = f"2023-07-{day:02d}"
         entry = with_fields(
             VALID,
-            posting_id=f"ci-sample-{run}-{day}",
+            posting_id=f"ci-sample-{run}-{day:02d}",
             posting_date=date,
             document_date=date,
             entered_date=f"{date}T{'21' if day == 11 else '10'}:00:00",
@@ -143,6 +144,13 @@ def test_sample_working_paper_on_postgres(api, conn):
     paper = r.json()
     assert paper["population"] >= 3 and paper["k"] == 2 and len(paper["selected"]) == 2
     assert paper["model_version"] == "1" and paper["run_id"]
+    everything = api.post(
+        "/sample", json={"period_start": "2023-07-10", "period_end": "2023-07-12", "k": 10_000}
+    ).json()
+    ids = {entry["posting_id"] for entry in everything["selected"]}
+    assert len(ids) == everything["population"]  # K above the population selects all of it
+    assert {f"ci-sample-{run}-{day}" for day in (10, 11, 12)} <= ids
+    assert not {f"ci-sample-{run}-{day:02d}" for day in (9, 13)} & ids
     conn.rollback()  # end the implicit transaction so the count reads the latest commit
     assert conn.execute(sa.text(predictions)).scalar_one() == before
     again = api.get(f"/sample/{paper['id']}")

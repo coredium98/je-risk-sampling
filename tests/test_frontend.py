@@ -13,6 +13,7 @@ from api_contract import (
     PAPER_INTEGRITY_MESSAGE,
     POSTING_ID_CONFLICT_CODE,
     POSTING_ID_CONFLICT_MESSAGE,
+    SAMPLING_UNAVAILABLE_MESSAGE,
 )
 from app import create_app
 
@@ -578,3 +579,38 @@ def test_other_download_failure_is_not_called_an_integrity_failure():
 
     r = client(make_app(handler)).get("/sample/3.md")
     assert r.status_code == 502 and PAPER_INTEGRITY_MESSAGE not in r.text
+
+
+def test_sampling_unavailable_is_not_called_a_warm_up():
+    body = {"code": "sampling_unavailable", "detail": "model not ready for sampling"}
+    html = client(sample_api(503, body)).post("/sample", data=SAMPLE_FORM).text
+    assert "warming up" not in html
+    assert SAMPLING_UNAVAILABLE_MESSAGE in html
+
+
+def test_sample_503_with_model_not_ready_code_is_a_warm_up():
+    body = {"code": "model_not_ready", "detail": "model not ready"}
+    html = client(sample_api(503, body)).post("/sample", data=SAMPLE_FORM).text
+    assert "warming up" in html
+
+
+def test_sample_table_shows_control_characters_visibly():
+    paper = {
+        **PAPER,
+        "selected": [
+            {"rank": 1, "posting_id": "JE A", "score": 0.5, "reasons": []},
+            {"rank": 2, "posting_id": "JE\nA", "score": 0.4, "reasons": []},
+        ],
+    }
+    html = client(sample_api(200, paper)).post("/sample", data=SAMPLE_FORM).text
+    assert "<td>JE A</td>" in html and "<td>JE\\nA</td>" in html
+    assert "JE\nA" not in html  # no raw newline inside a cell
+
+
+def test_visible_text_filter_keeps_autoescape():
+    paper = {
+        **PAPER,
+        "selected": [{"rank": 1, "posting_id": "<b>x</b>", "score": 0.5, "reasons": []}],
+    }
+    html = client(sample_api(200, paper)).post("/sample", data=SAMPLE_FORM).text
+    assert "&lt;b&gt;x&lt;/b&gt;" in html and "<b>x</b>" not in html

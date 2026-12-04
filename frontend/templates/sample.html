@@ -7,6 +7,8 @@
 <h2>Build a sample</h2>
 {% if banner == "warming" %}
   <div class="banner warming" role="status">Model warming up. Please try again in a moment.</div>
+{% elif banner == "sampling_unavailable" %}
+  <div class="banner warming" role="status">{{ sampling_unavailable_message }}</div>
 {% elif banner == "unavailable" %}
   <div class="banner unavailable" role="alert">The sampling service is unavailable, please retry.</div>
 {% endif %}
@@ -32,13 +34,13 @@
     <h2 id="paper-title">Working paper {{ paper.id }}</h2>
     <table>
       <tbody>
-        <tr><th scope="row">Period</th><td>{{ paper.period_start }} to {{ paper.period_end }}</td></tr>
+        <tr><th scope="row">Period</th><td>{{ paper.period_start | visible }} to {{ paper.period_end | visible }}</td></tr>
         <tr><th scope="row">Population</th><td>{{ paper.population }} journal entries</td></tr>
         <tr><th scope="row">Sample size (K)</th><td>{{ paper.k }}</td></tr>
-        <tr><th scope="row">Model version</th><td>{{ paper.model_version }}</td></tr>
-        <tr><th scope="row">MLflow run ID</th><td><code>{{ paper.run_id }}</code></td></tr>
-        <tr><th scope="row">Data hash</th><td><code>{{ paper.data_hash }}</code></td></tr>
-        <tr><th scope="row">Created (UTC)</th><td>{{ paper.created_at }}</td></tr>
+        <tr><th scope="row">Model version</th><td>{{ paper.model_version | visible }}</td></tr>
+        <tr><th scope="row">MLflow run ID</th><td><code>{{ paper.run_id | visible }}</code></td></tr>
+        <tr><th scope="row">Data hash</th><td><code>{{ paper.data_hash | visible }}</code></td></tr>
+        <tr><th scope="row">Created (UTC)</th><td>{{ paper.created_at | visible }}</td></tr>
       </tbody>
     </table>
     <p><a href="/sample/{{ paper.id }}.md">Download the working paper (Markdown)</a></p>
@@ -49,9 +51,9 @@
         {% for entry in paper.selected %}
         <tr>
           <td>{{ entry.rank }}</td>
-          <td>{{ entry.posting_id }}</td>
+          <td>{{ entry.posting_id | visible }}</td>
           <td>{{ entry.percent }}</td>
-          <td>{% if entry.reasons %}{{ entry.reasons | join("; ") }}{% else %}No rule flag{% endif %}</td>
+          <td>{% if entry.reasons %}{{ entry.reasons | map("visible") | join("; ") }}{% else %}No rule flag{% endif %}</td>
         </tr>
         {% endfor %}
       </tbody>

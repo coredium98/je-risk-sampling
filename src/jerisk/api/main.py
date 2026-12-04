@@ -5,12 +5,15 @@ Endpoints:
 - ``POST /score``: validates one entry (``schemas.JournalEntryIn``, then the Task 1b serving
   rules), scores it, stores the raw entry and the prediction, and answers
   ``{"posting_id", "score", "band", "model_version"}``. Validation failures answer 422 with the
-  contract body ``{"errors": [{"code", "field", "message"}]}``; no served model answers 503.
+  contract body ``{"errors": [{"code", "field", "message"}]}``; no served model answers 503
+  ``{"code": "model_not_ready", "detail": "model not ready"}``.
 - ``POST /sample``: Build-a-sample mode (``jerisk.sampling.working_paper``). The body
   ``{"period_start", "period_end", "k"}`` (``schemas.SampleIn``) is validated like ``/score``'s
   (422 contract); the period's stored entries are re-scored under the current version, the K
   riskiest are selected with their reasons, and the stored working paper is answered. No entry
-  in the period answers 422 ``period_empty`` and stores nothing; no served model answers 503.
+  in the period answers 422 ``period_empty`` and stores nothing; no served model answers 503
+  ``{"code": "model_not_ready", "detail"}``, a model without reference statistics 503
+  ``{"code": "sampling_unavailable", "detail"}``.
 - ``GET /sample/{id}``: the stored paper, regenerated from its snapshot (no model needed). A
   paper that fails its integrity check answers 500 ``{"code": "paper_integrity_failed",
   "detail"}`` and is logged.
@@ -74,6 +77,12 @@ logger = logging.getLogger(__name__)
 # answered 500, not 409, because the client can do nothing to resolve it; the stored record no
 # longer agrees with its own hash and must be investigated. The code is what clients key on.
 PAPER_INTEGRITY_CODE = "paper_integrity_failed"
+
+# 503 bodies carry a stable code next to their detail: no served model yet (``model_not_ready``,
+# /score and /sample), or a served model without reference statistics (``sampling_unavailable``,
+# /sample only: a model is served, so it is not a warm-up).
+NOT_READY = {"code": "model_not_ready", "detail": "model not ready"}
+SAMPLING_UNAVAILABLE = {"code": "sampling_unavailable", "detail": "model not ready for sampling"}
 PAPER_INTEGRITY_DETAIL = "working paper integrity check failed"
 
 
@@ -271,23 +280,23 @@ def create_app(
     async def score(request: Request):
         result = await run_in_threadpool(parse_and_score, await request.body())
         if result is None:
-            return JSONResponse(status_code=503, content={"detail": "model not ready"})
+            return JSONResponse(status_code=503, content=NOT_READY)
         return result
 
-    def sample_paper(raw: bytes) -> dict | str:
-        """The paper, or the 503 detail when no model can build one."""
+    def sample_paper(raw: bytes) -> tuple[int, dict]:
+        """``(status, body)``: 200 and the paper, or 503 when no served model can build one."""
         request = parse_sample(raw)
         try:
             paper = working_paper.build_sample(
                 request.period_start, request.period_end, request.k, engine, holder
             )
         except working_paper.ModelNotReadyForSampling:
-            return "model not ready for sampling"
+            return 503, SAMPLING_UNAVAILABLE
         except working_paper.ModelNotReady:
-            return "model not ready"
+            return 503, NOT_READY
         except working_paper.EmptyPopulation as exc:
             raise EntryRejected([error("period_empty", "period", str(exc))]) from None
-        return paper.to_dict()
+        return 200, paper.to_dict()
 
     # Raw body, like /score: dates and K are checked literally (no float or Unix-time parsing).
     @app.post(
@@ -304,9 +313,9 @@ def create_app(
         },
     )
     async def sample(request: Request):
-        result = await run_in_threadpool(sample_paper, await request.body())
-        if isinstance(result, str):
-            return JSONResponse(status_code=503, content={"detail": result})
+        status, result = await run_in_threadpool(sample_paper, await request.body())
+        if status != 200:
+            return JSONResponse(status_code=status, content=result)
         return result
 
     @app.exception_handler(working_paper.SnapshotMismatch)

@@ -63,3 +63,13 @@ PAPER_INTEGRITY_MESSAGE = (
     "This working paper failed its integrity check: its stored content no longer matches its "
     "data hash, so it may have been altered. Do not rely on it; build a new sample."
 )
+
+
+# 503 codes of the Model API: no model served yet (a warm-up), or a served model that cannot
+# explain a sample (no reference statistics; not a warm-up). Keyed on the code, never the detail.
+MODEL_NOT_READY_CODE = "model_not_ready"
+SAMPLING_UNAVAILABLE_CODE = "sampling_unavailable"
+SAMPLING_UNAVAILABLE_MESSAGE = (
+    "Sampling is not available with the model currently served. Scoring single entries still "
+    "works; please try again after the next model update."
+)

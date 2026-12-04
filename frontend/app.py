@@ -10,8 +10,11 @@ from api_contract import (
     PAPER_INTEGRITY_MESSAGE,
     POSTING_ID_CONFLICT_CODE,
     POSTING_ID_CONFLICT_MESSAGE,
+    SAMPLING_UNAVAILABLE_CODE,
+    SAMPLING_UNAVAILABLE_MESSAGE,
     message_for,
 )
+from display import visible_text
 from flask import Flask, Response, abort, render_template, request
 
 DEFAULT_API_URL = "http://api:8000"
@@ -34,6 +37,10 @@ class ServiceUnavailable(Exception):
 
 class ModelNotReady(Exception):
     """The model API answered 503."""
+
+
+class SamplingUnavailable(Exception):
+    """The model API answered 503 ``sampling_unavailable``: a model is served, not a warm-up."""
 
 
 def _number(raw: str, cast):
@@ -141,6 +148,7 @@ def sample_payload(form) -> dict:
 
 def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None = None) -> Flask:
     app = Flask(__name__)
+    app.jinja_env.filters["visible"] = visible_text  # autoescape still applies after it
     base_url = api_url or os.environ.get("API_URL", DEFAULT_API_URL)
     http = httpx.Client(base_url=base_url, timeout=TIMEOUT_SECONDS, transport=transport)
 
@@ -251,6 +259,8 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
         except httpx.HTTPError:
             raise ServiceUnavailable from None
         if response.status_code == 503:
+            if _error_code(response) == SAMPLING_UNAVAILABLE_CODE:
+                raise SamplingUnavailable
             raise ModelNotReady
         try:
             body = response.json()
@@ -299,6 +309,8 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
                         if message not in target:
                             target.append(message)
                     context["errors"] = by_field
+        except SamplingUnavailable:
+            context["banner"] = "sampling_unavailable"
         except ModelNotReady:
             context["banner"] = "warming"
             context["disabled"] = True
@@ -306,7 +318,11 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
             context["banner"] = "unavailable"
         period_start, period_end = AUDITED_PERIOD
         return render_template(
-            "sample.html", period_start=period_start, period_end=period_end, **context
+            "sample.html",
+            sampling_unavailable_message=SAMPLING_UNAVAILABLE_MESSAGE,
+            period_start=period_start,
+            period_end=period_end,
+            **context,
         )
 
     @app.route("/sample/<int:paper_id>.md")
