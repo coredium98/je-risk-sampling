@@ -1,0 +1,217 @@
+"""Request and response schemas of the Model API, and its 422 error contract.
+
+Every validation failure is answered with ``{"errors": [{"code", "field", "message"}]}``. The
+codes are the frontend's contract (``frontend/api_contract.py::ERROR_CODES``). Each code is
+written out where it is raised, either as the type of a ``PydanticCustomError`` or as a value
+of an explicit mapping; a code is never derived from a message text.
+
+Two layers validate an entry:
+
+1. Pydantic (this module): the shape of the request and the line rules, raising the contract
+   codes itself.
+2. ``jerisk.data.schema.validate_ledger(mode="serving")``: the Task 1b ledger rules, the same
+   ones training applies except the extract balance. Its ``DataValidationError.code`` values
+   are mapped to contract codes by ``LEDGER_ERRORS``.
+"""
+
+import math
+from datetime import date
+from decimal import Decimal, InvalidOperation
+from typing import Annotated, Literal
+
+from pydantic import (
+    BaseModel,
+    Field,
+    NaiveDatetime,
+    ValidationInfo,
+    field_validator,
+)
+from pydantic_core import PydanticCustomError
+
+from jerisk.training.risk_model import MAX_ACCOUNT
+
+API_ERROR_CODES = frozenset(
+    {
+        "amount_not_positive",
+        "amount_too_large",
+        "amount_too_precise",
+        "amount_not_numeric",
+        "line_field_missing",
+        "too_few_lines",
+        "entry_one_sided",
+        "entry_unbalanced",
+        "field_invalid",
+    }
+)
+
+MIN_AMOUNT = Decimal("0.01")
+MAX_AMOUNT = Decimal(10_000_000)
+CENT = Decimal("0.01")
+BALANCE_TOLERANCE_CENTS = 1  # debits and credits may differ by at most 0.01
+
+# Demo thresholds, not calibrated review cut-offs.
+REVIEW_THRESHOLD = 0.3
+HIGH_THRESHOLD = 0.7
+
+
+def band_for(score: float) -> Literal["low", "review", "high"]:
+    """Band of a score: < 0.3 low, 0.3 to < 0.7 review, >= 0.7 high (demo thresholds)."""
+    if score >= HIGH_THRESHOLD:
+        return "high"
+    if score >= REVIEW_THRESHOLD:
+        return "review"
+    return "low"
+
+
+def _present(value, info: ValidationInfo):
+    """A line field sent as null counts as missing, like an absent key."""
+    if value is None:
+        raise PydanticCustomError(
+            "line_field_missing", "line field {field} is missing", {"field": info.field_name}
+        )
+    return value
+
+
+def _not_bool(value, field: str, code: str):
+    if isinstance(value, bool):
+        raise PydanticCustomError(code, "{field} must be a number, not a boolean", {"field": field})
+    return value
+
+
+class LineIn(BaseModel):
+    gl_account: Annotated[int, Field(gt=0, lt=MAX_ACCOUNT)]
+    amount: Decimal
+    cd_flag: Literal["D", "C"]
+    tax_rate: Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
+
+    @field_validator("gl_account", "cd_flag", "tax_rate", mode="before")
+    @classmethod
+    def _required_and_not_bool(cls, value, info: ValidationInfo):
+        value = _present(value, info)
+        if info.field_name != "cd_flag":
+            _not_bool(value, info.field_name, "field_invalid")
+        return value
+
+    @field_validator("amount", mode="before")
+    @classmethod
+    def _amount(cls, value, info: ValidationInfo) -> Decimal:
+        """Cents-only amount in [0.01, 10,000,000] (revision 5)."""
+        value = _present(value, info)
+        _not_bool(value, "amount", "amount_not_numeric")
+        try:
+            if isinstance(value, float):
+                if not math.isfinite(value):
+                    raise InvalidOperation
+                number = Decimal(repr(value))  # shortest repr: 0.1 stays 0.1
+            elif isinstance(value, int | str | Decimal):
+                number = Decimal(value.strip() if isinstance(value, str) else value)
+            else:
+                raise InvalidOperation
+        except (InvalidOperation, ValueError):
+            raise PydanticCustomError("amount_not_numeric", "amount must be a number") from None
+        if not number.is_finite():
+            raise PydanticCustomError("amount_not_numeric", "amount must be a finite number")
+        if number < MIN_AMOUNT:
+            raise PydanticCustomError("amount_not_positive", "amount must be at least 0.01")
+        if number != number.quantize(CENT):
+            raise PydanticCustomError("amount_too_precise", "amount has more than 2 decimals")
+        if number > MAX_AMOUNT:
+            raise PydanticCustomError("amount_too_large", "amount must be at most 10,000,000")
+        return number
+
+
+class JournalEntryIn(BaseModel):
+    posting_id: str | None = None
+    posting_date: date
+    document_date: date
+    entered_date: NaiveDatetime
+    user: str
+    text: str = ""
+    lines: list[LineIn]
+
+    @field_validator("posting_id")
+    @classmethod
+    def _posting_id_not_blank(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise PydanticCustomError("field_invalid", "posting_id must not be blank")
+        return value
+
+    @field_validator("lines")
+    @classmethod
+    def _entry_rules(cls, lines: list[LineIn]) -> list[LineIn]:
+        if len(lines) < 2:
+            raise PydanticCustomError(
+                "too_few_lines", "an entry needs at least one debit and one credit line"
+            )
+        if {line.cd_flag for line in lines} != {"D", "C"}:
+            raise PydanticCustomError(
+                "entry_one_sided", "an entry needs at least one debit and one credit line"
+            )
+        cents = sum(int(line.amount * 100) * (1 if line.cd_flag == "D" else -1) for line in lines)
+        if abs(cents) > BALANCE_TOLERANCE_CENTS:
+            raise PydanticCustomError(
+                "entry_unbalanced", "debits differ from credits by more than 0.01"
+            )
+        return lines
+
+
+class ScoreOut(BaseModel):
+    posting_id: str
+    score: float
+    band: Literal["low", "review", "high"]
+    model_version: str
+
+
+class HealthOut(BaseModel):
+    status: Literal["ready", "not_ready"]
+    model_version: str | None
+
+
+# --- 422 contract -------------------------------------------------------------------------
+
+# Codes raised by this module as PydanticCustomError types.
+_CUSTOM_CODES = API_ERROR_CODES
+
+# Task 1b serving-mode codes (``DataValidationError.code``) -> (contract code, field).
+# ``DataValidationError`` carries no column, so each code maps to one fixed field. The Pydantic
+# layer already rejects most of these; they stay mapped so a rule added to the validator later
+# still answers in the contract. Anything absent here becomes ``field_invalid`` on "body".
+LEDGER_ERRORS: dict[str, tuple[str, str]] = {
+    "entry_one_sided": ("entry_one_sided", "lines"),
+    "entry_unbalanced": ("entry_unbalanced", "lines"),
+    "amount_invalid": ("field_invalid", "lines"),
+    "cd_flag_invalid": ("field_invalid", "lines"),
+    "tax_rate_invalid": ("field_invalid", "lines"),
+    "value_type_invalid": ("field_invalid", "lines"),
+    "value_missing": ("field_invalid", "lines"),
+    # Most often a posting date outside the fiscal years; the code does not say which date
+    # rule failed, so the error is reported on the posting date.
+    "date_incoherent": ("field_invalid", "posting_date"),
+}
+LEDGER_FALLBACK = ("field_invalid", "body")
+
+_FALLBACK_MESSAGE = "invalid value"
+
+
+def error(code: str, field: str, message: str) -> dict:
+    return {"code": code, "field": field, "message": message}
+
+
+def pydantic_error(err: dict) -> dict:
+    """One contract error from one Pydantic error (``RequestValidationError.errors()`` item)."""
+    loc = [str(part) for part in err.get("loc", ())]
+    if loc[:1] == ["body"]:
+        loc = loc[1:]
+    field = ".".join(loc) or "body"
+    kind = err.get("type", "")
+    message = err.get("msg") or _FALLBACK_MESSAGE
+    if kind in _CUSTOM_CODES:
+        return error(kind, field, message)
+    if kind == "missing" and len(loc) == 3 and loc[0] == "lines":
+        return error("line_field_missing", field, f"line field {loc[2]} is missing")
+    return error("field_invalid", field, message)
+
+
+def ledger_error(code: str, message: str) -> dict:
+    contract_code, field = LEDGER_ERRORS.get(code, LEDGER_FALLBACK)
+    return error(contract_code, field, message)

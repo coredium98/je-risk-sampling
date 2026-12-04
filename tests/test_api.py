@@ -1,0 +1,430 @@
+"""Model API tests: scoring, the 422 contract, readiness, hot swap and metrics.
+
+Each test gets its own SQLite MLflow registry and its own SQLite API database; the models are
+registered directly (no Prefect flow), each run tagged with the ``code_digest`` the API checks.
+"""
+
+import shutil
+import time
+from pathlib import Path
+
+import mlflow
+import pandas as pd
+import pytest
+import sqlalchemy as sa
+from api_contract import ERROR_CODES
+from api_payloads import (
+    VALID,
+    drop_line_field,
+    only_debits,
+    single_line,
+    unbalanced,
+    with_account,
+    with_amount,
+    with_fields,
+)
+from constant_model import ConstantModel
+from fastapi.testclient import TestClient
+from prometheus_client.parser import text_string_to_metric_families
+
+from jerisk.api import db
+from jerisk.api.main import create_app
+from jerisk.api.schemas import API_ERROR_CODES, band_for
+from jerisk.data.schema import TRAINING_COLUMNS
+from jerisk.data.split import holdout_split, split_by_year
+from jerisk.registry import PACKAGE_DIR, PRODUCTION_ALIAS, REGISTERED_MODEL, code_digest
+from jerisk.training.risk_model import fit_risk_model
+
+READY_TIMEOUT_S = 60
+
+
+@pytest.fixture(scope="module")
+def rt_model(sample_ledger):
+    train, _holdout, _ = holdout_split(split_by_year(sample_ledger)[0])
+    return fit_risk_model(train, "lgbm", "RT", {"n_estimators": 50}, seed=42)
+
+
+@pytest.fixture
+def registry(tmp_path, monkeypatch):
+    """Fresh SQLite tracking store and model registry for one test."""
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path}/mlflow.db")
+    monkeypatch.chdir(tmp_path)  # the default artifact root lands under tmp_path
+    mlflow.set_experiment("api-tests")
+    return tmp_path
+
+
+DIGEST = object()  # sentinel: tag the run with the running code's digest
+
+
+def register(model, digest=DIGEST, promote: bool = True) -> str:
+    """Log ``model`` in a new run, register it and (by default) point ``production`` at it."""
+    with mlflow.start_run():
+        if digest is DIGEST:
+            mlflow.set_tag("code_digest", code_digest(PACKAGE_DIR))
+        elif digest is not None:
+            mlflow.set_tag("code_digest", digest)
+        info = mlflow.pyfunc.log_model(
+            name="model", python_model=model, pip_requirements=["mlflow==3.18.0"]
+        )
+    version = str(mlflow.register_model(info.model_uri, REGISTERED_MODEL).version)
+    if promote:
+        mlflow.MlflowClient().set_registered_model_alias(
+            REGISTERED_MODEL, PRODUCTION_ALIAS, version
+        )
+    return version
+
+
+@pytest.fixture
+def database_url(tmp_path):
+    url = f"sqlite:///{tmp_path}/api.db"
+    engine = sa.create_engine(url)
+    db.create_schema(engine)
+    engine.dispose()
+    return url
+
+
+def wait_until(predicate, timeout_s: float = READY_TIMEOUT_S) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition not met in time")
+        time.sleep(0.1)
+
+
+def is_ready(client: TestClient) -> bool:
+    return client.get("/health").json()["status"] == "ready"
+
+
+@pytest.fixture
+def make_client(database_url):
+    clients = []
+
+    def make(refresh_seconds: int = 60, wait_ready: bool = True) -> TestClient:
+        client = TestClient(create_app(database_url=database_url, refresh_seconds=refresh_seconds))
+        client.__enter__()
+        clients.append(client)
+        if wait_ready:
+            wait_until(lambda: is_ready(client))
+        return client
+
+    yield make
+    for client in clients:
+        client.__exit__(None, None, None)
+
+
+@pytest.fixture
+def client(registry, rt_model, make_client):
+    register(rt_model)
+    return make_client()
+
+
+@pytest.fixture
+def client_no_model(registry, make_client):
+    return make_client(wait_ready=False)
+
+
+@pytest.fixture
+def client_refresh_1s(registry, rt_model, make_client):
+    register(rt_model)
+    return make_client(refresh_seconds=1)
+
+
+@pytest.fixture
+def promote_constant_model(registry):
+    def promote(score: float) -> str:
+        return register(ConstantModel(score))
+
+    return promote
+
+
+@pytest.fixture
+def break_registry(registry):
+    """Promote a version 2 whose model files are gone, so loading it fails."""
+
+    def breaker() -> str:
+        version = register(ConstantModel(0.5))
+        location = mlflow.MlflowClient().get_model_version_download_uri(REGISTERED_MODEL, version)
+        model_dir = Path(location.removeprefix("file://"))
+        assert (model_dir / "MLmodel").is_file()
+        shutil.rmtree(model_dir)
+        return version
+
+    return breaker
+
+
+def metric_value(client: TestClient, name: str) -> float:
+    total = 0.0
+    for family in text_string_to_metric_families(client.get("/metrics").text):
+        for sample in family.samples:
+            if sample.name == name:
+                total += sample.value
+    return total
+
+
+def rows(database_url: str, table: str, posting_id: str) -> list:
+    engine = sa.create_engine(database_url)
+    try:
+        with engine.connect() as conn:
+            t = db.metadata.tables[table]
+            return list(conn.execute(sa.select(t).where(t.c.posting_id == posting_id)).mappings())
+    finally:
+        engine.dispose()
+
+
+# --- tests from the Task 6 brief ----------------------------------------------------------
+
+
+def test_score_valid_entry(client):
+    r = client.post("/score", json=VALID)
+    assert r.status_code == 200 and 0 <= r.json()["score"] <= 1
+
+
+def test_posting_id_generated_when_omitted(client):
+    body = {k: v for k, v in VALID.items() if k != "posting_id"}
+    assert client.post("/score", json=body).json()["posting_id"].startswith("api-")
+
+
+@pytest.mark.parametrize(
+    "payload,field",
+    [
+        (with_amount(VALID, -5), "amount"),
+        (with_amount(VALID, 0), "amount"),
+        (with_amount(VALID, 20_000_000), "amount"),
+        (with_amount(VALID, "abc"), "amount"),
+        (drop_line_field(VALID, "cd_flag"), "cd_flag"),
+        (drop_line_field(VALID, "gl_account"), "gl_account"),
+        (single_line(VALID), "lines"),
+        (only_debits(VALID), "credit"),
+        (unbalanced(VALID), "balance"),
+    ],
+)
+def test_bad_input_422(client, payload, field):  # Review Focus 2
+    r = client.post("/score", json=payload)
+    assert r.status_code == 422 and field in r.text
+
+
+def test_unknown_user_and_account_still_scored(client):  # Review Focus 1
+    assert (
+        client.post("/score", json=with_account({**VALID, "user": "Zoe"}, 9999)).status_code == 200
+    )
+
+
+def test_not_ready_without_model(client_no_model):
+    assert client_no_model.get("/health").json()["status"] == "not_ready"
+    assert client_no_model.post("/score", json=VALID).status_code == 503
+
+
+def test_hot_swap_by_timer(client_refresh_1s, promote_constant_model):  # Review Focus 3
+    promote_constant_model(score=0.99)
+    time.sleep(2.5)
+    r = client_refresh_1s.post("/score", json=VALID).json()
+    assert r["model_version"] == "2" and r["score"] == 0.99
+
+
+def test_refresh_failure_keeps_previous(client_refresh_1s, break_registry):
+    break_registry()
+    time.sleep(2.5)
+    assert client_refresh_1s.post("/score", json=VALID).json()["model_version"] == "1"
+    assert metric_value(client_refresh_1s, "api_model_refresh_failures_total") >= 1
+
+
+def test_metrics_exposed(client):
+    client.post("/score", json=VALID)
+    assert "api_requests_total" in client.get("/metrics").text
+
+
+# --- 422 contract -------------------------------------------------------------------------
+
+# (payload, code, field): one row per contract code, each written out literally.
+CONTRACT_CASES = [
+    (with_amount(VALID, -5), "amount_not_positive", "lines.0.amount"),
+    (with_amount(VALID, 0), "amount_not_positive", "lines.0.amount"),
+    (with_amount(VALID, 20_000_000), "amount_too_large", "lines.0.amount"),
+    (with_amount(VALID, "abc"), "amount_not_numeric", "lines.0.amount"),
+    (with_amount(VALID, True), "amount_not_numeric", "lines.0.amount"),
+    (with_amount(VALID, 1.234), "amount_too_precise", "lines.0.amount"),
+    (drop_line_field(VALID, "cd_flag"), "line_field_missing", "lines.0.cd_flag"),
+    (drop_line_field(VALID, "gl_account"), "line_field_missing", "lines.0.gl_account"),
+    (drop_line_field(VALID, "amount"), "line_field_missing", "lines.0.amount"),
+    (drop_line_field(VALID, "tax_rate"), "line_field_missing", "lines.0.tax_rate"),
+    (single_line(VALID), "too_few_lines", "lines"),
+    (with_fields(VALID, lines=[]), "too_few_lines", "lines"),
+    (only_debits(VALID), "entry_one_sided", "lines"),
+    (unbalanced(VALID), "entry_unbalanced", "lines"),
+    (with_account(VALID, 10**12), "field_invalid", "lines.0.gl_account"),
+    (with_account(VALID, "abc"), "field_invalid", "lines.0.gl_account"),
+    (with_account(VALID, True), "field_invalid", "lines.0.gl_account"),
+    (with_fields(VALID, posting_date="2024-02-30"), "field_invalid", "posting_date"),
+    (with_fields(VALID, entered_date="2024-03-05T10:00:00+01:00"), "field_invalid", "entered_date"),
+    (with_fields(VALID, posting_id="  "), "field_invalid", "posting_id"),
+    # Task 1b serving rules (validate_ledger, mode="serving"), mapped at the API's site:
+    (
+        with_fields(VALID, posting_date="2026-03-05", document_date="2026-03-05"),
+        "field_invalid",
+        "posting_date",
+    ),
+]
+
+
+@pytest.mark.parametrize(("payload", "code", "field"), CONTRACT_CASES)
+def test_422_body_follows_the_contract(client, payload, code, field):
+    r = client.post("/score", json=payload)
+    assert r.status_code == 422
+    errors = r.json()["errors"]
+    assert set(r.json()) == {"errors"}
+    assert all(set(e) == {"code", "field", "message"} for e in errors)
+    assert all(e["message"] for e in errors)
+    assert {"code": code, "field": field} in [
+        {"code": e["code"], "field": e["field"]} for e in errors
+    ]
+
+
+def test_api_error_codes_equal_the_frontend_contract():
+    assert API_ERROR_CODES == ERROR_CODES
+    assert {code for _, code, _ in CONTRACT_CASES} == set(ERROR_CODES)
+
+
+def test_one_cent_difference_is_balanced(client):
+    payload = with_amount(VALID, 100.0)
+    payload["lines"][1]["amount"] = 100.01
+    assert client.post("/score", json=payload).status_code == 200
+
+
+def test_validation_does_not_depend_on_a_model(client_no_model):
+    assert client_no_model.post("/score", json=single_line(VALID)).status_code == 422
+
+
+# --- storage ------------------------------------------------------------------------------
+
+
+def test_entry_and_prediction_are_stored(client, database_url):
+    body = client.post("/score", json=VALID).json()
+    (entry,) = rows(database_url, "scored_entries", "t-1")
+    (prediction,) = rows(database_url, "predictions", "t-1")
+    assert prediction["model_version"] == body["model_version"] == "1"
+    assert prediction["score"] == body["score"]
+    assert prediction["latency_ms"] >= 0
+    header_fields = set(entry["header"])
+    line_fields = set().union(*(set(line) for line in entry["lines"]))
+    assert header_fields | line_fields == set(TRAINING_COLUMNS)
+    assert not header_fields & line_fields
+    assert entry["header"]["entered_date"] == "2024-03-05T10:00:00"
+    assert [line["amount"] for line in entry["lines"]] == [100.0, 100.0]
+
+
+def test_rescoring_adds_a_prediction_and_keeps_the_first_entry(client, database_url):
+    client.post("/score", json=VALID)
+    client.post("/score", json=with_fields(VALID, text="changed"))
+    (entry,) = rows(database_url, "scored_entries", "t-1")
+    assert entry["header"]["text"] == "Rake"
+    assert len(rows(database_url, "predictions", "t-1")) == 2
+
+
+def test_rejected_entry_is_not_stored(client, database_url):
+    client.post("/score", json=unbalanced(VALID))
+    assert rows(database_url, "scored_entries", "t-1") == []
+    assert rows(database_url, "predictions", "t-1") == []
+
+
+# --- readiness, bands, model identity -----------------------------------------------------
+
+
+def test_health_reports_the_served_version(client):
+    assert client.get("/health").json() == {"status": "ready", "model_version": "1"}
+
+
+def test_health_without_model_has_no_version(client_no_model):
+    assert client_no_model.get("/health").json() == {"status": "not_ready", "model_version": None}
+
+
+def test_first_promotion_makes_the_api_ready(registry, rt_model, make_client):
+    client = make_client(refresh_seconds=1, wait_ready=False)
+    assert not is_ready(client)
+    register(rt_model)
+    wait_until(lambda: is_ready(client), timeout_s=10)
+    assert client.post("/score", json=VALID).json()["model_version"] == "1"
+
+
+@pytest.mark.parametrize(
+    ("score", "band"),
+    [
+        (0.0, "low"),
+        (0.2999, "low"),
+        (0.3, "review"),
+        (0.6999, "review"),
+        (0.7, "high"),
+        (1, "high"),
+    ],
+)
+def test_bands(score, band):
+    assert band_for(score) == band
+
+
+def test_score_band_matches_score(client_refresh_1s, promote_constant_model):
+    promote_constant_model(score=0.99)
+    wait_until(lambda: client_refresh_1s.get("/health").json()["model_version"] == "2", 10)
+    assert client_refresh_1s.post("/score", json=VALID).json()["band"] == "high"
+
+
+def test_scores_like_the_model_directly(client, rt_model):
+    lines = pd.DataFrame(
+        [
+            {
+                "posting_id": "t-1",
+                "posting_date": "2024-03-05",
+                "document_date": "2024-03-05",
+                "entered_date": "2024-03-05T10:00:00",
+                "user": "David",
+                "text": "Rake",
+                **line,
+            }
+            for line in VALID["lines"]
+        ]
+    )
+    expected = rt_model.predict(None, lines)["score"].iloc[0]
+    assert client.post("/score", json=VALID).json()["score"] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("digest", ["0" * 64, None], ids=["mismatch", "missing"])
+def test_version_built_from_other_code_is_refused(client_refresh_1s, digest):
+    """Serving note from Task 4b: the API runs its own jerisk, so the digests must match."""
+    register(ConstantModel(0.99), digest=digest)
+    time.sleep(2.5)
+    assert client_refresh_1s.post("/score", json=VALID).json()["model_version"] == "1"
+    assert metric_value(client_refresh_1s, "api_model_refresh_failures_total") >= 1
+
+
+def test_mismatched_first_version_stays_not_ready(registry, rt_model, make_client):
+    register(rt_model, digest="0" * 64)
+    client = make_client(refresh_seconds=1, wait_ready=False)
+    wait_until(lambda: metric_value(client, "api_model_refresh_failures_total") >= 1, 10)
+    assert client.get("/health").json()["status"] == "not_ready"
+    assert client.post("/score", json=VALID).status_code == 503
+
+
+def test_matching_digest_is_accepted(client):
+    run_id = mlflow.MlflowClient().get_model_version(REGISTERED_MODEL, "1").run_id
+    tag = mlflow.MlflowClient().get_run(run_id).data.tags["code_digest"]
+    assert tag == code_digest(PACKAGE_DIR)
+    assert client.get("/health").json()["model_version"] == "1"
+
+
+def test_request_metrics_by_endpoint_and_status(client):
+    client.post("/score", json=VALID)
+    client.post("/score", json=single_line(VALID))
+    text = client.get("/metrics").text
+    assert 'api_requests_total{endpoint="/score",status="200"}' in text
+    assert 'api_requests_total{endpoint="/score",status="422"}' in text
+    assert "api_request_latency_seconds_bucket" in text
+    assert "api_errors_total" in text
+
+
+def test_server_errors_are_counted(client, monkeypatch):
+    def fail(*args, **kwargs):
+        raise RuntimeError("database down")
+
+    monkeypatch.setattr(db, "store_scoring", fail)
+    before = metric_value(client, "api_errors_total")
+    with pytest.raises(RuntimeError):
+        client.post("/score", json=VALID)
+    assert metric_value(client, "api_errors_total") == before + 1
