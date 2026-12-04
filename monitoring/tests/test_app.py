@@ -421,6 +421,34 @@ def test_window_with_non_numeric_features_is_unavailable(engine, frames, kinds):
     assert metrics(engine, "drift")["drift_share"]["details"]["reason"] == "features_invalid"
 
 
+def test_window_row_whose_features_are_json_null_is_unavailable_after_one_run(
+    engine, frames, kinds
+):
+    """PR #20 re-review: a stored JSON ``null`` is a permanent input error, not a retry."""
+    prepare(engine, kinds, frames["reference"], frames["clean"])
+    with engine.begin() as conn:
+        conn.execute(
+            app.monitoring_window_rows.update()
+            .where(app.monitoring_window_rows.c.posting_id == "w0")
+            .values(features=sa.JSON.NULL)
+        )
+        stored = conn.execute(
+            sa.select(app.monitoring_window_rows.c.features).where(
+                app.monitoring_window_rows.c.posting_id == "w0"
+            )
+        ).scalar_one()
+    assert stored is None  # JSON null, not SQL NULL (the column is NOT NULL)
+    assert app.run_once(engine) == (1, 0, 0)
+    rows = metrics(engine, "drift")
+    assert {m: (r["value"], r["status"]) for m, r in rows.items()} == {
+        "drift_share": (None, "unavailable"),
+        "drifted_columns": (None, "unavailable"),
+    }
+    assert rows["drift_share"]["details"]["reason"] == "features_invalid"
+    assert pending_drift(engine) == []
+    assert app.run_once(engine) == (0, 0, 0)
+
+
 def test_ok_performance_pass_without_labels_is_unavailable(engine):
     with engine.begin() as conn:
         conn.execute(

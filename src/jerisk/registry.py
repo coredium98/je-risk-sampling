@@ -96,11 +96,19 @@ def parse_digit_profile(payload: dict) -> np.ndarray:
     """The nine first-digit shares of a ``digit_profile.json`` payload, layout and values
     checked: nine finite non-negative shares summing to one (``np.isclose``, as the digit
     tests require of a reference profile)."""
+    # A JSON root that is not an object (a list, null, ...) is a wrong type; load_version_bundle
+    # records TypeError and ValueError alike as the permanent bundle_invalid.
+    if not isinstance(payload, dict):
+        raise TypeError(f"digit_profile.json: expected a JSON object, got {type(payload).__name__}")
     if payload.get("digits") != DIGITS:
         raise ValueError(
             f"digit_profile.json: expected digits {DIGITS}, got {payload.get('digits')}"
         )
-    profile = np.asarray(payload.get("profile"), dtype=float)
+    try:
+        profile = np.asarray(payload.get("profile"), dtype=float)
+    except (OverflowError, TypeError, ValueError) as exc:
+        # A JSON integer beyond float range (OverflowError), or values that are not numbers.
+        raise ValueError(f"digit_profile.json: digit shares are not floats ({exc})") from exc
     if profile.shape != (9,):
         raise ValueError(f"digit_profile.json: expected 9 digit shares, got shape {profile.shape}")
     if not np.isfinite(profile).all() or (profile < 0).any() or not np.isclose(profile.sum(), 1):

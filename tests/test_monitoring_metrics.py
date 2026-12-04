@@ -914,7 +914,11 @@ def test_digit_statistic_failure_keeps_the_window(engine, stream, run_once, monk
     [
         {"profile": [0.1] * 9},  # layout: no digits key
         {"digits": list(range(1, 10)), "profile": [0.0] * 9},  # values: not a distribution
+        [],  # a JSON root that is not an object
+        # PR #24 review round 2: an integer too large for a float (OverflowError in numpy)
+        {"digits": list(range(1, 10)), "profile": [10**309] + [0] * 8},
     ],
+    ids=["missing_digits", "zero_profile", "list_root", "overflowing_integer"],
 )
 def test_malformed_bundle_is_unavailable_and_later_versions_continue(
     registry, engine, stream, model, parts, bundle, tmp_path, payload
