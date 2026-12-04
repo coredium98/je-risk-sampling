@@ -1,0 +1,120 @@
+"""alert-sink tests: the webhook receiver logs every notification it gets (proof of delivery)."""
+
+import json
+import logging
+
+import pytest
+
+from alert_sink.app import create_app
+
+# The shape of Grafana's default webhook payload (Grafana docs, "Configure the webhook notifier
+# for Alerting", section "Default JSON payload"), trimmed to the fields the sink logs.
+FIRING = {
+    "receiver": "alert-sink",
+    "status": "firing",
+    "orgId": 1,
+    "alerts": [
+        {
+            "status": "firing",
+            "labels": {"alertname": "API degraded", "severity": "warning"},
+            "annotations": {"summary": "Error rate above 5% or p95 latency above 1 s."},
+            "startsAt": "2026-12-04T10:00:00Z",
+            "endsAt": "0001-01-01T00:00:00Z",
+        }
+    ],
+    "groupKey": '{}:{alertname="API degraded"}',
+    "truncatedAlerts": 0,
+    "title": "[FIRING:1] API degraded",
+    "state": "alerting",
+    "message": "**Firing**",
+}
+
+
+@pytest.fixture
+def client():
+    return create_app().test_client()
+
+
+def notification_records(caplog):
+    return [
+        json.loads(record.getMessage())
+        for record in caplog.records
+        if record.name == "alert_sink" and "notification" in record.getMessage()
+    ]
+
+
+def test_health(client):
+    r = client.get("/health")
+    assert r.status_code == 200
+    assert r.get_json() == {"status": "ok"}
+
+
+def test_notification_is_acknowledged(client):
+    r = client.post("/alerts", json=FIRING)
+    assert r.status_code == 200
+    assert r.get_json() == {"received": 1}
+
+
+def test_notification_is_logged_as_one_json_line(client, caplog):
+    with caplog.at_level(logging.INFO, logger="alert_sink"):
+        client.post("/alerts", json=FIRING)
+    [logged] = notification_records(caplog)
+    assert logged["event"] == "notification"
+    assert logged["receiver"] == "alert-sink"
+    assert logged["status"] == "firing"
+    assert logged["title"] == "[FIRING:1] API degraded"
+    assert logged["alerts"] == [
+        {"alertname": "API degraded", "status": "firing", "startsAt": "2026-12-04T10:00:00Z"}
+    ]
+    # The full payload is kept, so the log alone proves what Grafana delivered.
+    assert logged["payload"] == FIRING
+
+
+def test_every_notification_is_logged(client, caplog):
+    resolved = {**FIRING, "status": "resolved"}
+    with caplog.at_level(logging.INFO, logger="alert_sink"):
+        client.post("/alerts", json=FIRING)
+        client.post("/alerts", json=resolved)
+    assert [n["status"] for n in notification_records(caplog)] == ["firing", "resolved"]
+
+
+def test_notification_without_alerts_is_still_logged(client, caplog):
+    with caplog.at_level(logging.INFO, logger="alert_sink"):
+        r = client.post("/alerts", json={"status": "firing"})
+    assert r.status_code == 200
+    assert r.get_json() == {"received": 0}
+    [logged] = notification_records(caplog)
+    assert logged["alerts"] == []
+    assert logged["receiver"] is None
+
+
+@pytest.mark.parametrize(
+    "body", [b"not json", b"[1, 2]", b'"text"'], ids=["undecodable", "array", "string"]
+)
+def test_body_that_is_not_a_json_object_is_rejected_and_logged(client, caplog, body):
+    with caplog.at_level(logging.INFO, logger="alert_sink"):
+        r = client.post("/alerts", data=body, content_type="application/json")
+    assert r.status_code == 400
+    assert r.get_json() == {"error": "body must be a JSON object"}
+    rejected = [
+        json.loads(record.getMessage())
+        for record in caplog.records
+        if record.name == "alert_sink" and record.levelno == logging.WARNING
+    ]
+    assert [entry["event"] for entry in rejected] == ["rejected"]
+    assert notification_records(caplog) == []
+
+
+def test_logs_go_to_stdout(capsys):
+    create_app().test_client().post("/alerts", json=FIRING)
+    out = capsys.readouterr().out
+    assert '"event": "notification"' in out
+    assert "API degraded" in out
+
+
+def test_json_is_read_whatever_the_content_type(client, caplog):
+    # Grafana's webhook lets the Content-Type header be overridden ("Extra Headers").
+    with caplog.at_level(logging.INFO, logger="alert_sink"):
+        r = client.post("/alerts", data=json.dumps(FIRING), content_type="text/plain")
+    assert r.status_code == 200
+    assert [n["status"] for n in notification_records(caplog)] == ["firing"]
