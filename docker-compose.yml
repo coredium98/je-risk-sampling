@@ -147,9 +147,51 @@ services:
       api: {condition: service_healthy}
     restart: on-failure
 
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    healthcheck:
+      <<: *health
+      test: [CMD, wget, -q, -O, /dev/null, "http://localhost:9090/-/ready"]
+
+  alert-sink:
+    build:
+      context: alert_sink
+    image: ${COMPOSE_PROJECT_NAME:-jerisk}-alert-sink:local
+    healthcheck:
+      <<: *health
+      test: [CMD, python, -c, "import urllib.request as u; u.urlopen('http://localhost:8080/health', timeout=3)"]
+
+  grafana:
+    image: grafana/grafana:13.3.1
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-jerisk-dev}
+      # Read by the PostgreSQL data source (grafana/provisioning/datasources/datasources.yml).
+      POSTGRES_USER: ${POSTGRES_USER:-jerisk}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-jerisk-dev}
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    depends_on:
+      postgres: {condition: service_healthy}
+      prometheus: {condition: service_healthy}
+      alert-sink: {condition: service_healthy}
+    healthcheck:
+      <<: *health
+      test: [CMD, wget, -q, -O, /dev/null, "http://localhost:3000/api/health"]
+
 volumes:
   postgres-data:
   mlflow-artifacts:
   prefect-data:
   dib-cache:
   simulator-control:
+  prometheus-data:
+  grafana-data:

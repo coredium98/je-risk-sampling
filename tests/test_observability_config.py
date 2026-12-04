@@ -1,0 +1,282 @@
+"""Prometheus, Grafana and alerting provisioning: parsed and checked against the API's metrics.
+
+These tests read the files as committed. They check that every query names a metric the Model
+API really exposes, that the ``API degraded`` rule encodes the plan's thresholds (error rate
+> 5% over 5 min or p95 > 1 s), and that the Compose services wire the files in read-only.
+"""
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+from fastapi.testclient import TestClient
+from prometheus_client.parser import text_string_to_metric_families
+
+from jerisk.api.main import create_app
+
+ROOT = Path(__file__).resolve().parent.parent
+PROVISIONING = ROOT / "grafana" / "provisioning"
+
+PROMETHEUS_UID = "prometheus"
+POSTGRES_UID = "jerisk-postgres"
+CONTACT_POINT = "alert-sink"
+ALERT_SINK_URL = "http://alert-sink:8080/alerts"
+
+ERROR_RATE_EXPR = "sum(rate(api_errors_total[5m])) / sum(rate(api_requests_total[5m]))"
+P95_EXPR = "histogram_quantile(0.95, sum by (le) (rate(api_request_latency_seconds_bucket[5m])))"
+
+GRAFANA_IMAGE = "grafana/grafana:13.3.1"
+PROMETHEUS_IMAGE = "prom/prometheus:v3.16.0"
+
+# Wording rule (plan Global Constraints): an alert never asserts fraud.
+FORBIDDEN_WORDS = re.compile(r"fraud", re.IGNORECASE)
+
+
+def load_yaml(path: Path):
+    return yaml.safe_load(path.read_text())
+
+
+@pytest.fixture(scope="module")
+def exposed_samples(tmp_path_factory) -> set[str]:
+    """Sample names on the API's /metrics, after one request (labelled series exist only then).
+
+    The client is used without its lifespan, so the model holder never contacts MLflow.
+    """
+    db_path = tmp_path_factory.mktemp("api") / "api.db"
+    client = TestClient(create_app(database_url=f"sqlite:///{db_path}", refresh_seconds=3600))
+    client.get("/health")
+    families = text_string_to_metric_families(client.get("/metrics").text)
+    return {sample.name for family in families for sample in family.samples}
+
+
+@pytest.fixture(scope="module")
+def dashboard() -> dict:
+    return json.loads((PROVISIONING / "dashboards" / "je-risk.json").read_text())
+
+
+@pytest.fixture(scope="module")
+def rules() -> dict:
+    groups = load_yaml(PROVISIONING / "alerting" / "alerts.yml")["groups"]
+    return {rule["title"]: rule for group in groups for rule in group["rules"]}
+
+
+@pytest.fixture(scope="module")
+def compose() -> dict:
+    return load_yaml(ROOT / "docker-compose.yml")
+
+
+def api_metric_names(expr: str) -> set[str]:
+    return set(re.findall(r"\b(api_[a-z_]+)\b", expr))
+
+
+def dashboard_targets(dashboard: dict) -> list[tuple[str, dict]]:
+    return [(panel["title"], t) for panel in dashboard["panels"] for t in panel.get("targets", [])]
+
+
+# --- Prometheus ----------------------------------------------------------------------------
+
+
+def test_prometheus_scrapes_the_api_and_itself():
+    config = load_yaml(ROOT / "prometheus" / "prometheus.yml")
+    jobs = {job["job_name"]: job for job in config["scrape_configs"]}
+    assert set(jobs) == {"api", "prometheus"}
+    assert jobs["api"]["static_configs"] == [{"targets": ["api:8000"]}]
+    # metrics_path defaults to /metrics, the path the API serves.
+    assert jobs["api"].get("metrics_path", "/metrics") == "/metrics"
+    assert jobs["prometheus"]["static_configs"] == [{"targets": ["localhost:9090"]}]
+
+
+# --- Grafana data sources and dashboard provider -----------------------------------------
+
+
+def test_datasources():
+    config = load_yaml(PROVISIONING / "datasources" / "datasources.yml")
+    assert config["apiVersion"] == 1
+    sources = {source["uid"]: source for source in config["datasources"]}
+    assert set(sources) == {PROMETHEUS_UID, POSTGRES_UID}
+    prometheus = sources[PROMETHEUS_UID]
+    assert (prometheus["type"], prometheus["url"]) == ("prometheus", "http://prometheus:9090")
+    assert prometheus["isDefault"] is True
+    postgres = sources[POSTGRES_UID]
+    assert (postgres["type"], postgres["url"]) == ("grafana-postgresql-datasource", "postgres:5432")
+    assert postgres["jsonData"]["database"] == "jerisk"
+    # Credentials come from the environment (dev defaults in docker-compose.yml), never literals.
+    assert postgres["user"] == "$POSTGRES_USER"
+    assert postgres["secureJsonData"]["password"] == "$POSTGRES_PASSWORD"
+
+
+def test_dashboard_provider_points_at_the_mounted_directory():
+    config = load_yaml(PROVISIONING / "dashboards" / "dashboards.yml")
+    [provider] = config["providers"]
+    assert provider["type"] == "file"
+    assert provider["options"]["path"] == "/etc/grafana/provisioning/dashboards"
+
+
+# --- Dashboard -----------------------------------------------------------------------------
+
+
+def test_dashboard_identity(dashboard):
+    assert dashboard["uid"] == "je-risk"
+    assert dashboard["title"] == "JE risk sampling"
+
+
+def test_dashboard_has_the_prometheus_panels(dashboard):
+    titles = {panel["title"] for panel in dashboard["panels"]}
+    assert {
+        "Request rate",
+        "Latency p50 / p95",
+        "Error rate",
+        "Model refresh failures",
+    } <= titles
+
+
+def test_dashboard_queries_reference_metrics_the_api_exposes(dashboard, exposed_samples):
+    targets = dashboard_targets(dashboard)
+    assert targets
+    for title, target in targets:
+        assert target["datasource"] == {"type": "prometheus", "uid": PROMETHEUS_UID}, title
+        names = api_metric_names(target["expr"])
+        assert names, f"{title}: query names no api_ metric"
+        assert names <= exposed_samples, f"{title}: {names - exposed_samples} not exposed"
+
+
+def test_dashboard_latency_panel_shows_p50_and_p95(dashboard):
+    [panel] = [p for p in dashboard["panels"] if p["title"] == "Latency p50 / p95"]
+    quantiles = sorted(
+        re.match(r"histogram_quantile\((0\.\d+),", t["expr"]).group(1) for t in panel["targets"]
+    )
+    assert quantiles == ["0.50", "0.95"]
+    assert all("api_request_latency_seconds_bucket" in t["expr"] for t in panel["targets"])
+
+
+def test_dashboard_error_rate_matches_the_alert(dashboard, rules):
+    [panel] = [p for p in dashboard["panels"] if p["title"] == "Error rate"]
+    [target] = panel["targets"]
+    alert_a = next(q for q in rules["API degraded"]["data"] if q["refId"] == "A")
+    assert target["expr"] == alert_a["model"]["expr"]
+
+
+def test_dashboard_panel_ids_are_unique(dashboard):
+    ids = [panel["id"] for panel in dashboard["panels"]]
+    assert len(ids) == len(set(ids))
+
+
+# --- Alerting ------------------------------------------------------------------------------
+
+
+def test_api_degraded_rule(rules, exposed_samples):
+    rule = rules["API degraded"]
+    queries = {query["refId"]: query for query in rule["data"]}
+    assert set(queries) == {"A", "B", "C"}
+    assert rule["condition"] == "C"
+
+    error_rate, p95, condition = queries["A"], queries["B"], queries["C"]
+    for query, expr in ((error_rate, ERROR_RATE_EXPR), (p95, P95_EXPR)):
+        assert query["datasourceUid"] == PROMETHEUS_UID
+        assert query["model"]["expr"] == expr
+        assert query["model"]["instant"] is True
+        assert api_metric_names(expr) <= exposed_samples
+    # Error rate above 5% over 5 min, or p95 latency above 1 s.
+    assert condition["datasourceUid"] == "__expr__"
+    assert condition["model"]["type"] == "math"
+    assert condition["model"]["expression"] == "$A > 0.05 || $B > 1"
+
+
+def test_rule_labels_route_to_the_sink(rules):
+    rule = rules["API degraded"]
+    assert rule["labels"] == {"severity": "warning"}
+    assert rule["dashboardUid"] == "je-risk"
+
+
+def test_only_part_one_alerts_are_provisioned(rules):
+    # Part 2 (after the monitoring tables merge) adds "Possible manipulation — investigate" and
+    # "Retraining triggered".
+    assert set(rules) == {"API degraded"}
+
+
+def test_contact_point_is_the_alert_sink_webhook():
+    config = load_yaml(PROVISIONING / "alerting" / "contact-points.yml")
+    [contact_point] = config["contactPoints"]
+    assert contact_point["name"] == CONTACT_POINT
+    [receiver] = contact_point["receivers"]
+    assert receiver["type"] == "webhook"
+    assert receiver["settings"]["url"] == ALERT_SINK_URL
+    assert receiver["settings"]["httpMethod"] == "POST"
+
+
+def test_notification_policy_routes_everything_to_the_sink():
+    config = load_yaml(PROVISIONING / "alerting" / "notification-policies.yml")
+    [policy] = config["policies"]
+    assert policy["receiver"] == CONTACT_POINT
+    assert "routes" not in policy
+
+
+def test_alerting_and_dashboard_wording_never_asserts_fraud():
+    for path in [
+        *sorted((PROVISIONING / "alerting").glob("*.yml")),
+        PROVISIONING / "dashboards" / "je-risk.json",
+    ]:
+        assert not FORBIDDEN_WORDS.search(path.read_text()), path
+
+
+def test_every_provisioning_file_declares_api_version_1():
+    for path in sorted(PROVISIONING.glob("*/*.yml")):
+        assert load_yaml(path)["apiVersion"] == 1, path
+
+
+# --- Compose -------------------------------------------------------------------------------
+
+
+def test_compose_images_are_pinned(compose):
+    services = compose["services"]
+    assert services["grafana"]["image"] == GRAFANA_IMAGE
+    assert services["prometheus"]["image"] == PROMETHEUS_IMAGE
+    assert services["alert-sink"]["build"] == {"context": "alert_sink"}
+
+
+@pytest.mark.parametrize(
+    ("service", "port"),
+    [
+        ("prometheus", "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"),
+        ("grafana", "127.0.0.1:${GRAFANA_PORT:-3000}:3000"),
+    ],
+)
+def test_compose_ports_are_loopback_with_defaults(compose, service, port):
+    assert compose["services"][service]["ports"] == [port]
+
+
+def test_alert_sink_has_no_host_port(compose):
+    assert "ports" not in compose["services"]["alert-sink"]
+
+
+@pytest.mark.parametrize("service", ["prometheus", "grafana", "alert-sink"])
+def test_compose_services_have_healthchecks(compose, service):
+    assert compose["services"][service]["healthcheck"]["test"]
+
+
+def test_compose_mounts_configuration_read_only(compose):
+    services = compose["services"]
+    assert (
+        "./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"
+        in (services["prometheus"]["volumes"])
+    )
+    assert "./grafana/provisioning:/etc/grafana/provisioning:ro" in services["grafana"]["volumes"]
+
+
+def test_compose_grafana_variables_have_dev_defaults(compose):
+    environment = compose["services"]["grafana"]["environment"]
+    for value in environment.values():
+        for variable in re.findall(r"\$\{([^}]*)\}", str(value)):
+            assert ":-" in variable, variable
+
+
+def test_cd_publishes_the_alert_sink_image():
+    workflow = load_yaml(ROOT / ".github" / "workflows" / "cd.yml")
+    matrix = workflow["jobs"]["publish"]["strategy"]["matrix"]["include"]
+    assert {
+        "name": "alert-sink",
+        "context": "alert_sink",
+        "dockerfile": "alert_sink/Dockerfile",
+    } in (matrix)

@@ -37,6 +37,9 @@ dev = [
     # starlette 1.10's TestClient (FastAPI tests) warns when it falls back to httpx.
     "httpx2==2.16.2",
     "ruff==0.17.6",
+    # Task 10 tests parse the Prometheus, Grafana and Compose YAML; the version the resolver
+    # already chose for mlflow, optuna and prefect.
+    "pyyaml==6.0.4",
 ]
 
 [tool.setuptools.packages.find]

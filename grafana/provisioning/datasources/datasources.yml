@@ -1,0 +1,30 @@
+# Grafana data sources (Grafana v13.3 "Provision Grafana" > Data sources; PostgreSQL and
+# Prometheus data source pages > "Provision the data source").
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      httpMethod: POST
+      prometheusType: Prometheus
+      timeInterval: 15s
+
+  # The jerisk database (monitoring tables). Credentials are the Compose dev defaults, passed in
+  # through the grafana service's environment.
+  - name: jerisk PostgreSQL
+    uid: jerisk-postgres
+    type: grafana-postgresql-datasource
+    url: postgres:5432
+    user: $POSTGRES_USER
+    editable: false
+    secureJsonData:
+      password: $POSTGRES_PASSWORD
+    jsonData:
+      database: jerisk
+      sslmode: disable
