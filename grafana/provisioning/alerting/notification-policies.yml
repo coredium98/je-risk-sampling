@@ -1,0 +1,11 @@
+# Notification policy tree (Grafana v13.3 "Use configuration files to provision alerting
+# resources" > Import notification policies). Every alert goes to alert-sink.
+apiVersion: 1
+
+policies:
+  - orgId: 1
+    receiver: alert-sink
+    group_by: ['grafana_folder', 'alertname']
+    group_wait: 30s
+    group_interval: 5m
+    repeat_interval: 4h

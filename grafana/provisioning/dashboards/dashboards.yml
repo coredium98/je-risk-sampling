@@ -1,0 +1,14 @@
+# Dashboard provider (Grafana v13.3 "Provision Grafana" > Dashboards). The dashboard JSON files
+# live next to this file.
+apiVersion: 1
+
+providers:
+  - name: je-risk
+    orgId: 1
+    folder: ''
+    type: file
+    disableDeletion: true
+    updateIntervalSeconds: 30
+    allowUiUpdates: false
+    options:
+      path: /etc/grafana/provisioning/dashboards

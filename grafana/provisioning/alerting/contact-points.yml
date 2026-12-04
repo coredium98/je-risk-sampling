@@ -1,0 +1,14 @@
+# Contact point (Grafana v13.3 "Use configuration files to provision alerting resources" >
+# Import contact points, Webhook settings). alert-sink logs every notification it receives.
+apiVersion: 1
+
+contactPoints:
+  - orgId: 1
+    name: alert-sink
+    receivers:
+      - uid: alert-sink-webhook
+        type: webhook
+        disableResolveMessage: false
+        settings:
+          url: http://alert-sink:8080/alerts
+          httpMethod: POST

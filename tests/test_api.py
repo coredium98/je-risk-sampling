@@ -820,6 +820,51 @@ def test_account_strings_are_ascii_digits_only(client, value):
     ]
 
 
+# --- /score outcome counter: series exist before the first request (PR #23 review, finding 1) --
+
+SCORE_OUTCOME = "api_score_outcomes_total"
+
+
+def score_samples(client: TestClient) -> dict[tuple[str, tuple], float]:
+    samples = {}
+    for family in text_string_to_metric_families(client.get("/metrics").text):
+        for sample in family.samples:
+            samples[(sample.name, tuple(sorted(sample.labels.items())))] = sample.value
+    return samples
+
+
+def test_score_telemetry_exists_before_any_score_request(tmp_path):
+    # No lifespan: the model holder never contacts MLflow; no /score request is made.
+    app = create_app(database_url=f"sqlite:///{tmp_path / 'api.db'}", refresh_seconds=3600)
+    samples = score_samples(TestClient(app))
+    # Both outcome children at 0, so a first burst of errors is an increase Prometheus can see.
+    assert samples[(SCORE_OUTCOME, (("outcome", "success"),))] == 0
+    assert samples[(SCORE_OUTCOME, (("outcome", "error"),))] == 0
+    # The /score latency histogram child exists too (count 0, every bucket 0).
+    count = ("api_request_latency_seconds_count", (("endpoint", "/score"),))
+    assert samples[count] == 0
+
+
+def test_score_outcomes_count_server_errors_apart(client, monkeypatch):
+    before = score_samples(client)
+    success = (SCORE_OUTCOME, (("outcome", "success"),))
+    error = (SCORE_OUTCOME, (("outcome", "error"),))
+    assert client.post("/score", json=VALID).status_code == 200
+    assert client.post("/score", json=single_line(VALID)).status_code == 422
+    client.get("/health")  # not /score: not an outcome
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("database down")
+
+    monkeypatch.setattr(db, "store_scoring", fail)
+    with pytest.raises(RuntimeError):
+        client.post("/score", json=VALID)
+    after = score_samples(client)
+    # error = a 5xx response; every other /score response (422 included) is not an error.
+    assert after[success] == before[success] + 2
+    assert after[error] == before[error] + 1
+
+
 def test_feedback_history_and_latest_decision_rate(client, database_url):
     query = sa.text((Path(__file__).resolve().parents[1] / "db/disagreement_rate.sql").read_text())
     engine = sa.create_engine(database_url)
