@@ -120,7 +120,12 @@ The simulator replays the 2024 ledger once in posting-date order. At the default
 rate it sends two entries per second. Only scoring fields reach the API. After a
 successful score, the simulator records the audit outcome in `ground_truth`.
 Consumers must select rows with `released_at <= now()`; the default delay is
-180 seconds from submission. Replaying an ID preserves its first release time.
+180 seconds from submission. On restart, replay skips every posting ID already present in ground truth.
+Transport failures and server errors retry with exponential backoff for up to
+five minutes per entry; restart replay after a longer outage. Client errors are
+counted and logged with the posting ID and response, and replay continues.
+If the API stored a prediction but its response was lost, retrying can add a
+second prediction for that ID.
 
 Drift is off by default. When enabled, synthetic entries make up approximately
 30% of the scheduled population. The fixed seed keeps injected IDs and contents

@@ -128,7 +128,7 @@ def test_drift_control_reads_each_minute(tmp_path, monkeypatch):
     assert not toggle.read()
 
 
-def test_replay_order_fields_outcomes_and_rejection(years, monkeypatch, tmp_path):
+def test_replay_order_fields_outcomes_and_rejection(years, monkeypatch, tmp_path, caplog):
     stream = years[1]
     stream = stream[stream.posting_id.isin(stream.posting_id.unique()[:12])]
     sent = []
@@ -144,8 +144,10 @@ def test_replay_order_fields_outcomes_and_rejection(years, monkeypatch, tmp_path
             for line in payload["lines"]
         )
         sent.append(payload)
-        if len(sent) == 12:
-            return httpx.Response(409)
+        if len(sent) == 1:
+            return httpx.Response(503)
+        if len(sent) == 3:
+            return httpx.Response(409, text="posting_id_conflict")
         return httpx.Response(200, json={"posting_id": payload["posting_id"]})
 
     mock_client(monkeypatch, api)
@@ -156,10 +158,41 @@ def test_replay_order_fields_outcomes_and_rejection(years, monkeypatch, tmp_path
                 "CREATE TABLE ground_truth(posting_id TEXT PRIMARY KEY, label, marking, is_injected, sent_at, released_at)"
             )
         )
-    with pytest.raises(httpx.HTTPStatusError):
-        run.replay(stream, "http://api", 100000, False, engine=engine, control=tmp_path / "drift")
+    monkeypatch.setattr(run.time, "sleep", lambda seconds: None)
+
+    def replay():
+        return run.replay(
+            stream, "http://api", 100000, False, engine=engine, control=tmp_path / "drift"
+        )
+
+    assert replay() == 1
+    assert len(sent) == 13 and sent[0] == sent[1]
     dates = [p["posting_date"] for p in sent]
     assert dates == sorted(dates)
+    rejected_id = sent[2]["posting_id"]
+    assert f"Rejected {rejected_id}: HTTP 409 posting_id_conflict (rejected=1)" in caplog.text
     with engine.connect() as conn:
         rows = conn.execute(text("SELECT posting_id FROM ground_truth")).scalars().all()
-    assert set(rows) == {p["posting_id"] for p in sent[:-1]}
+    assert len(rows) == 11
+    assert set(rows) == {p["posting_id"] for p in sent} - {rejected_id}
+    assert replay() == 0
+    assert len(sent) == 14 and sent[-1]["posting_id"] == rejected_id
+    assert replay() == 0
+    assert len(sent) == 14
+
+
+@pytest.mark.parametrize("value", [b"onn", b"", b"\xff"])
+def test_invalid_drift_control_keeps_previous_setting(value, tmp_path, monkeypatch, caplog):
+    now = [0]
+    monkeypatch.setattr(run.time, "monotonic", lambda: now[0])
+    path = tmp_path / "drift"
+    path.write_text("on")
+    toggle = run.DriftToggle(False, path)
+    assert toggle.read()
+    path.write_bytes(value)
+    now[0] = 60
+    assert toggle.read()
+    assert "keeping drift=True" in caplog.text
+    path.write_text("off")
+    now[0] = 120
+    assert not toggle.read()

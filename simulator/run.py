@@ -1,5 +1,6 @@
 """Replay the unseen 2024 ledger and record delayed audit outcomes."""
 
+import logging
 import math
 import os
 import time
@@ -16,22 +17,45 @@ from jerisk.data.download import fetch_dib, load_ledger
 from jerisk.data.split import split_by_year
 from simulator.drift import inject_manipulation
 
+logger = logging.getLogger(__name__)
 
-def wait_for_api(url, timeout_s=300):
+
+def _attempts(timeout_s):
     deadline = time.monotonic() + timeout_s
     backoff = 1
+    while (remaining := deadline - time.monotonic()) > 0:
+        yield remaining
+        time.sleep(max(0, min(backoff, deadline - time.monotonic())))
+        backoff = min(2 * backoff, 30)
+
+
+def wait_for_api(url, timeout_s=300):
     with httpx.Client() as client:
-        while (remaining := deadline - time.monotonic()) > 0:
+        for remaining in _attempts(timeout_s):
             try:
                 response = client.get(url.rstrip("/") + "/health", timeout=min(5, remaining))
                 body = response.json() if response.is_success else None
                 if isinstance(body, dict) and body.get("status") == "ready":
                     return
             except (httpx.TransportError, ValueError):
-                pass
-            time.sleep(max(0, min(backoff, deadline - time.monotonic())))
-            backoff = min(2 * backoff, 30)
+                continue
     raise TimeoutError("model API did not become ready")
+
+
+def _send_score(client, payload, timeout_s=300):
+    posting_id = payload["posting_id"]
+    for remaining in _attempts(timeout_s):
+        sent_at = datetime.now(UTC)
+        try:
+            response = client.post("/score", json=payload, timeout=min(30, remaining))
+        except httpx.TransportError as exc:
+            logger.warning("Retrying %s after transport error: %s", posting_id, exc)
+            continue
+        if response.is_server_error:
+            logger.warning("Retrying %s after HTTP %s", posting_id, response.status_code)
+            continue
+        return response, sent_at
+    raise TimeoutError(f"scoring retry deadline reached for {posting_id}")
 
 
 class DriftToggle:
@@ -50,10 +74,15 @@ class DriftToggle:
                 setting = self.path.read_text().strip().lower()
             except FileNotFoundError:
                 self.enabled = self.default
+            except (OSError, UnicodeError) as exc:
+                logger.warning("Cannot read %s; keeping drift=%s: %s", self.path, self.enabled, exc)
             else:
-                if setting not in {"on", "off"}:
-                    raise ValueError("drift control must contain on or off")
-                self.enabled = setting == "on"
+                if setting in {"on", "off"}:
+                    self.enabled = setting == "on"
+                else:
+                    logger.warning(
+                        "Invalid drift value %r; keeping drift=%s", setting, self.enabled
+                    )
             self.next_read = now + 60
         return self.enabled
 
@@ -112,26 +141,44 @@ def replay(
         VALUES (:posting_id, :label, :marking, :is_injected, :sent_at, :released_at)
         ON CONFLICT (posting_id) DO NOTHING
     """)
-    wait_for_api(api_url)
-    next_send = time.monotonic()
+    rejected = 0
     with ExitStack() as resources:
         client = resources.enter_context(httpx.Client(base_url=api_url, timeout=30))
         if engine is None:
             engine = create_engine(os.environ["JERISK_DATABASE_URL"])
             resources.callback(engine.dispose)
-        for _, entry in ordered.groupby("posting_id", sort=False):
+        with engine.connect() as connection:
+            recorded = set(
+                connection.execute(text("SELECT posting_id FROM ground_truth")).scalars()
+            )
+        pending = ordered[~ordered.posting_id.isin(recorded)]
+        if pending.empty:
+            return 0
+        wait_for_api(api_url)
+        next_send = time.monotonic()
+        for _, entry in pending.groupby("posting_id", sort=False):
             if not toggle.read() and entry.is_injected.iloc[0]:
                 continue
             payload = score_payload(entry)
             time.sleep(max(0, next_send - time.monotonic()))
             next_send = time.monotonic() + 1 / rate
-            sent_at = datetime.now(UTC)
-            response = client.post("/score", json=payload)
+            response, sent_at = _send_score(client, payload)
+            if response.is_client_error:
+                rejected += 1
+                logger.warning(
+                    "Rejected %s: HTTP %s %s (rejected=%d)",
+                    payload["posting_id"],
+                    response.status_code,
+                    response.text,
+                    rejected,
+                )
+                continue
             response.raise_for_status()
             if response.json()["posting_id"] != payload["posting_id"]:
                 raise ValueError("score response has a different posting_id")
             with engine.begin() as connection:
                 connection.execute(insert, ground_truth_row(entry, sent_at, delay))
+    return rejected
 
 
 def main():
