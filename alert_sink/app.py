@@ -7,8 +7,9 @@ proof of delivery. The line holds the receiver, status, title, one summary per a
 Endpoints:
 
 - ``POST /alerts``: a Grafana webhook notification (a JSON object). Answers
-  ``{"received": <number of alerts>}``; a body that is not a JSON object answers 400, a body
-  over 1 MiB answers 413 (both logged as ``rejected``, the body cut to its first 1000 characters).
+  ``{"received": <number of alerts>}``; a body that is not a JSON object (or holds a
+  non-finite number: ``NaN``, ``Infinity``, or a literal too large for a double) answers 400, a
+  body over 1 MiB answers 413 (both logged as ``rejected``, the body cut to its first 1000 characters).
 - ``GET /health``: ``{"status": "ok"}``.
 
 Run with ``gunicorn app:app`` (see ``Dockerfile``).
@@ -16,6 +17,7 @@ Run with ``gunicorn app:app`` (see ``Dockerfile``).
 
 import json
 import logging
+import math
 import sys
 
 from flask import Flask, request
@@ -36,6 +38,34 @@ def _stdout_logger() -> logging.Logger:
     handler.alert_sink_stdout = True
     logger.addHandler(handler)
     return logger
+
+
+def _refuse_constant(constant: str):
+    raise ValueError(f"non-finite number {constant}")
+
+
+def _finite_float(literal: str) -> float:
+    value = float(literal)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite number {literal[:40]}")
+    return value
+
+
+def _parse_body(raw: bytes):
+    """The body as JSON, or None when it is not JSON or holds a non-finite number.
+
+    Strict JSON has no NaN or Infinity; Python's reader accepts them (and reads ``1e999`` as
+    inf), and the record would then carry them into the log, which strict readers reject.
+    """
+    try:
+        return json.loads(raw, parse_constant=_refuse_constant, parse_float=_finite_float)
+    except ValueError:  # JSONDecodeError and UnicodeDecodeError included
+        return None
+
+
+def _record(entry: dict) -> str:
+    # allow_nan=False: a record is always strict JSON (a non-finite number raises).
+    return json.dumps(entry, allow_nan=False)
 
 
 def _alert_summary(alert) -> dict:
@@ -60,7 +90,7 @@ def create_app() -> Flask:
         # The body is not read in full; only its first characters are logged.
         head = request.environ["wsgi.input"].read(LOGGED_BODY_CHARS)
         logger.warning(
-            json.dumps(
+            _record(
                 {
                     "event": "rejected",
                     "reason": "body larger than 1 MiB",
@@ -73,10 +103,11 @@ def create_app() -> Flask:
 
     @app.post("/alerts")
     def alerts():
-        payload = request.get_json(force=True, silent=True)
+        # Read whatever the Content-Type (Grafana's webhook lets it be overridden).
+        payload = _parse_body(request.get_data())
         if not isinstance(payload, dict):
             logger.warning(
-                json.dumps(
+                _record(
                     {
                         "event": "rejected",
                         "reason": "body is not a JSON object",
@@ -88,7 +119,7 @@ def create_app() -> Flask:
         received = payload.get("alerts")
         received = received if isinstance(received, list) else []
         logger.info(
-            json.dumps(
+            _record(
                 {
                     "event": "notification",
                     "receiver": payload.get("receiver"),

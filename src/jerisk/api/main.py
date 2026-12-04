@@ -70,6 +70,7 @@ from jerisk.data.schema import DataValidationError, validate_ledger
 from jerisk.sampling import working_paper
 
 DEFAULT_REFRESH_SECONDS = 60
+SCORE_PATH = "/score"
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +196,19 @@ def create_app(
         "api_request_latency_seconds", "Request latency.", ["endpoint"], registry=registry
     )
     errors_total = Counter("api_errors", "Responses with status >= 500.", registry=registry)
+    # /score outcomes for the "API degraded" alert: error = a 5xx response, success = any other
+    # response. Both children, and the /score latency child, are created here at 0, before any
+    # traffic: Prometheus then sees a first burst of errors as an increase from 0, and an idle
+    # API exports its /score series (missing series mean missing telemetry, not idleness).
+    score_outcomes = Counter(
+        "api_score_outcomes",
+        "/score responses by outcome: error (status >= 500) or success.",
+        ["outcome"],
+        registry=registry,
+    )
+    for outcome in ("success", "error"):
+        score_outcomes.labels(outcome=outcome)
+    latency.labels(endpoint=SCORE_PATH)
     holder = holder or ModelHolder(refresh_seconds, registry=registry)
     engine = db.create_engine(database_url)
 
@@ -223,6 +237,8 @@ def create_app(
             latency.labels(endpoint=endpoint).observe(time.perf_counter() - start)
             if status >= 500:
                 errors_total.inc()
+            if endpoint == SCORE_PATH:
+                score_outcomes.labels(outcome="error" if status >= 500 else "success").inc()
 
     @app.exception_handler(db.PostingIdConflict)
     async def on_posting_id_conflict(request: Request, exc: db.PostingIdConflict):
@@ -263,7 +279,7 @@ def create_app(
     # The body is read raw and validated by ``parse_entry`` (exact decimals, contract errors for
     # undecodable bodies) rather than by FastAPI's float-based JSON parsing.
     @app.post(
-        "/score",
+        SCORE_PATH,
         response_model=ScoreOut,
         openapi_extra={
             "requestBody": {

@@ -160,7 +160,7 @@
       "id": 3,
       "type": "timeseries",
       "title": "Error rate",
-      "description": "Share of responses with status 5xx over the last 5 minutes, by endpoint. The red line is the 5% threshold of the API degraded alert, which watches /score.",
+      "description": "Share of /score responses with status 5xx over the last 5 minutes: the query of the API degraded alert. 0 when idle; no line when the API exports no /score telemetry. The red line is the alert's 5% threshold.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -213,8 +213,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "(sum by (endpoint) (rate(api_requests_total{status=~\"5..\"}[5m])) or sum by (endpoint) (rate(api_requests_total[5m])) * 0) / (sum by (endpoint) (rate(api_requests_total[5m])) > 0)",
-          "legendFormat": "{{endpoint}}",
+          "expr": "sum(increase(api_score_outcomes_total{outcome=\"error\"}[5m])) / clamp_min(sum(increase(api_score_outcomes_total[5m])), 1)",
+          "legendFormat": "/score",
           "range": true,
           "editorMode": "code"
         }

@@ -1,0 +1,227 @@
+# promtool rule tests for the Grafana API alert queries (mirrored in rules.yml).
+# Run: promtool test rules prometheus/tests/api-alerts.test.yml (the ci workflow runs the pinned
+# prom/prometheus image's promtool). Series use the scrape interval, 15s.
+rule_files:
+  - rules.yml
+
+evaluation_interval: 15s
+
+tests:
+  # First burst: 200s established, the error child exported at 0 since startup (as the API
+  # does), then 5 errors between the scrapes at 300s and 315s. The burst is an increase from 0,
+  # so the share is above 5% at once (5 / 45 here).
+  - name: first burst of server errors
+    interval: 15s
+    input_series:
+      - series: 'up{job="api",instance="api:8000"}'
+        values: '1x40'
+      - series: 'api_score_outcomes_total{job="api",instance="api:8000",outcome="success"}'
+        values: '0+2x40'
+      - series: 'api_score_outcomes_total{job="api",instance="api:8000",outcome="error"}'
+        values: '0x20 5x20'
+      - series: 'api_request_latency_seconds_bucket{job="api",instance="api:8000",endpoint="/score",le="0.5"}'
+        values: '0+2x40'
+      - series: 'api_request_latency_seconds_bucket{job="api",instance="api:8000",endpoint="/score",le="+Inf"}'
+        values: '0+2x40'
+      - series: 'api_request_latency_seconds_count{job="api",instance="api:8000",endpoint="/score"}'
+        values: '0+2x40'
+    promql_expr_test:
+      - expr: 'jrs:score_error_share:5m'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'jrs:score_error_share:5m'
+            value: 0
+      - expr: 'jrs:score_error_share:5m > 0.05'
+        eval_time: 5m15s
+        exp_samples:
+          - labels: 'jrs:score_error_share:5m'
+            value: 0.1111111111111111
+      - expr: 'jrs:api_telemetry_missing'
+        eval_time: 6m
+        exp_samples: []
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: APIDegraded
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: APIDegraded
+        exp_alerts:
+          - exp_labels: {}
+
+  # Idle with the series present: traffic until 5m, then none for 15 minutes. Both degraded
+  # queries answer 0 (not no data, not NaN), and nothing fires.
+  - name: idle API with its series
+    interval: 15s
+    input_series:
+      - series: 'up{job="api",instance="api:8000"}'
+        values: '1x80'
+      - series: 'api_score_outcomes_total{job="api",instance="api:8000",outcome="success"}'
+        values: '0+2x20 40x60'
+      - series: 'api_score_outcomes_total{job="api",instance="api:8000",outcome="error"}'
+        values: '0x80'
+      - series: 'api_request_latency_seconds_bucket{job="api",instance="api:8000",endpoint="/score",le="0.5"}'
+        values: '0+2x20 40x60'
+      - series: 'api_request_latency_seconds_bucket{job="api",instance="api:8000",endpoint="/score",le="+Inf"}'
+        values: '0+2x20 40x60'
+      - series: 'api_request_latency_seconds_count{job="api",instance="api:8000",endpoint="/score"}'
+        values: '0+2x20 40x60'
+    promql_expr_test:
+      - expr: 'jrs:score_error_share:5m'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'jrs:score_error_share:5m'
+            value: 0
+      - expr: 'jrs:score_latency_p95:5m'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'jrs:score_latency_p95:5m'
+            value: 0
+      - expr: 'jrs:api_down'
+        eval_time: 20m
+        exp_samples:
+          - labels: 'jrs:api_down{job="api",instance="api:8000"}'
+            value: 0
+      - expr: 'jrs:api_telemetry_missing'
+        eval_time: 20m
+        exp_samples: []
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: APIDegraded
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: APIDown
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: APITelemetryMissing
+        exp_alerts: []
+
+  # The API is scraped but exports no /score series: the degraded queries answer nothing (no
+  # value is made up), and the missing telemetry is its own alert.
+  - name: API up without its score series
+    interval: 15s
+    input_series:
+      - series: 'up{job="api",instance="api:8000"}'
+        values: '1x40'
+    promql_expr_test:
+      - expr: 'jrs:score_error_share:5m'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'jrs:score_latency_p95:5m'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'jrs:api_telemetry_missing'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'jrs:api_telemetry_missing'
+            value: 1
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: APITelemetryMissing
+        exp_alerts:
+          - exp_labels: {}
+      - eval_time: 5m
+        alertname: APIDegraded
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: APIDown
+        exp_alerts: []
+
+  # No "api" target at all: telemetry missing, not an outage.
+  - name: no api target
+    interval: 15s
+    input_series:
+      - series: 'up{job="prometheus",instance="localhost:9090"}'
+        values: '1x40'
+    promql_expr_test:
+      - expr: 'jrs:api_telemetry_missing'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'jrs:api_telemetry_missing'
+            value: 1
+      - expr: 'jrs:api_down'
+        eval_time: 5m
+        exp_samples: []
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: APITelemetryMissing
+        exp_alerts:
+          - exp_labels: {}
+
+  # First start: the target exists but the API has never been up (training runs first). API
+  # down answers no data (Grafana's KeepLast then keeps the rule normal), and the target being
+  # down is not missing telemetry.
+  - name: API never up
+    interval: 15s
+    input_series:
+      - series: 'up{job="api",instance="api:8000"}'
+        values: '0x200'
+    promql_expr_test:
+      - expr: 'jrs:api_down'
+        eval_time: 50m
+        exp_samples: []
+      - expr: 'jrs:api_telemetry_missing'
+        eval_time: 50m
+        exp_samples: []
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: APIDown
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: APITelemetryMissing
+        exp_alerts: []
+
+  # Up for a minute, then down for 25 hours. Down within the day after the last success; no
+  # data after it, which Grafana's noDataState KeepLast turns into "still firing" (Grafana-side:
+  # not expressible in promtool).
+  - name: API up then down for 25 hours
+    interval: 1m
+    input_series:
+      - series: 'up{job="api",instance="api:8000"}'
+        values: '1x1 0x1500'
+    promql_expr_test:
+      - expr: 'jrs:api_down'
+        eval_time: 1h
+        exp_samples:
+          - labels: 'jrs:api_down{job="api",instance="api:8000"}'
+            value: 1
+      - expr: 'jrs:api_down'
+        eval_time: 25h
+        exp_samples: []
+      - expr: 'jrs:api_telemetry_missing'
+        eval_time: 25h
+        exp_samples: []
+    alert_rule_test:
+      - eval_time: 1h
+        alertname: APIDown
+        exp_alerts:
+          - exp_labels:
+              job: api
+              instance: api:8000
+
+  # Down, then back up: the down query answers 0 again on the first successful scrape.
+  - name: API down then up
+    interval: 15s
+    input_series:
+      - series: 'up{job="api",instance="api:8000"}'
+        values: '1x10 0x10 1x10'
+    promql_expr_test:
+      - expr: 'jrs:api_down'
+        eval_time: 4m
+        exp_samples:
+          - labels: 'jrs:api_down{job="api",instance="api:8000"}'
+            value: 1
+      - expr: 'jrs:api_down'
+        eval_time: 7m
+        exp_samples:
+          - labels: 'jrs:api_down{job="api",instance="api:8000"}'
+            value: 0
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: APIDown
+        exp_alerts:
+          - exp_labels:
+              job: api
+              instance: api:8000
+      - eval_time: 7m
+        alertname: APIDown
+        exp_alerts: []

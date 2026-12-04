@@ -154,3 +154,53 @@ def test_body_of_exactly_1_mib_is_accepted(client, caplog):
     assert r.status_code == 200
     [logged] = notification_records(caplog)
     assert logged["status"] == "firing"
+
+
+# --- Non-finite numbers (PR #23 review, finding 5) ------------------------------------------
+
+
+def strict_json(text: str):
+    """json.loads that refuses NaN and +/-Infinity, as a strict JSON log reader does."""
+
+    def refuse(constant):
+        raise ValueError(f"non-finite number {constant}")
+
+    return json.loads(text, parse_constant=refuse)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"value": NaN}',
+        b'{"value": Infinity}',
+        b'{"value": -Infinity}',
+        b'{"alerts": [{"values": {"A": NaN}}]}',
+        # Valid JSON grammar, but no finite double: Python would read it as inf.
+        b'{"value": 1e999}',
+        b'{"value": -1e999}',
+    ],
+    ids=["nan", "infinity", "minus-infinity", "nested-nan", "overflow", "minus-overflow"],
+)
+def test_non_finite_numbers_are_rejected(client, caplog, body):
+    with caplog.at_level(logging.INFO, logger="alert_sink"):
+        r = client.post("/alerts", data=body, content_type="application/json")
+    assert r.status_code == 400
+    assert r.get_json() == {"error": "body must be a JSON object"}
+    assert notification_records(caplog) == []
+    [rejected] = [
+        strict_json(record.getMessage())
+        for record in caplog.records
+        if record.name == "alert_sink" and record.levelno == logging.WARNING
+    ]
+    assert rejected["event"] == "rejected"
+
+
+def test_every_logged_record_is_strict_json(client, caplog):
+    payload = {**FIRING, "values": {"A": 0.07, "B": 1e308}}
+    with caplog.at_level(logging.INFO, logger="alert_sink"):
+        client.post("/alerts", json=payload)
+        client.post("/alerts", data=b'{"value": NaN}', content_type="application/json")
+    records = [r.getMessage() for r in caplog.records if r.name == "alert_sink"]
+    assert len(records) == 2
+    for record in records:
+        strict_json(record)
