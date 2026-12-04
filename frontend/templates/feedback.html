@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block title %}Score feedback{% endblock %}
+{% block content %}
+{% if saved %}
+  <p role="status">Feedback recorded for {{ posting_id | visible }} ({{ decision }}).</p>
+{% else %}
+  {% for message in messages %}<p class="error" role="alert">{{ message }}</p>{% endfor %}
+  {% include "feedback_form.html" %}
+{% endif %}
+{% endblock %}

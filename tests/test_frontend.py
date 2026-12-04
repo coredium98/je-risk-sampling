@@ -614,3 +614,62 @@ def test_visible_text_filter_keeps_autoescape():
     }
     html = client(sample_api(200, paper)).post("/sample", data=SAMPLE_FORM).text
     assert "&lt;b&gt;x&lt;/b&gt;" in html and "<b>x</b>" not in html
+
+
+@pytest.mark.parametrize("decision", ["accept", "overrule"])
+def test_feedback_form_uses_returned_id_and_posts_reason(decision):
+    def handler(r):
+        if r.url.path == "/health":
+            return ready_health()
+        if r.url.path == "/score":
+            return httpx.Response(
+                200,
+                json={
+                    "posting_id": "api-generated",
+                    "score": 0.4,
+                    "band": "review",
+                    "model_version": "1",
+                },
+            )
+        assert r.url.path == "/feedback"
+        assert json.loads(r.content) == {
+            "posting_id": "api-generated",
+            "decision": decision,
+            "reason": "Checked invoice",
+        }
+        return httpx.Response(201)
+
+    browser = make_app(handler).test_client()
+    html = browser.post("/", data={**VALID_FORM, "posting_id": ""}).get_data(as_text=True)
+    assert 'action="/feedback"' in html and 'value="api-generated"' in html
+    assert 'value="accept"' in html and 'value="overrule"' in html
+    assert re.search(r'<textarea[^>]*name="reason"[^>]*required', html)
+    page = browser.post(
+        "/feedback",
+        data={"posting_id": "api-generated", "decision": decision, "reason": "Checked invoice"},
+    )
+    assert "Feedback recorded" in page.get_data(as_text=True)
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "field", "expected"),
+    [
+        (404, "posting_id_unknown", "posting_id", "No scored entry"),
+        (422, "field_invalid", "reason", "Please check this field"),
+    ],
+)
+def test_feedback_form_displays_contract_error(status, code, field, expected):
+    response = httpx.Response(
+        status, json={"errors": [{"code": code, "field": field, "message": "internal text"}]}
+    )
+    page = (
+        make_app(lambda r: response)
+        .test_client()
+        .post(
+            "/feedback",
+            data={"posting_id": "A", "decision": "overrule", "reason": "reason to retain"},
+        )
+    )
+    html = page.get_data(as_text=True)
+    assert expected in html and "internal text" not in html
+    assert "reason to retain" in html

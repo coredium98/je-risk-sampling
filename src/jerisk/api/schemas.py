@@ -208,6 +208,21 @@ MAX_SAMPLE_K = 2**31 - 1
 _MAX_K_DIGITS = len(str(MAX_SAMPLE_K))
 
 
+class FeedbackIn(BaseModel, extra="forbid"):
+    posting_id: str
+    decision: Literal["accept", "overrule"]
+    reason: Annotated[str, Field(min_length=1, max_length=1000)]
+
+    @field_validator("posting_id", "reason")
+    @classmethod
+    def _nonblank_database_text(cls, value: str, info: ValidationInfo) -> str:
+        if not value.strip() or "\x00" in value:
+            raise PydanticCustomError(
+                "field_invalid", f"{info.field_name} must be nonblank text without NUL"
+            )
+        return value
+
+
 class SampleIn(BaseModel):
     """``POST /sample``: a period of posting dates (both included) and the sample size K.
 
@@ -370,6 +385,13 @@ def _decode(raw: bytes):
         return json.loads(raw, parse_float=_exact_float, parse_int=_exact_int)
     except (ValueError, RecursionError) as exc:  # JSONDecodeError and UnicodeDecodeError
         raise EntryRejected([error("field_invalid", "body", f"body is not valid JSON: {exc}")])
+
+
+def parse_feedback(raw: bytes) -> FeedbackIn:
+    try:
+        return FeedbackIn.model_validate(_decode(raw))
+    except ValidationError as exc:
+        raise EntryRejected([pydantic_error(e) for e in exc.errors()]) from None
 
 
 def parse_sample(raw: bytes) -> SampleIn:

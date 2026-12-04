@@ -173,7 +173,15 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
             raise ServiceUnavailable
         if not isinstance(band, str) or band not in BAND_LABELS:
             raise ServiceUnavailable
-        return {"score": float(value), "band": band, "model_version": body.get("model_version")}
+        posting_id = body["posting_id"]
+        if not isinstance(posting_id, str) or not posting_id.strip():
+            raise ServiceUnavailable
+        return {
+            "posting_id": posting_id,
+            "score": float(value),
+            "band": band,
+            "model_version": body.get("model_version"),
+        }
 
     def score(payload: dict) -> tuple[dict | None, list[dict]]:
         try:
@@ -252,6 +260,30 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
         return render_template(
             "score.html", period_start=period_start, period_end=period_end, **context
         )
+
+    @app.post("/feedback")
+    def feedback():
+        payload = {
+            name: request.form.get(name, "") for name in ("posting_id", "decision", "reason")
+        }
+        messages = []
+        saved = False
+        try:
+            response = http.post("/feedback", json=payload)
+            if response.status_code == 201:
+                saved = True
+            elif response.status_code in (404, 422):
+                for item in response.json()["errors"]:
+                    code = item["code"]
+                    if code == "posting_id_unknown":
+                        messages.append("No scored entry has this posting ID.")
+                    else:
+                        messages.append(f"{item['field']}: {message_for(code)}")
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            pass
+        if not saved and not messages:
+            messages.append("Could not confirm feedback was recorded. Please check the service.")
+        return render_template("feedback.html", **payload, saved=saved, messages=messages)
 
     def build_sample(payload: dict) -> tuple[dict | None, list]:
         try:

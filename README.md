@@ -151,3 +151,20 @@ to the same file to disable injection. The simulator checks it every minute.
 Stop traffic with `docker compose stop simulator` and resume with
 `docker compose start simulator`. Use `docker compose down` to stop the stack.
 The control setting and ground truth persist in named volumes.
+
+### Review a score
+
+After scoring an entry, enter a reason (1–1,000 characters, at least one non-whitespace
+character) and choose **Accept** or **Overrule**. Each successful `POST /feedback` appends
+the decision and its reason to the entry’s review history. Feedback applies to the posting ID,
+including when that entry has been scored more than once.
+
+The **human-vs-model disagreement rate** is the fraction of reviewed entries whose latest
+decision is **Overrule**, across all stored feedback. The greatest feedback ID determines
+the latest decision for each entry. Later decisions can change the rate while preserving the
+audit trail. With no reviewed entries, the rate is undefined (SQL `NULL`).
+
+For the Grafana Stat panel, use the PostgreSQL datasource and the
+[disagreement rate query](db/disagreement_rate.sql) in Table format with the 0–1 percent unit.
+The API also exports `api_feedback_total` with the decision label `accept` or `overrule` as two cumulative
+event counts per process. Repeat decisions increment these counters.

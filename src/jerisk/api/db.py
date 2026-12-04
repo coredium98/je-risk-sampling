@@ -1,8 +1,7 @@
 """Storage of scored entries and predictions.
 
-The tables are created by ``db/init.sql`` in Compose and CI; ``metadata`` mirrors the three the
-API writes (``scored_entries``, ``predictions`` and ``working_papers``), so unit tests can create
-them on SQLite with ``create_schema``.
+The tables are created by ``db/init.sql`` in Compose and CI; ``metadata`` mirrors the tables the
+API writes so unit tests can create them on SQLite with ``create_schema``.
 
 ``scored_entries`` keeps the first raw entry stored under a ``posting_id`` (``header`` holds the
 entry-level fields, ``lines`` the line-level ones: together exactly ``TRAINING_COLUMNS``).
@@ -57,6 +56,34 @@ predictions = sa.Table(
     sa.Column("score", sa.Float, nullable=False),
     sa.Column("latency_ms", sa.Float, nullable=False),
 )
+
+overrules = sa.Table(
+    "overrules",
+    metadata,
+    sa.Column("id", sa.BigInteger().with_variant(sa.Integer, "sqlite"), primary_key=True),
+    sa.Column("posting_id", sa.Text, sa.ForeignKey("scored_entries.posting_id"), nullable=False),
+    sa.Column(
+        "decision",
+        sa.Text,
+        sa.CheckConstraint("decision IN ('accept', 'overrule')"),
+        nullable=False,
+    ),
+    sa.Column("reason", sa.Text, nullable=False),
+    sa.Column(
+        "created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+    ),
+)
+
+
+def store_feedback(engine: Engine, posting_id: str, decision: str, reason: str) -> bool:
+    """Append one decision for an existing entry, in one statement."""
+    source = sa.select(scored_entries.c.posting_id, sa.literal(decision), sa.literal(reason)).where(
+        scored_entries.c.posting_id == posting_id
+    )
+    insert = overrules.insert().from_select(["posting_id", "decision", "reason"], source)
+    with engine.begin() as conn:
+        return conn.scalar(insert.returning(overrules.c.id)) is not None
+
 
 # Build-a-sample working papers (Task 13, ``jerisk.sampling.working_paper``).
 working_papers = sa.Table(
