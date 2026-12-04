@@ -16,6 +16,11 @@ pandas 2, apart from ``jerisk``; this module never imports ``jerisk``. The flows
   half, prepared by the flows container) with the same ``DataDriftPreset`` and writes their
   0.99 quantile to ``monitoring_thresholds``, with ``q``, ``n_windows``, ``window_size``,
   ``seed`` and every window's share in ``details``. This replaces a fixed drift threshold.
+  Alert rule for consumers (Task 9b/10): a window's drift alerts when its ``drift_share`` is
+  **strictly above** its version's threshold ``value`` (both rows with status ``ok``). A drift
+  share is a multiple of 1/(number of columns), so a clean window often equals the threshold
+  exactly (4/44 on the full DIB model); ``>=`` would turn those ties into false alarms.
+  Selected by the 2026-12-04 study on the full 2024 replay (see the Task 9a report).
 
 Each row's ``status`` is the pass's status, copied: a pass that is not ``ok`` (an
 ``insufficient_data`` or ``unavailable`` window, a ``single_class`` performance pass) gets its

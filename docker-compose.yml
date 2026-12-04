@@ -48,9 +48,17 @@ services:
       - /artifacts
       - --allowed-hosts
       - mlflow:5000,localhost:*,127.0.0.1:*
+      # Memory: 2 web workers instead of the default 4 (`mlflow server --help`, mlflow 3.18.0:
+      # "-w, --workers ... (default: 4)"); the stack's few clients never need more.
+      - --workers
+      - "${MLFLOW_WORKERS:-2}"
     environment:
       PGUSER: ${POSTGRES_USER:-jerisk}
       PGPASSWORD: ${POSTGRES_PASSWORD:-jerisk-dev}
+      # No job runner and no job consumers (nine processes, ~250 MiB each): this project runs
+      # no MLflow server jobs. mlflow 3.18.0, mlflow/environment_variables.py,
+      # MLFLOW_SERVER_ENABLE_JOB_EXECUTION (default True); read in mlflow/server/__init__.py.
+      MLFLOW_SERVER_ENABLE_JOB_EXECUTION: ${MLFLOW_SERVER_ENABLE_JOB_EXECUTION:-false}
     ports:
       - "127.0.0.1:${MLFLOW_PORT:-5001}:5000"
     volumes:

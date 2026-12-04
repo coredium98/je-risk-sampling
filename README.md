@@ -80,17 +80,19 @@ Once bootstrap has exited, the model API starts and the [frontend](http://localh
 
 Open [Prefect](http://localhost:4200) and select **Deployments → training → Run** to train again. In [MLflow](http://localhost:5001), select **Model training → je-risk-sampling → Runs**. MLflow listens on port 5000 inside Compose. Its host port defaults to 5001. See [.env.example](.env.example) for port and trial-budget overrides.
 
-**Docker memory.** Give Docker at least **6 GiB** and run no other stack alongside. These
-figures come from a clean `docker compose up` on 2026-12-04 on an otherwise idle Docker
-Desktop VM (7.7 GiB), with the full DIB ledger and `docker stats` sampled every 5 s:
+**Docker memory.** Give Docker at least **4 GiB**. These figures come from a clean
+`docker compose up` on 2026-12-04, with the full DIB ledger and `docker stats` sampled every
+5 s:
 
-- the whole stack peaked at **4.7 GiB**;
-- the MLflow server held about **2.6 GiB** throughout: four uvicorn workers plus MLflow's job
-  runner and eight job consumers, about 250 MiB each;
-- `flows` peaked at **1.2 GiB** during training;
-- the monitoring run that prepared the model's 40,851-row reference table and its calibration
-  windows peaked at **0.5 GiB** (flow-run RSS);
-- the `monitoring` container peaked at **0.4 GiB** while computing the 200 calibration drift
+- the whole stack peaked at **2.9 GiB**;
+- `flows` peaked at **1.3 GiB** during training;
+- the MLflow server peaked at **0.6 GiB**. Compose starts it with 2 web workers and with
+  MLflow's job execution turned off (`MLFLOW_WORKERS`, `MLFLOW_SERVER_ENABLE_JOB_EXECUTION`).
+  With MLflow's defaults (4 workers, a job runner and 8 job consumers) it held 2.6 GiB, and
+  the stack peaked at 4.7 GiB;
+- the monitoring run that prepared the 40,851-row reference table and its calibration windows
+  peaked at **0.5 GiB** (flow-run RSS);
+- the `monitoring` container peaked at **0.5 GiB** while computing the 200 calibration drift
   shares;
 - `api` and `simulator` stayed at about 0.5 GiB each; `prefect` and `postgres` stayed under
   0.25 GiB.
@@ -194,7 +196,15 @@ same way the first-digit threshold is calibrated. It takes 200 windows of 300 la
 from the calibration half of the 2023 holdout, computes each window's drift share, and stores
 their 0.99 quantile in `monitoring_thresholds`. On the full 2023 reference (40,851 entries;
 5,064 label-0 calibration entries) this took 174 s for the first model version (2026-12-04,
-Docker Desktop on Apple silicon) and gave a threshold of 0.0909.
+Docker Desktop on Apple silicon) and gave a threshold of 0.0909. A window's drift alerts when
+its drift share is strictly above that threshold.
+
+On the full 2024 replay cut into 600-entry windows, this threshold was measured on the
+windows from late April to December. No clean window was above it, and every window with the
+simulator's 30% injection was above it. Clean windows often sit exactly at 0.0909, so the
+comparison must stay strict. With 300-entry windows (a slower simulator), 8.6% of clean
+windows were above the threshold. On the same clean 600-entry windows, the first-digit test
+failed 12.7% of the time.
 While a version's threshold is pending, windows still get their drift share, judged once the threshold exists.
 
 Follow it with `docker compose logs -f monitoring`.
