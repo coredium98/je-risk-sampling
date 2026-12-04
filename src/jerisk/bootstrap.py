@@ -14,14 +14,24 @@ from jerisk.training.flow import training_flow
 
 def main() -> None:
     client = mlflow.MlflowClient()
-    existing = _production_version(client)
-    if existing is None:
+    digest = code_digest()
+    number = _production_version(client)
+    version = client.get_model_version(REGISTERED_MODEL, number) if number is not None else None
+    if version is None:
+        reason = "training: production alias missing"
+    elif client.get_run(version.run_id).data.tags.get("code_digest") != digest:
+        reason = "retraining: production code differed"
+    else:
+        reason = None
+
+    if reason is not None:
+        print(reason, flush=True)
         run = run_deployment(f"{training_flow.name}/{DEPLOYMENT}")
         if run.state is None or not run.state.is_completed():
             raise RuntimeError(f"Training did not complete: {run.id} ({run.state})")
-    version = client.get_model_version_by_alias(REGISTERED_MODEL, PRODUCTION_ALIAS)
-    if client.get_run(version.run_id).data.tags.get("code_digest") != code_digest():
-        raise RuntimeError("Production model code differs from the bootstrap runtime")
+        version = client.get_model_version_by_alias(REGISTERED_MODEL, PRODUCTION_ALIAS)
+        if client.get_run(version.run_id).data.tags.get("code_digest") != digest:
+            raise RuntimeError("Production model code still differs after training")
 
     model = mlflow.pyfunc.load_model(f"models:/{REGISTERED_MODEL}/{version.version}")
     lines = load_ledger(Path("tests/fixtures/ledger_sample.csv"))
@@ -34,7 +44,7 @@ def main() -> None:
         or not scores["score"].between(0, 1).all()
     ):
         raise RuntimeError("Expected one finite score in [0, 1] for each of three fixture entries")
-    status = "promoted" if existing is None else "already in production"
+    status = "promoted" if reason is not None else "already in production"
     print(f"{REGISTERED_MODEL} v{version.version} {status}; smoke score ok", flush=True)
 
 

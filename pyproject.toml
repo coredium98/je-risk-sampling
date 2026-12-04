@@ -23,6 +23,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+postgres = ["psycopg2-binary==2.9.12"]
 dev = [
     "pytest==9.2.0",
     "flask==3.1.3",
