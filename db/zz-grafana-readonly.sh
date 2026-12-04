@@ -26,7 +26,7 @@ GRANT SELECT ON ALL TABLES IN SCHEMA public TO :"ro_user";
 ALTER DEFAULT PRIVILEGES FOR ROLE :"owner" IN SCHEMA public
     GRANT SELECT ON TABLES TO :"ro_user";
 -- MLflow's database: only its owner (the superuser) connects to it.
-REVOKE CONNECT ON DATABASE mlflow FROM PUBLIC;
+REVOKE CONNECT, TEMPORARY ON DATABASE mlflow FROM PUBLIC;
 -- No temporary tables in jerisk for non-owner roles (PUBLIC has TEMPORARY by default).
 REVOKE TEMPORARY ON DATABASE :"db" FROM PUBLIC;
 -- PUBLIC can connect to the maintenance databases, and create temporary tables there, by
