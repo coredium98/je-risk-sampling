@@ -927,3 +927,24 @@ def test_boolean_rank_in_stored_selection_is_a_snapshot_mismatch(conn_flags, hol
     tamper(conn_flags, p.id, selected=stored)
     with pytest.raises(SnapshotMismatch):
         regenerate(p.id, conn_flags)
+
+
+def test_score_changed_below_float_precision_is_a_snapshot_mismatch(conn_flags, holder):
+    """Codex re-review 2 of #19: 0.x + 1e-40 reads back as the same float but is not the score."""
+    p = build_sample(D1, D2, 4, conn_flags, holder)
+    with conn_flags.begin() as conn:
+        text = conn.execute(
+            sa.select(sa.cast(db.working_papers.c.selected, sa.Text)).where(
+                db.working_papers.c.id == p.id
+            )
+        ).scalar_one()
+    first_score = repr(p.selected[0].score)
+    assert first_score in text
+    tampered = text.replace(first_score, first_score + "00000000000000000000000000000000000001", 1)
+    with conn_flags.begin() as conn:
+        conn.execute(
+            sa.text("UPDATE working_papers SET selected = :s WHERE id = :i"),
+            {"s": tampered, "i": p.id},
+        )
+    with pytest.raises(SnapshotMismatch):
+        regenerate(p.id, conn_flags)

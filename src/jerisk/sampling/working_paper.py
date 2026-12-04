@@ -42,6 +42,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from decimal import Decimal
 
 import pandas as pd
 import sqlalchemy as sa
@@ -455,7 +456,10 @@ def regenerate(paper_id: int, conn: sa.Engine | sa.Connection) -> WorkingPaper:
     """
     with _transaction(conn) as connection:
         row = connection.execute(
-            sa.select(db.working_papers).where(db.working_papers.c.id == paper_id)
+            sa.select(
+                db.working_papers,
+                sa.cast(db.working_papers.c.selected, sa.Text).label("selected_text"),
+            ).where(db.working_papers.c.id == paper_id)
         ).first()
     if row is None:
         raise PaperNotFound(f"no working paper {paper_id}")
@@ -469,8 +473,27 @@ def regenerate(paper_id: int, conn: sa.Engine | sa.Connection) -> WorkingPaper:
         ) from None
 
 
-def _canonical(value) -> str:
-    return json.dumps(value, sort_keys=True, ensure_ascii=True, allow_nan=False)
+def _exact(value):
+    """A JSON value with each number kept exactly and typed: true, 1, 1.0 and 0.1 + 1e-40 all
+    differ (a float read would merge them; ``True == 1`` in Python)."""
+    if isinstance(value, bool):
+        return ("bool", value)
+    if isinstance(value, int):
+        return ("int", value)
+    if isinstance(value, Decimal):
+        return ("number", value)  # Decimal equality is exact; normalize() would round
+    if isinstance(value, float):  # the expected side: written with repr(), read back exactly
+        return ("number", Decimal(repr(value)))
+    if isinstance(value, list):
+        return ("list", tuple(_exact(item) for item in value))
+    if isinstance(value, dict):
+        return ("object", tuple(sorted((key, _exact(item)) for key, item in value.items())))
+    return (type(value).__name__, value)
+
+
+def _stored_selection(text: str):
+    """The stored ``selected`` JSON with every number read exactly (no float rounding)."""
+    return json.loads(text, parse_float=Decimal)
 
 
 def _checked_paper(row) -> WorkingPaper:
@@ -522,9 +545,10 @@ def _checked_paper(row) -> WorkingPaper:
         for r in e.reasons
     ):
         raise SnapshotMismatch(f"working paper {paper_id}: malformed reasons")
-    # Compared as canonical JSON, not Python values: True == 1 in Python, but a stored rank of
-    # `true` is not the rank the snapshot recorded.
-    if _canonical(row.selected) != _canonical([_selected_record(e) for e in selected]):
+    # Compared from the stored JSON text with exact, typed numbers: a stored rank of `true` or
+    # `1.0`, or a score changed below float precision, is not what the snapshot recorded.
+    stored = _stored_selection(row.selected_text)
+    if _exact(stored) != _exact([_selected_record(e) for e in selected]):
         raise SnapshotMismatch(f"working paper {paper_id}: the stored selection differs")
     return WorkingPaper(
         id=int(row.id),
