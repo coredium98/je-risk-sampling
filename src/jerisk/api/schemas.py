@@ -33,7 +33,9 @@ from pydantic_core import PydanticCustomError
 from jerisk.training.risk_model import MAX_ACCOUNT
 
 # The 422 codes, equal to the frontend's ERROR_CODES. The 409 code ``posting_id_conflict``
-# (main.py) is deliberately not one of them: it is not a validation failure.
+# (main.py) is deliberately not one of them: it is not a validation failure. ``period_empty`` is
+# the one code of ``/sample`` (no stored entry in the period, raised in main.py); the other
+# ``/sample`` checks answer ``field_invalid``.
 API_ERROR_CODES = frozenset(
     {
         "amount_not_positive",
@@ -45,6 +47,7 @@ API_ERROR_CODES = frozenset(
         "entry_one_sided",
         "entry_unbalanced",
         "field_invalid",
+        "period_empty",
     }
 )
 
@@ -200,6 +203,56 @@ class JournalEntryIn(BaseModel):
         return lines
 
 
+# working_papers.k is a Postgres integer; a digit string longer than this is refused unparsed.
+MAX_SAMPLE_K = 2**31 - 1
+_MAX_K_DIGITS = len(str(MAX_SAMPLE_K))
+
+
+class SampleIn(BaseModel):
+    """``POST /sample``: a period of posting dates (both included) and the sample size K.
+
+    ``k`` omitted or null means 1% of the period's population, at least one entry.
+    """
+
+    period_start: date
+    period_end: date
+    k: Annotated[int, Field(ge=1, le=MAX_SAMPLE_K)] | None = None
+
+    @field_validator("period_start", "period_end", mode="before")
+    @classmethod
+    def _dates_are_iso_text(cls, value, info: ValidationInfo):
+        """Literal ISO dates only, as for ``/score``: a number is never read as a Unix time."""
+        if not isinstance(value, str) or not _ISO_DATE.fullmatch(value):
+            raise PydanticCustomError(
+                "field_invalid", f"{info.field_name} must be an ISO date string"
+            )
+        return value
+
+    @field_validator("period_end")
+    @classmethod
+    def _period_in_order(cls, value: date, info: ValidationInfo) -> date:
+        start = info.data.get("period_start")
+        if start is not None and start > value:
+            raise PydanticCustomError("field_invalid", "period_end must not be before period_start")
+        return value
+
+    @field_validator("k", mode="before")
+    @classmethod
+    def _k_is_an_integer(cls, value):
+        """A JSON integer or a string of ASCII digits, as for account numbers."""
+        if value is None:
+            return None
+        if isinstance(value, bool | float | Decimal):  # UnrepresentableNumber is a float
+            raise PydanticCustomError("field_invalid", "k must be an integer")
+        if isinstance(value, str):
+            if not _DIGITS.fullmatch(value):
+                raise PydanticCustomError("field_invalid", "k must be an integer")
+            if len(value.lstrip("0")) > _MAX_K_DIGITS:
+                raise PydanticCustomError("field_invalid", f"k must be at most {MAX_SAMPLE_K}")
+            return int(value)
+        return value
+
+
 class ScoreOut(BaseModel):
     posting_id: str
     score: float
@@ -311,6 +364,23 @@ def _exact_int(token: str) -> int | UnrepresentableNumber:
         return UnrepresentableNumber(token)
 
 
+def _decode(raw: bytes):
+    """A raw JSON body with exact numbers; not JSON is ``field_invalid`` on ``body``."""
+    try:
+        return json.loads(raw, parse_float=_exact_float, parse_int=_exact_int)
+    except (ValueError, RecursionError) as exc:  # JSONDecodeError and UnicodeDecodeError
+        raise EntryRejected([error("field_invalid", "body", f"body is not valid JSON: {exc}")])
+
+
+def parse_sample(raw: bytes) -> SampleIn:
+    """Validate a raw ``/sample`` body (same decoding and error contract as ``/score``)."""
+    data = _decode(raw)
+    try:
+        return SampleIn.model_validate(data)
+    except ValidationError as exc:
+        raise EntryRejected([pydantic_error(e) for e in exc.errors()]) from None
+
+
 def parse_entry(raw: bytes) -> JournalEntryIn:
     """Validate a raw ``/score`` body; JSON numbers are read as exact decimals.
 
@@ -318,10 +388,7 @@ def parse_entry(raw: bytes) -> JournalEntryIn:
     ``1.00000000000000001`` reaches the cents check unrounded (a binary float would round it to
     1.0). A body that is not JSON, or not decodable text, is ``field_invalid`` on ``body``.
     """
-    try:
-        data = json.loads(raw, parse_float=_exact_float, parse_int=_exact_int)
-    except (ValueError, RecursionError) as exc:  # JSONDecodeError and UnicodeDecodeError
-        raise EntryRejected([error("field_invalid", "body", f"body is not valid JSON: {exc}")])
+    data = _decode(raw)
     try:
         return JournalEntryIn.model_validate(data)
     except ValidationError as exc:

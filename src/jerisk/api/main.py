@@ -6,6 +6,13 @@ Endpoints:
   rules), scores it, stores the raw entry and the prediction, and answers
   ``{"posting_id", "score", "band", "model_version"}``. Validation failures answer 422 with the
   contract body ``{"errors": [{"code", "field", "message"}]}``; no served model answers 503.
+- ``POST /sample``: Build-a-sample mode (``jerisk.sampling.working_paper``). The body
+  ``{"period_start", "period_end", "k"}`` (``schemas.SampleIn``) is validated like ``/score``'s
+  (422 contract); the period's stored entries are re-scored under the current version, the K
+  riskiest are selected with their reasons, and the stored working paper is answered. No entry
+  in the period answers 422 ``period_empty`` and stores nothing; no served model answers 503.
+- ``GET /sample/{id}``: the stored paper, regenerated from its snapshot (no model needed).
+- ``GET /sample/{id}.md``: the same paper as a Markdown download.
 - ``GET /health``: ``{"status": "ready" | "not_ready", "model_version"}``.
 - ``GET /metrics``: Prometheus metrics ``api_requests_total{endpoint,status}``,
   ``api_request_latency_seconds{endpoint}``, ``api_errors_total`` (responses with status 500 or
@@ -28,9 +35,8 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 
-import pandas as pd
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from prometheus_client import (
     CONTENT_TYPE_LATEST,
     CollectorRegistry,
@@ -46,13 +52,16 @@ from jerisk.api.schemas import (
     EntryRejected,
     HealthOut,
     JournalEntryIn,
+    SampleIn,
     ScoreOut,
     band_for,
     error,
     ledger_error,
     parse_entry,
+    parse_sample,
 )
-from jerisk.data.schema import TRAINING_COLUMNS, DataValidationError, validate_ledger
+from jerisk.data.schema import DataValidationError, validate_ledger
+from jerisk.sampling import working_paper
 
 DEFAULT_REFRESH_SECONDS = 60
 
@@ -126,14 +135,6 @@ def entry_record(entry: JournalEntryIn, posting_id: str) -> tuple[dict, list[dic
     return header, lines
 
 
-def ledger_lines(header: dict, lines: list[dict]) -> pd.DataFrame:
-    """One row per line with exactly ``TRAINING_COLUMNS``, typed as the ledger loader types them."""
-    df = pd.DataFrame([{**header, **line} for line in lines])
-    for column in ("posting_date", "document_date", "entered_date"):
-        df[column] = pd.to_datetime(df[column], format="ISO8601")
-    return df[list(TRAINING_COLUMNS)]
-
-
 def _route_path(request: Request) -> str:
     route = request.scope.get("route")
     return getattr(route, "path", "other")
@@ -199,7 +200,7 @@ def create_app(
     def score_entry(entry: JournalEntryIn) -> ScoreOut | None:
         posting_id = entry.posting_id or f"api-{uuid.uuid4()}"
         header, lines = entry_record(entry, posting_id)
-        frame = ledger_lines(header, lines)
+        frame = db.ledger_lines(header, lines)
         try:
             validate_ledger(frame, mode="serving")
         except DataValidationError as exc:
@@ -248,6 +249,65 @@ def create_app(
         if result is None:
             return JSONResponse(status_code=503, content={"detail": "model not ready"})
         return result
+
+    def sample_paper(raw: bytes) -> dict | None:
+        request = parse_sample(raw)
+        try:
+            paper = working_paper.build_sample(
+                request.period_start, request.period_end, request.k, engine, holder
+            )
+        except working_paper.ModelNotReady:
+            return None
+        except working_paper.EmptyPopulation as exc:
+            raise EntryRejected([error("period_empty", "period", str(exc))]) from None
+        return paper.to_dict()
+
+    # Raw body, like /score: dates and K are checked literally (no float or Unix-time parsing).
+    @app.post(
+        "/sample",
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {"application/json": {"schema": _inline_schema(SampleIn)}},
+            }
+        },
+        responses={
+            422: {"description": "Invalid request or empty period", "content": _ERRORS_CONTENT},
+            503: {"description": "Model not ready"},
+        },
+    )
+    async def sample(request: Request):
+        result = await run_in_threadpool(sample_paper, await request.body())
+        if result is None:
+            return JSONResponse(status_code=503, content={"detail": "model not ready"})
+        return result
+
+    def stored_paper(paper_id: str) -> working_paper.WorkingPaper | None:
+        if not paper_id.isascii() or not paper_id.isdigit():
+            return None
+        try:
+            return working_paper.regenerate(int(paper_id), engine)
+        except working_paper.PaperNotFound:
+            return None
+
+    # Declared before /sample/{paper_id}, which would otherwise also match "1.md".
+    @app.get("/sample/{paper_id}.md", response_class=PlainTextResponse)
+    async def sample_markdown(paper_id: str):
+        paper = await run_in_threadpool(stored_paper, paper_id)
+        if paper is None:
+            return JSONResponse(status_code=404, content={"detail": "working paper not found"})
+        return PlainTextResponse(
+            paper.to_markdown(),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="working-paper-{paper.id}.md"'},
+        )
+
+    @app.get("/sample/{paper_id}")
+    async def sample_json(paper_id: str):
+        paper = await run_in_threadpool(stored_paper, paper_id)
+        if paper is None:
+            return JSONResponse(status_code=404, content={"detail": "working paper not found"})
+        return paper.to_dict()
 
     @app.get("/health", response_model=HealthOut)
     async def health():

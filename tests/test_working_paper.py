@@ -1,0 +1,585 @@
+"""Build-a-sample mode (Task 13): re-scoring a period, the working paper and its reproducibility.
+
+The models are registered on a per-test SQLite MLflow registry and the entries are stored in a
+per-test SQLite API database, with the fixtures of ``test_api``.
+"""
+
+import hashlib
+import json
+from datetime import date
+
+import pandas as pd
+import pytest
+import sqlalchemy as sa
+import test_api
+from constant_model import ConstantModel
+from fastapi.testclient import TestClient
+from prometheus_client import CollectorRegistry
+from test_api import register
+
+from jerisk.api import db
+from jerisk.api.model_holder import ModelHolder
+from jerisk.data.split import split_by_year
+from jerisk.evaluation.topk import production_k
+from jerisk.sampling import working_paper
+from jerisk.sampling.working_paper import (
+    EmptyPopulation,
+    SnapshotMismatch,
+    build_sample,
+    rank_entries,
+    regenerate,
+)
+
+# The Model API test fixtures, reused by name (assigned, not imported, so that test arguments
+# naming them do not read as redefinitions).
+registry = test_api.registry
+rt_model = test_api.rt_model
+database_url = test_api.database_url
+make_client = test_api.make_client
+client_no_model = test_api.client_no_model
+
+D1 = date(2024, 1, 1)
+D2 = date(2024, 3, 31)
+
+
+# --- stored entries -----------------------------------------------------------------------
+
+
+def stored_entries(lines: pd.DataFrame, prefix: str = "") -> list[dict]:
+    """``scored_entries`` rows for ledger lines, in the API's stored form (``entry_record``)."""
+    out = []
+    for posting_id, group in lines.groupby("posting_id", sort=True):
+        first = group.iloc[0]
+        header = {
+            "posting_id": f"{prefix}{posting_id}",
+            "posting_date": first["posting_date"].date().isoformat(),
+            "document_date": first["document_date"].date().isoformat(),
+            "entered_date": first["entered_date"].isoformat(),
+            "user": first["user"],
+            "text": "" if pd.isna(first["text"]) else first["text"],
+        }
+        body = [
+            {
+                "gl_account": int(row.gl_account),
+                "amount": float(row.amount),
+                "cd_flag": row.cd_flag,
+                "tax_rate": float(row.tax_rate) + 0.0,
+            }
+            for row in group.itertuples()
+        ]
+        out.append({"posting_id": header["posting_id"], "header": header, "lines": body})
+    return out
+
+
+def store(engine, entries: list[dict], versions: tuple[str, ...] = ("1",)) -> None:
+    """Insert entries and one prediction per entry and version (the monitoring traffic)."""
+    now = pd.Timestamp("2026-12-01", tz="UTC").to_pydatetime()
+    with engine.begin() as conn:
+        conn.execute(db.scored_entries.insert(), [{**e, "received_at": now} for e in entries])
+        conn.execute(
+            db.predictions.insert(),
+            [
+                {
+                    "posting_id": e["posting_id"],
+                    "scored_at": now,
+                    "model_version": version,
+                    "score": 0.5,
+                    "latency_ms": 1.0,
+                }
+                for version in versions
+                for e in entries
+            ],
+        )
+
+
+def count(engine, table) -> int:
+    with engine.connect() as conn:
+        return conn.execute(sa.select(sa.func.count()).select_from(table)).scalar_one()
+
+
+def handmade(posting_id: str, entered: str, amount: float, account: int = 3400) -> dict:
+    """One balanced two-line entry posted on the day it was entered."""
+    day = entered[:10]
+    return {
+        "posting_id": posting_id,
+        "header": {
+            "posting_id": posting_id,
+            "posting_date": day,
+            "document_date": day,
+            "entered_date": entered,
+            "user": "David",
+            "text": "Rake",
+        },
+        "lines": [
+            {"gl_account": account, "amount": amount, "cd_flag": "D", "tax_rate": 0.0},
+            {"gl_account": 1600, "amount": amount, "cd_flag": "C", "tax_rate": 0.0},
+        ],
+    }
+
+
+@pytest.fixture
+def engine(database_url):
+    engine = sa.create_engine(database_url)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture(scope="module")
+def ledger_2024(sample_ledger):
+    return split_by_year(sample_ledger)[1]
+
+
+@pytest.fixture
+def conn_with_entries(engine, ledger_2024):
+    store(engine, stored_entries(ledger_2024))
+    return engine
+
+
+@pytest.fixture
+def conn_with_rescored_entries(engine, ledger_2024):
+    """Every entry scored three times, under versions 1, 2 and 1 again."""
+    store(engine, stored_entries(ledger_2024), versions=("1", "2", "1"))
+    return engine
+
+
+@pytest.fixture
+def conn_small(engine):
+    entries = [
+        handmade("s-1", "2024-02-05T10:00:00", 120.0),
+        handmade("s-2", "2024-02-06T10:00:00", 130.0),
+        handmade("s-3", "2024-02-07T10:00:00", 140.0),
+    ]
+    store(engine, entries)
+    engine.population = len(entries)
+    return engine
+
+
+@pytest.fixture
+def holder(registry, rt_model):
+    register(rt_model)
+    holder = ModelHolder(refresh_seconds=60, registry=CollectorRegistry())
+    assert holder.refresh()
+    return holder
+
+
+@pytest.fixture
+def promote_v2(registry):
+    def promote() -> str:
+        return register(ConstantModel(0.99))
+
+    return promote
+
+
+def add_traffic(engine, period: tuple[date, date]) -> None:
+    """New entries inside the period, and new predictions for the stored ones."""
+    start = period[0].isoformat()
+    new = [
+        handmade("new-1", f"{start}T23:00:00", 9_000_000.0),
+        handmade("new-2", f"{start}T10:00:00", 500.0),
+    ]
+    store(engine, new, versions=("1", "2"))
+    with engine.begin() as conn:
+        ids = conn.execute(sa.select(db.scored_entries.c.posting_id)).scalars().all()
+        conn.execute(
+            db.predictions.insert(),
+            [
+                {
+                    "posting_id": pid,
+                    "scored_at": pd.Timestamp("2026-12-02", tz="UTC").to_pydatetime(),
+                    "model_version": "2",
+                    "score": 0.99,
+                    "latency_ms": 1.0,
+                }
+                for pid in ids
+            ],
+        )
+
+
+# --- test 7 (reproducibility), from the Task 13 brief -------------------------------------
+
+
+def _same(a, b):
+    return (a.selected_ids, a.selected_scores, a.data_hash, a.run_id, a.model_version) == (
+        b.selected_ids,
+        b.selected_scores,
+        b.data_hash,
+        b.run_id,
+        b.model_version,
+    )
+
+
+def test_regenerate_matches(conn_with_entries, holder):
+    p = build_sample(D1, D2, 25, conn_with_entries, holder)
+    assert _same(regenerate(p.id, conn_with_entries), p)
+
+
+def test_unchanged_after_new_traffic_and_promotion(conn_with_entries, holder, promote_v2):
+    p = build_sample(D1, D2, 25, conn_with_entries, holder)
+    add_traffic(conn_with_entries, period=(D1, D2))
+    promote_v2()
+    holder.refresh()
+    assert holder.version == "2"  # the promotion was picked up
+    assert _same(regenerate(p.id, conn_with_entries), p)
+
+
+def test_one_version_no_duplicates(conn_with_rescored_entries, holder):
+    p = build_sample(D1, D2, 25, conn_with_rescored_entries, holder)
+    assert len(set(p.population_ids)) == len(p.population_ids) and p.model_version == holder.version
+
+
+def test_k_larger_than_population(conn_small, holder):
+    assert (
+        len(build_sample(D1, D2, 10_000, conn_small, holder).selected_ids) == conn_small.population
+    )
+
+
+@pytest.fixture
+def client_with_paper(registry, rt_model, make_client, database_url, ledger_2024):
+    register(rt_model)
+    engine = sa.create_engine(database_url)
+    store(engine, stored_entries(ledger_2024))
+    engine.dispose()
+    client = make_client()
+    r = client.post(
+        "/sample", json={"period_start": D1.isoformat(), "period_end": D2.isoformat(), "k": 25}
+    )
+    assert r.status_code == 200 and r.json()["id"] == 1
+    return client
+
+
+def test_markdown_download(client_with_paper):
+    r = client_with_paper.get("/sample/1.md")
+    assert r.status_code == 200 and "data hash" in r.text.lower()
+
+
+# --- the paper: population, ranking, snapshot ---------------------------------------------
+
+
+def period_ids(entries: list[dict], start: date, end: date) -> list[str]:
+    return sorted(
+        e["posting_id"]
+        for e in entries
+        if start.isoformat() <= e["header"]["posting_date"] <= end.isoformat()
+    )
+
+
+def test_population_is_the_period_and_scores_are_the_holder_versions(
+    conn_with_entries, holder, rt_model, ledger_2024
+):
+    entries = stored_entries(ledger_2024)
+    p = build_sample(D1, D2, 25, conn_with_entries, holder)
+    assert list(p.population_ids) == period_ids(entries, D1, D2)
+    in_period = ledger_2024[ledger_2024["posting_id"].isin(p.population_ids)]
+    expected = rt_model.predict(None, in_period).set_index("posting_id")["score"]
+    for posting_id, score in zip(p.selected_ids, p.selected_scores, strict=True):
+        assert score == pytest.approx(expected[posting_id])
+
+
+def test_ranking_is_score_descending_ties_by_posting_id():
+    scores = {"b": 0.5, "a": 0.5, "c": 0.9, "d": 0.1}
+    assert rank_entries(scores) == [("c", 0.9), ("a", 0.5), ("b", 0.5), ("d", 0.1)]
+
+
+def test_selection_is_the_k_riskiest(conn_with_entries, holder):
+    p = build_sample(D1, D2, 25, conn_with_entries, holder)
+    snapshot = json.loads(stored_row(conn_with_entries, p.id).snapshot)
+    ranked = rank_entries(dict(snapshot["entries"]))
+    assert list(p.selected_ids) == [pid for pid, _ in ranked[:25]]
+    assert list(p.selected_scores) == [score for _, score in ranked[:25]]
+
+
+def stored_row(engine, paper_id: int):
+    with engine.connect() as conn:
+        return conn.execute(
+            sa.select(db.working_papers).where(db.working_papers.c.id == paper_id)
+        ).one()
+
+
+def test_snapshot_is_canonical_json_and_hashed(conn_with_entries, holder):
+    p = build_sample(D1, D2, 25, conn_with_entries, holder)
+    row = stored_row(conn_with_entries, p.id)
+    snapshot = json.loads(row.snapshot)
+    assert set(snapshot) == {"entries", "k", "model_version", "run_id"}
+    assert [pid for pid, _ in snapshot["entries"]] == sorted(p.population_ids)
+    assert (snapshot["k"], snapshot["model_version"], snapshot["run_id"]) == (
+        25,
+        p.model_version,
+        p.run_id,
+    )
+    assert row.snapshot == json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
+    assert row.data_hash == hashlib.sha256(row.snapshot).hexdigest() == p.data_hash
+    assert (row.period_start, row.period_end, row.k) == (D1, D2, 25)
+    assert (row.model_version, row.run_id) == (p.model_version, p.run_id)
+
+
+def test_run_id_is_the_versions_run(conn_with_entries, holder):
+    import mlflow
+
+    p = build_sample(D1, D2, 25, conn_with_entries, holder)
+    expected = mlflow.MlflowClient().get_model_version("je-risk", p.model_version).run_id
+    assert p.run_id == expected and p.run_id
+
+
+def test_paper_writes_no_predictions(conn_with_entries, holder):
+    """Ruling 1: monitoring must not see the re-scores of a paper."""
+    before = count(conn_with_entries, db.predictions)
+    build_sample(D1, D2, 25, conn_with_entries, holder)
+    assert count(conn_with_entries, db.predictions) == before
+
+
+def test_default_k_is_one_percent_of_the_population(conn_with_entries, holder, ledger_2024):
+    p = build_sample(D1, D2, None, conn_with_entries, holder)
+    n = len(period_ids(stored_entries(ledger_2024), D1, D2))
+    assert p.k == production_k(n) and len(p.selected_ids) == production_k(n)
+
+
+def test_empty_population_stores_no_paper(conn_with_entries, holder):
+    with pytest.raises(EmptyPopulation):
+        build_sample(date(2023, 1, 1), date(2023, 1, 31), 5, conn_with_entries, holder)
+    assert count(conn_with_entries, db.working_papers) == 0
+
+
+# --- reasons ------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def conn_flags(engine, rt_model):
+    q99 = rt_model.reference.account_quantiles[3400][99]
+    entries = [
+        handmade("f-plain", "2024-02-07T10:00:00", 123.45),  # Wednesday, office hours
+        handmade("f-weekend", "2024-02-10T10:00:00", 123.45),  # Saturday
+        handmade("f-early", "2024-02-07T06:59:00", 123.45),
+        handmade("f-evening", "2024-02-07T19:00:00", 123.45),  # 19:00 is after hours
+        handmade("f-round", "2024-02-07T10:00:00", 300.0),
+        handmade("f-large", "2024-02-07T10:00:00", round(q99 + 1000.37, 2)),
+    ]
+    store(engine, entries)
+    return engine
+
+
+def reason_codes(paper) -> dict[str, list[str]]:
+    return {e.posting_id: [r["code"] for r in e.reasons] for e in paper.selected}
+
+
+def test_reasons_are_the_rule_flags_that_apply(conn_flags, holder):
+    p = build_sample(D1, D2, 100, conn_flags, holder)
+    codes = reason_codes(p)
+    assert codes["f-plain"] == []
+    assert codes["f-weekend"] == ["weekend"]
+    assert codes["f-early"] == ["after_hours"]
+    assert codes["f-evening"] == ["after_hours"]
+    assert codes["f-round"] == ["round_amount"]
+    assert codes["f-large"] == ["account_top_1pct"]
+
+
+def test_top_1pct_of_an_unknown_account_uses_all_accounts(engine, rt_model, holder):
+    reference = rt_model.reference
+    unknown = 9999
+    assert unknown not in reference.account_quantiles
+    pooled_q99 = reference.pooled_quantiles[99]
+    store(
+        engine,
+        [
+            handmade("u-big", "2024-02-07T10:00:00", round(pooled_q99 + 1000.37, 2), unknown),
+            handmade("u-small", "2024-02-07T10:00:00", 1.23, unknown),
+        ],
+    )
+    p = build_sample(D1, D2, 10, engine, holder)
+    assert reason_codes(p) == {"u-big": ["account_top_1pct"], "u-small": []}
+
+
+def test_reason_wording_is_factual(conn_flags, holder):
+    p = build_sample(D1, D2, 100, conn_flags, holder)
+    texts = [r["text"] for e in p.selected for r in e.reasons]
+    assert texts and all(text.strip() for text in texts)
+    for text in texts + [p.to_markdown()]:
+        lowered = text.lower()
+        assert "fraud" not in lowered and "suspicious" not in lowered
+
+
+def test_reasons_are_stored_with_the_selection(conn_flags, holder):
+    p = build_sample(D1, D2, 100, conn_flags, holder)
+    selected = stored_row(conn_flags, p.id).selected
+    assert [s["posting_id"] for s in selected] == list(p.selected_ids)
+    assert [s["reasons"] for s in selected] == [list(e.reasons) for e in p.selected]
+
+
+# --- regenerate: snapshot only ------------------------------------------------------------
+
+
+def test_regenerate_needs_neither_model_nor_entries(conn_flags, holder, monkeypatch):
+    p = build_sample(D1, D2, 100, conn_flags, holder)
+    with conn_flags.begin() as conn:
+        conn.execute(db.predictions.delete())
+        conn.execute(db.scored_entries.delete())
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("regenerate must not recompute features or load a model")
+
+    monkeypatch.setattr(working_paper, "build_entry_features", forbidden)
+    again = regenerate(p.id, conn_flags)
+    assert _same(again, p)
+    assert again.selected == p.selected
+    assert again.to_markdown() == p.to_markdown()
+
+
+def test_markdown_is_regenerated_byte_for_byte(conn_with_entries, holder):
+    p = build_sample(D1, D2, 25, conn_with_entries, holder)
+    text = p.to_markdown()
+    assert regenerate(p.id, conn_with_entries).to_markdown() == text
+    for value in (p.model_version, p.run_id, p.data_hash, *p.selected_ids):
+        assert value in text
+
+
+def test_tampered_snapshot_is_refused(conn_with_entries, holder):
+    p = build_sample(D1, D2, 25, conn_with_entries, holder)
+    row = stored_row(conn_with_entries, p.id)
+    with conn_with_entries.begin() as conn:
+        conn.execute(
+            db.working_papers.update()
+            .where(db.working_papers.c.id == p.id)
+            .values(snapshot=row.snapshot.replace(b'"k":25', b'"k":26'))
+        )
+    with pytest.raises(SnapshotMismatch):
+        regenerate(p.id, conn_with_entries)
+
+
+def test_regenerate_unknown_paper(engine):
+    with pytest.raises(LookupError):
+        regenerate(42, engine)
+
+
+# --- API ----------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def api(registry, rt_model, make_client, database_url, ledger_2024):
+    register(rt_model)
+    engine = sa.create_engine(database_url)
+    store(engine, stored_entries(ledger_2024))
+    engine.dispose()
+    return make_client()
+
+
+def body(**overrides) -> dict:
+    return {"period_start": D1.isoformat(), "period_end": D2.isoformat(), "k": 25, **overrides}
+
+
+def test_post_sample_answers_the_paper(api):
+    r = api.post("/sample", json=body())
+    assert r.status_code == 200
+    paper = r.json()
+    assert set(paper) == {
+        "id",
+        "created_at",
+        "period_start",
+        "period_end",
+        "k",
+        "population",
+        "model_version",
+        "run_id",
+        "data_hash",
+        "selected",
+    }
+    assert paper["model_version"] == "1" and paper["k"] == 25 and len(paper["selected"]) == 25
+    first = paper["selected"][0]
+    assert set(first) == {"rank", "posting_id", "score", "reasons"}
+    assert first["rank"] == 1 and 0 <= first["score"] <= 1
+    assert api.get(f"/sample/{paper['id']}").json() == paper
+
+
+def test_k_may_be_a_digit_string_or_omitted(api):
+    assert api.post("/sample", json=body(k="7")).json()["k"] == 7
+    omitted = {"period_start": D1.isoformat(), "period_end": D2.isoformat()}
+    paper = api.post("/sample", json=omitted).json()
+    assert paper["k"] == production_k(paper["population"])
+
+
+def test_markdown_is_an_attachment(client_with_paper):
+    r = client_with_paper.get("/sample/1.md")
+    assert r.headers["content-type"].startswith("text/markdown")
+    assert "attachment" in r.headers["content-disposition"]
+    assert r.text == client_with_paper.get("/sample/1.md").text
+
+
+@pytest.mark.parametrize(
+    ("payload", "code", "field"),
+    [
+        (body(period_start=20240101), "field_invalid", "period_start"),
+        (body(period_start="2024-1-1"), "field_invalid", "period_start"),
+        (body(period_end="2024-02-30"), "field_invalid", "period_end"),
+        (body(period_end=None), "field_invalid", "period_end"),
+        ({"period_end": "2024-03-31", "k": 5}, "field_invalid", "period_start"),
+        (body(period_start="2024-04-01"), "field_invalid", "period_end"),
+        (body(k=0), "field_invalid", "k"),
+        (body(k=-1), "field_invalid", "k"),
+        (body(k=2.5), "field_invalid", "k"),
+        (body(k=25.0), "field_invalid", "k"),
+        (body(k="25.0"), "field_invalid", "k"),
+        (body(k=" 25"), "field_invalid", "k"),
+        (body(k="-3"), "field_invalid", "k"),
+        (body(k=True), "field_invalid", "k"),
+        (body(k=10**40), "field_invalid", "k"),
+        (body(k="9" * 5000), "field_invalid", "k"),
+        (body(period_start="2023-01-01", period_end="2023-01-31"), "period_empty", "period"),
+    ],
+)
+def test_sample_422_follows_the_contract(api, payload, code, field):
+    r = api.post("/sample", json=payload)
+    assert r.status_code == 422
+    errors = r.json()["errors"]
+    assert set(r.json()) == {"errors"}
+    assert all(set(e) == {"code", "field", "message"} and e["message"] for e in errors)
+    assert (code, field) in [(e["code"], e["field"]) for e in errors]
+
+
+def test_sample_body_not_json(api):
+    r = api.post("/sample", content=b"{", headers={"content-type": "application/json"})
+    assert r.status_code == 422
+    assert r.json()["errors"][0]["code"] == "field_invalid"
+
+
+def test_empty_period_stores_no_paper(api, database_url):
+    api.post("/sample", json=body(period_start="2023-01-01", period_end="2023-01-31"))
+    engine = sa.create_engine(database_url)
+    try:
+        assert count(engine, db.working_papers) == 0
+    finally:
+        engine.dispose()
+
+
+def test_sample_needs_a_model(client_no_model):
+    assert client_no_model.post("/sample", json=body()).status_code == 503
+
+
+def test_sample_validation_does_not_depend_on_a_model(client_no_model):
+    assert client_no_model.post("/sample", json=body(k=0)).status_code == 422
+
+
+@pytest.mark.parametrize("path", ["/sample/99", "/sample/99.md", "/sample/abc", "/sample/0x1.md"])
+def test_unknown_paper_is_404(api, path):
+    assert api.get(path).status_code == 404
+
+
+def test_api_sample_writes_no_predictions(api, database_url):
+    engine = sa.create_engine(database_url)
+    try:
+        before = count(engine, db.predictions)
+        assert api.post("/sample", json=body()).status_code == 200
+        assert count(engine, db.predictions) == before
+    finally:
+        engine.dispose()
+
+
+def test_sample_route_in_openapi(api):
+    spec = api.get("/openapi.json").json()
+    post = spec["paths"]["/sample"]["post"]
+    schema = post["requestBody"]["content"]["application/json"]["schema"]
+    assert {"period_start", "period_end", "k"} <= set(schema["properties"])
+    assert "/sample/{paper_id}.md" in spec["paths"]
+
+
+def test_regenerated_paper_survives_a_new_client(api, make_client):
+    paper = api.post("/sample", json=body()).json()
+    other: TestClient = make_client()
+    assert other.get(f"/sample/{paper['id']}").json() == paper
