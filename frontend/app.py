@@ -1,4 +1,4 @@
-"""Frontend: one-entry form that scores a journal entry through the Model API."""
+"""Frontend: score one journal entry, or build a risk-based sample, through the Model API."""
 
 import math
 import os
@@ -6,11 +6,16 @@ import os
 import httpx
 from api_contract import (
     AUDITED_PERIOD,
+    PAPER_INTEGRITY_CODE,
+    PAPER_INTEGRITY_MESSAGE,
     POSTING_ID_CONFLICT_CODE,
     POSTING_ID_CONFLICT_MESSAGE,
+    SAMPLING_UNAVAILABLE_CODE,
+    SAMPLING_UNAVAILABLE_MESSAGE,
     message_for,
 )
-from flask import Flask, render_template, request
+from display import visible_text
+from flask import Flask, Response, abort, render_template, request
 
 DEFAULT_API_URL = "http://api:8000"
 TIMEOUT_SECONDS = 5.0
@@ -23,12 +28,19 @@ DEFAULT_LINES = [
 ]
 
 
+SAMPLE_FIELDS = ("period_start", "period_end", "k")
+
+
 class ServiceUnavailable(Exception):
     """Network failure, 5xx, or an answer that does not follow the contract."""
 
 
 class ModelNotReady(Exception):
     """The model API answered 503."""
+
+
+class SamplingUnavailable(Exception):
+    """The model API answered 503 ``sampling_unavailable``: a model is served, not a warm-up."""
 
 
 def _number(raw: str, cast):
@@ -74,8 +86,69 @@ def build_payload(header: dict, lines: list[dict]) -> dict:
     return payload
 
 
+def _is_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_score(value) -> bool:
+    is_number = isinstance(value, int | float) and not isinstance(value, bool)
+    # Range first: math.isfinite(10**309) raises OverflowError converting it to float.
+    return is_number and 0 <= value <= 1 and math.isfinite(value)
+
+
+def valid_paper(body) -> dict:
+    """The working paper of a 200 answer, checked field by field; anything odd is unavailable."""
+    text_fields = ("created_at", "period_start", "period_end", "model_version", "run_id")
+    try:
+        if not _is_int(body["id"]) or not _is_int(body["k"]) or not _is_int(body["population"]):
+            raise ServiceUnavailable
+        if not all(isinstance(body[name], str) for name in (*text_fields, "data_hash")):
+            raise ServiceUnavailable
+        selected = []
+        for entry in body["selected"]:
+            reasons = entry["reasons"]
+            if not (
+                _is_int(entry["rank"])
+                and isinstance(entry["posting_id"], str)
+                and _is_score(entry["score"])
+                and isinstance(reasons, list)
+                and all(isinstance(r["code"], str) and isinstance(r["text"], str) for r in reasons)
+            ):
+                raise ServiceUnavailable
+            selected.append(
+                {
+                    "rank": entry["rank"],
+                    "posting_id": entry["posting_id"],
+                    "percent": f"{float(entry['score']) * 100:.1f}%",
+                    "reasons": [r["text"] for r in reasons],
+                }
+            )
+    except (KeyError, TypeError, AttributeError):
+        raise ServiceUnavailable from None
+    paper = {name: body[name] for name in ("id", "k", "population", "data_hash", *text_fields)}
+    return {**paper, "selected": selected}
+
+
+def _error_code(response: httpx.Response) -> object:
+    """The ``code`` of an error answer, or None when the body has none."""
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    return body.get("code") if isinstance(body, dict) else None
+
+
+def sample_payload(form) -> dict:
+    """The /sample body: dates and K as typed (the API checks them); an empty K is left out."""
+    payload = {name: form.get(name, "").strip() for name in SAMPLE_FIELDS}
+    if not payload["k"]:
+        del payload["k"]
+    return payload
+
+
 def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None = None) -> Flask:
     app = Flask(__name__)
+    app.jinja_env.filters["visible"] = visible_text  # autoescape still applies after it
     base_url = api_url or os.environ.get("API_URL", DEFAULT_API_URL)
     http = httpx.Client(base_url=base_url, timeout=TIMEOUT_SECONDS, transport=transport)
 
@@ -178,6 +251,97 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
         period_start, period_end = AUDITED_PERIOD
         return render_template(
             "score.html", period_start=period_start, period_end=period_end, **context
+        )
+
+    def build_sample(payload: dict) -> tuple[dict | None, list]:
+        try:
+            response = http.post("/sample", json=payload)
+        except httpx.HTTPError:
+            raise ServiceUnavailable from None
+        if response.status_code == 503:
+            if _error_code(response) == SAMPLING_UNAVAILABLE_CODE:
+                raise SamplingUnavailable
+            raise ModelNotReady
+        try:
+            body = response.json()
+        except ValueError:
+            raise ServiceUnavailable from None
+        if response.status_code == 200:
+            return valid_paper(body), []
+        if response.status_code == 422:
+            try:
+                found = [
+                    (e.get("code"), str(e.get("field", "")))
+                    for e in body["errors"]
+                    if isinstance(e, dict)
+                ]
+            except (KeyError, TypeError, AttributeError):
+                raise ServiceUnavailable from None
+            return None, found or [(None, "")]
+        raise ServiceUnavailable
+
+    @app.route("/sample", methods=["GET", "POST"])
+    def sample():
+        context = {
+            "form": {name: "" for name in SAMPLE_FIELDS},
+            "errors": {},
+            "general_errors": [],
+            "paper": None,
+            "banner": None,
+            "disabled": False,
+        }
+        if request.method == "POST":
+            context["form"] = {name: request.form.get(name, "") for name in SAMPLE_FIELDS}
+        try:
+            check_health()
+            if request.method == "POST":
+                paper, raw_errors = build_sample(sample_payload(request.form))
+                if paper:
+                    context["paper"] = paper
+                else:
+                    by_field: dict[str, list[str]] = {}
+                    for code, field in raw_errors:
+                        message = message_for(code)
+                        if field in SAMPLE_FIELDS:
+                            target = by_field.setdefault(field, [])
+                        else:
+                            target = context["general_errors"]
+                        if message not in target:
+                            target.append(message)
+                    context["errors"] = by_field
+        except SamplingUnavailable:
+            context["banner"] = "sampling_unavailable"
+        except ModelNotReady:
+            context["banner"] = "warming"
+            context["disabled"] = True
+        except ServiceUnavailable:
+            context["banner"] = "unavailable"
+        period_start, period_end = AUDITED_PERIOD
+        return render_template(
+            "sample.html",
+            sampling_unavailable_message=SAMPLING_UNAVAILABLE_MESSAGE,
+            period_start=period_start,
+            period_end=period_end,
+            **context,
+        )
+
+    @app.route("/sample/<int:paper_id>.md")
+    def sample_markdown(paper_id: int):
+        """The paper's Markdown, fetched from the API (the browser cannot reach the API)."""
+        try:
+            response = http.get(f"/sample/{paper_id}.md")
+        except httpx.HTTPError:
+            abort(502)
+        if response.status_code == 404:
+            abort(404)
+        if response.status_code == 500 and _error_code(response) == PAPER_INTEGRITY_CODE:
+            return Response(PAPER_INTEGRITY_MESSAGE, status=500, mimetype="text/plain")
+        if response.status_code != 200:
+            abort(502)
+        return Response(
+            response.text,
+            mimetype="text/markdown",
+            headers={"Content-Disposition": f'attachment; filename="working-paper-{paper_id}.md"'},
         )
 
     return app

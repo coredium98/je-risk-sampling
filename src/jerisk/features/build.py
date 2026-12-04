@@ -39,7 +39,7 @@ def entry_labels(lines: pd.DataFrame) -> pd.Series:
     return lines.groupby("posting_id")["label"].max().rename("label")
 
 
-def _main_accounts(lines: pd.DataFrame) -> pd.Series:
+def main_accounts(lines: pd.DataFrame) -> pd.Series:
     """Account of the largest debit line of each entry."""
     debits = _debits(lines)
     return debits.loc[debits.groupby("posting_id")["amount"].idxmax()].set_index("posting_id")[
@@ -77,7 +77,7 @@ class ReferenceStats:
 def fit_reference(lines: pd.DataFrame) -> ReferenceStats:
     """Fit reference statistics on the reference-period ledger lines."""
     amounts = entry_amounts(lines)
-    main = _main_accounts(lines).reindex(amounts.index)
+    main = main_accounts(lines).reindex(amounts.index)
     return ReferenceStats(
         account_quantiles={
             int(acc): grp.quantile(_QUANTILE_GRID).tolist() for acc, grp in amounts.groupby(main)
@@ -108,7 +108,7 @@ def _tier_r(lines: pd.DataFrame, ref: ReferenceStats) -> pd.DataFrame:
     no_debit = sorted(set(lines["posting_id"]) - set(amount.index))
     if no_debit:
         raise ValueError(f"entries without a debit line: {no_debit[:5]}")
-    main = _main_accounts(lines).reindex(amount.index)
+    main = main_accounts(lines).reindex(amount.index)
     ids = amount.index
     out = pd.DataFrame(index=ids)
     out["amount_total"] = amount
