@@ -57,6 +57,31 @@ from jerisk.data.schema import TRAINING_COLUMNS, DataValidationError, validate_l
 DEFAULT_REFRESH_SECONDS = 60
 
 
+# The error envelope of ``/score`` (422 contract and 409 conflict), declared for the API docs.
+_ERRORS_CONTENT = {
+    "application/json": {
+        "schema": {
+            "type": "object",
+            "required": ["errors"],
+            "properties": {
+                "errors": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["code", "field", "message"],
+                        "properties": {
+                            "code": {"type": "string"},
+                            "field": {"type": "string"},
+                            "message": {"type": "string"},
+                        },
+                    },
+                }
+            },
+        }
+    }
+}
+
+
 def _inline_schema(model) -> dict:
     """JSON schema of ``model`` with its ``$defs`` inlined, for the OpenAPI request body.
 
@@ -211,6 +236,11 @@ def create_app(
                 "required": True,
                 "content": {"application/json": {"schema": _inline_schema(JournalEntryIn)}},
             }
+        },
+        responses={
+            409: {"description": "posting_id_conflict", "content": _ERRORS_CONTENT},
+            422: {"description": "Invalid entry", "content": _ERRORS_CONTENT},
+            503: {"description": "Model not ready"},
         },
     )
     async def score(request: Request):

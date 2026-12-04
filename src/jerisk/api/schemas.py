@@ -238,15 +238,35 @@ class EntryRejected(Exception):
         self.errors = errors
 
 
+def _exact_float(token: str) -> Decimal | str:
+    """A JSON number token as an exact ``Decimal``.
+
+    A token beyond ``Decimal``'s exponent range is kept as text, so field validation answers it
+    exactly as it answers the same number sent quoted.
+    """
+    try:
+        return Decimal(token)
+    except InvalidOperation:
+        return token
+
+
+def _exact_int(token: str) -> int | str:
+    """A JSON integer token; one longer than Python's int-parsing limit is kept as text."""
+    try:
+        return int(token)
+    except ValueError:
+        return token
+
+
 def parse_entry(raw: bytes) -> JournalEntryIn:
     """Validate a raw ``/score`` body; JSON numbers are read as exact decimals.
 
-    ``json.loads(parse_float=Decimal)`` keeps every number token exact, so an amount such as
+    ``json.loads`` with ``_exact_float`` keeps every number token exact, so an amount such as
     ``1.00000000000000001`` reaches the cents check unrounded (a binary float would round it to
     1.0). A body that is not JSON, or not decodable text, is ``field_invalid`` on ``body``.
     """
     try:
-        data = json.loads(raw, parse_float=Decimal)
+        data = json.loads(raw, parse_float=_exact_float, parse_int=_exact_int)
     except (ValueError, RecursionError) as exc:  # JSONDecodeError and UnicodeDecodeError
         raise EntryRejected([error("field_invalid", "body", f"body is not valid JSON: {exc}")])
     try:

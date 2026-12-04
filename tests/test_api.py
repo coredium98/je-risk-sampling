@@ -4,6 +4,8 @@ Each test gets its own SQLite MLflow registry and its own SQLite API database; t
 registered directly (no Prefect flow), each run tagged with the ``code_digest`` the API checks.
 """
 
+import decimal
+import json
 import shutil
 import time
 from pathlib import Path
@@ -647,3 +649,27 @@ def test_openapi_documents_the_score_request_body(client):
     assert {"posting_date", "lines"} <= set(schema["properties"])
     assert "gl_account" in schema["properties"]["lines"]["items"]["properties"]
     assert "$ref" not in str(schema)
+    responses = client.get("/openapi.json").json()["paths"]["/score"]["post"]["responses"]
+    assert {"200", "409", "422", "503"} <= set(responses)
+    errors = responses["422"]["content"]["application/json"]["schema"]["properties"]["errors"]
+    assert set(errors["items"]["required"]) == {"code", "field", "message"}
+
+
+@pytest.mark.parametrize(
+    "token",
+    [
+        f"1e{decimal.MAX_EMAX + 1}",  # beyond Decimal's exponent range
+        "9" * 5000,  # beyond Python's int-parsing digit limit
+    ],
+)
+def test_out_of_range_number_tokens_answer_like_their_quoted_form(client, token):
+    """Codex re-review of #14: an unquoted amount must get the same contract answer as quoted."""
+    template = json.dumps(with_amount(VALID, "AMOUNT"))
+    unquoted = client.post(
+        "/score",
+        content=template.replace('"AMOUNT"', token),
+        headers={"content-type": "application/json"},
+    )
+    quoted = client.post("/score", json=with_amount(VALID, token))
+    assert unquoted.status_code == quoted.status_code == 422
+    assert unquoted.json() == quoted.json()
