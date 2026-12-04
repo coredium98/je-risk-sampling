@@ -1,3 +1,6 @@
+-- The official Postgres image creates the application database before running this script.
+CREATE DATABASE mlflow;
+
 BEGIN;
 
 CREATE TABLE scored_entries (
@@ -18,12 +21,12 @@ CREATE TABLE predictions (
 CREATE INDEX predictions_latest ON predictions (posting_id, scored_at DESC, id DESC);
 
 CREATE TABLE ground_truth (
-    posting_id text PRIMARY KEY REFERENCES scored_entries,
+    posting_id text PRIMARY KEY,
     label integer NOT NULL CHECK (label IN (0, 1)),
-    marking integer NOT NULL,
-    is_injected boolean NOT NULL,
+    marking smallint NOT NULL CHECK (marking BETWEEN 0 AND 8),
+    is_injected smallint NOT NULL DEFAULT 0 CHECK (is_injected IN (0, 1)),
     sent_at timestamptz NOT NULL,
-    released_at timestamptz
+    released_at timestamptz NOT NULL
 );
 
 CREATE TABLE monitoring_metrics (
@@ -42,7 +45,7 @@ CREATE TABLE retraining_events (
     state text NOT NULL CHECK (state IN ('claimed', 'trained', 'failed')),
     claimed_at timestamptz NOT NULL DEFAULT now(),
     finished_at timestamptz,
-    reasons jsonb NOT NULL,
+    reasons jsonb NOT NULL DEFAULT '[]',
     run_id text,
     new_version text,
     promoted boolean

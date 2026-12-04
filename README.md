@@ -1,6 +1,6 @@
 # Journal Entry Risk Sampling
 
-The goal: an MLOps system that will score journal entries for audit risk, build reproducible risk-based samples, and monitor the population, because in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates. **Status: in progress** — data, features, audit metrics and the frontend exist; training, the API, monitoring and the Compose stack do not yet.
+The goal: an MLOps system that will score journal entries for audit risk, build reproducible risk-based samples, and monitor the population, because in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates. **Status: in progress** — the core Compose stack trains, registers and smoke-tests a model. The scoring API and monitoring services are planned.
 
 ## Problem
 
@@ -72,7 +72,11 @@ How to read it: [docs/architecture.md](docs/architecture.md).
 
 ## Setup
 
-_To be completed._
+Run `docker compose up -d` from a clean clone. An `.env` file is optional. The first start downloads and verifies the DIB ledger, runs the training matrix through Prefect, promotes the first model and scores three fixture entries. Follow progress with `docker compose logs -f flows bootstrap`. The bootstrap container exits successfully after printing `je-risk v1 promoted; smoke score ok`.
+
+On the Task 5 macOS Docker Desktop run, first start took 14 min 32 s from starting Compose with empty volumes to bootstrap exit (20 trials per family/tier, cached base image layers). Later starts reuse the production model.
+
+Open [Prefect](http://localhost:4200) and select **Deployments → training → Run** to train again. In [MLflow](http://localhost:5001), select **Model training → je-risk-sampling → Runs**. MLflow listens on port 5000 inside Compose. Its host port defaults to 5001. See [.env.example](.env.example) for port and trial-budget overrides.
 
 LightGBM on macOS needs the OpenMP runtime: `brew install libomp`. Linux and the Docker images do not.
 
@@ -80,7 +84,7 @@ The training flow (`python -m jerisk.training.flow --register`) is a Prefect flo
 
 ## Teardown
 
-_To be completed._
+Run `docker compose down` to stop the stack and preserve its data. Adding `-v` removes the project volumes, including both databases, model artifacts, Prefect history and the downloaded ledger.
 
 ## Tools
 

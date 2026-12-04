@@ -1,5 +1,5 @@
 x-app: &app
-  image: jrs-core:local
+  image: ${COMPOSE_PROJECT_NAME:-jerisk}-core:local
   pull_policy: never
 
 x-client: &client
@@ -21,8 +21,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-jerisk-dev}
     volumes:
       - postgres-data:/var/lib/postgresql/data
-      - ./db/mlflow.sql:/docker-entrypoint-initdb.d/01-mlflow.sql:ro
-      - ./db/init.sql:/docker-entrypoint-initdb.d/02-jerisk.sql:ro
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
       <<: *health
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d jerisk"]
@@ -33,7 +32,20 @@ services:
       context: .
       dockerfile: docker/flows.Dockerfile
     pull_policy: build
-    command: [mlflow, server, --host, 0.0.0.0, --port, "5000", --backend-store-uri, "postgresql://postgres:5432/mlflow", --serve-artifacts, --artifacts-destination, /artifacts, --allowed-hosts, "mlflow:5000,localhost:*,127.0.0.1:*"]
+    command:
+      - mlflow
+      - server
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5000"
+      - --backend-store-uri
+      - postgresql://postgres:5432/mlflow
+      - --serve-artifacts
+      - --artifacts-destination
+      - /artifacts
+      - --allowed-hosts
+      - mlflow:5000,localhost:*,127.0.0.1:*
     environment:
       PGUSER: ${POSTGRES_USER:-jerisk}
       PGPASSWORD: ${POSTGRES_PASSWORD:-jerisk-dev}
