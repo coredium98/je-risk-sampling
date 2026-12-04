@@ -14,6 +14,7 @@ ERROR_CODES = frozenset(
         "entry_one_sided",
         "entry_unbalanced",
         "field_invalid",
+        "period_empty",
     }
 )
 
@@ -29,6 +30,8 @@ ERROR_MESSAGES: dict[str, str] = {
     "entry_one_sided": _DEBIT_AND_CREDIT,
     "entry_unbalanced": "Debits and credits must balance",
     "field_invalid": "Please check this field",
+    # /sample only: no scored journal entry is posted in the chosen period.
+    "period_empty": "No scored journal entry is posted in this period; choose another period",
 }
 
 

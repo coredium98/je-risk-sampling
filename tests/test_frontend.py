@@ -280,7 +280,7 @@ def test_initial_form_has_debit_and_credit_lines_and_add_button(app_with_api_stu
 
 def test_error_messages_cover_exactly_the_error_codes():
     assert set(ERROR_MESSAGES) == set(ERROR_CODES)
-    assert len(ERROR_CODES) == 9
+    assert len(ERROR_CODES) == 10
     assert ERROR_MESSAGES["amount_too_precise"] == "Amount can have at most 2 decimals"
 
 
@@ -440,3 +440,121 @@ def test_posting_date_input_is_bounded_to_the_audited_period(app_with_api_stub):
     html = app_with_api_stub.test_client().get("/").get_data(as_text=True)
     assert 'min="2023-01-01" max="2024-12-31"' in html
     assert "Audited period: 2023&ndash;2024" in html
+
+
+# --- Build a sample (Task 13) -------------------------------------------------------------
+
+PAPER = {
+    "id": 3,
+    "created_at": "2026-12-04T10:00:00Z",
+    "period_start": "2024-01-01",
+    "period_end": "2024-03-31",
+    "k": 2,
+    "population": 180,
+    "model_version": "7",
+    "run_id": "abc123",
+    "data_hash": "f" * 64,
+    "selected": [
+        {
+            "rank": 1,
+            "posting_id": "JE-9",
+            "score": 0.8123,
+            "reasons": [
+                {"code": "weekend", "text": "Entered on a weekend"},
+                {"code": "round_amount", "text": "Round amount (a multiple of 100)"},
+            ],
+        },
+        {"rank": 2, "posting_id": "JE-4", "score": 0.5, "reasons": []},
+    ],
+}
+SAMPLE_FORM = {"period_start": "2024-01-01", "period_end": "2024-03-31", "k": "2"}
+
+
+def sample_api(status=200, body=PAPER, seen=None):
+    def handler(request):
+        if request.url.path == "/health":
+            return ready_health()
+        if request.url.path == "/sample/3.md":
+            return httpx.Response(
+                200, text="# Working paper 3\n", headers={"content-type": "text/markdown"}
+            )
+        if seen is not None:
+            seen.append(json.loads(request.content))
+        return httpx.Response(status, json=body)
+
+    return make_app(handler)
+
+
+def test_sample_form_shows_the_default_k():
+    html = client(sample_api()).get("/sample").text
+    for name in ("period_start", "period_end", "k"):
+        assert f'name="{name}"' in html
+    assert "1% of the period" in html
+
+
+def test_sample_result_lists_entries_scores_and_reasons():
+    seen = []
+    html = client(sample_api(seen=seen)).post("/sample", data=SAMPLE_FORM).text
+    assert seen == [{"period_start": "2024-01-01", "period_end": "2024-03-31", "k": "2"}]
+    assert "JE-9" in html and "JE-4" in html
+    assert "81.2%" in html and "50.0%" in html
+    assert "Entered on a weekend" in html and "Round amount (a multiple of 100)" in html
+    assert "f" * 64 in html and "abc123" in html and ">7<" in html
+    assert 'href="/sample/3.md"' in html
+
+
+def test_empty_k_is_not_sent():
+    seen = []
+    client(sample_api(seen=seen)).post("/sample", data={**SAMPLE_FORM, "k": " "})
+    assert seen == [{"period_start": "2024-01-01", "period_end": "2024-03-31"}]
+
+
+def test_sample_markdown_is_downloaded_through_the_frontend():
+    r = client(sample_api()).get("/sample/3.md")
+    assert r.status_code == 200 and r.text == "# Working paper 3\n"
+    assert r.headers["content-type"].startswith("text/markdown")
+    assert 'attachment; filename="working-paper-3.md"' == r.headers["content-disposition"]
+
+
+def test_sample_empty_period_is_explained():
+    body = {"errors": [{"code": "period_empty", "field": "period", "message": "x"}]}
+    html = client(sample_api(422, body)).post("/sample", data=SAMPLE_FORM).text
+    assert ERROR_MESSAGES["period_empty"] in html
+
+
+def test_sample_field_error_next_to_its_control():
+    body = {"errors": [{"code": "field_invalid", "field": "k", "message": "x"}]}
+    html = client(sample_api(422, body)).post("/sample", data=SAMPLE_FORM).text
+    assert 'id="err-k-1"' in html and "Please check this field" in html
+
+
+def test_sample_503_shows_warming_up():
+    html = (
+        client(sample_api(503, {"detail": "model not ready"}))
+        .post("/sample", data=SAMPLE_FORM)
+        .text
+    )
+    assert "warming up" in html
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        [],
+        {**PAPER, "selected": "x"},
+        {**PAPER, "selected": [{**PAPER["selected"][0], "score": 2}]},
+        {**PAPER, "selected": [{**PAPER["selected"][0], "reasons": [{"code": "weekend"}]}]},
+        {k: v for k, v in PAPER.items() if k != "data_hash"},
+        {**PAPER, "id": "3"},
+    ],
+)
+def test_malformed_paper_shows_unavailable(body):
+    html = client(sample_api(200, body)).post("/sample", data=SAMPLE_FORM).text
+    assert "unavailable" in html and "Selected entries" not in html
+
+
+def test_sample_markdown_unknown_paper_is_404():
+    def handler(request):
+        return httpx.Response(404, json={"detail": "working paper not found"})
+
+    assert client(make_app(handler)).get("/sample/8.md").status_code == 404
