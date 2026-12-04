@@ -99,11 +99,16 @@ _DATE_COLUMNS = ("document_date", "posting_date", "entered_date")
 
 
 class DataValidationError(ValueError):
-    """A ledger breaks the data contract. ``code`` is a stable identifier, set at the raise site."""
+    """A ledger breaks the data contract. ``code`` is a stable identifier, set at the raise site.
 
-    def __init__(self, code: str, message: str) -> None:
+    ``column``, when set, names the offending column; it is written at the raise site too, never
+    read from the message.
+    """
+
+    def __init__(self, code: str, message: str, *, column: str | None = None) -> None:
         super().__init__(message)
         self.code = code
+        self.column = column
 
 
 def _ids(values, limit: int = 5) -> str:
@@ -269,9 +274,13 @@ def validate_ledger(
 def _validate_dates(df: pd.DataFrame) -> None:
     for col in _DATE_COLUMNS:
         if not pd.api.types.is_datetime64_any_dtype(df[col]):
-            raise DataValidationError("date_incoherent", f"column {col}: must be a datetime")
+            raise DataValidationError(
+                "date_incoherent", f"column {col}: must be a datetime", column=col
+            )
         if df[col].dt.tz is not None:
-            raise DataValidationError("date_incoherent", f"column {col}: must be timezone-naive")
+            raise DataValidationError(
+                "date_incoherent", f"column {col}: must be timezone-naive", column=col
+            )
     posting = df["posting_date"].dt.normalize()
     document = df["document_date"].dt.normalize()
     entered = df["entered_date"]
@@ -281,6 +290,7 @@ def _validate_dates(df: pd.DataFrame) -> None:
             "date_incoherent",
             f"column posting_date: outside fiscal years {FISCAL_YEARS[0]}-{FISCAL_YEARS[-1]} "
             f"(entries: {_ids(df.loc[out_of_year, 'posting_id'])})",
+            column="posting_date",
         )
     bad = document > posting
     if bad.any():
@@ -288,6 +298,7 @@ def _validate_dates(df: pd.DataFrame) -> None:
             "date_incoherent",
             "column document_date: after posting_date "
             f"(entries: {_ids(df.loc[bad, 'posting_id'])})",
+            column="document_date",
         )
     bad = entered.dt.normalize() < document
     if bad.any():
@@ -295,6 +306,7 @@ def _validate_dates(df: pd.DataFrame) -> None:
             "date_incoherent",
             "column entered_date: before document_date "
             f"(entries: {_ids(df.loc[bad, 'posting_id'])})",
+            column="entered_date",
         )
 
 

@@ -193,8 +193,7 @@ LEDGER_ERRORS: dict[str, tuple[str, str]] = {
     "tax_rate_invalid": ("field_invalid", "lines"),
     "value_type_invalid": ("field_invalid", "lines"),
     "value_missing": ("field_invalid", "lines"),
-    # Most often a posting date outside the fiscal years; the code does not say which date
-    # rule failed, so the error is reported on the posting date.
+    # Fallback field only: the date rules set ``DataValidationError.column`` to the date at fault.
     "date_incoherent": ("field_invalid", "posting_date"),
 }
 LEDGER_FALLBACK = ("field_invalid", "body")
@@ -214,6 +213,8 @@ def pydantic_error(err: dict) -> dict:
     field = ".".join(loc) or "body"
     kind = err.get("type", "")
     message = err.get("msg") or _FALLBACK_MESSAGE
+    if kind == "json_invalid":  # the body is not valid JSON: the whole body is at fault
+        return error("field_invalid", "body", message)
     if kind in _CUSTOM_CODES:
         return error(kind, field, message)
     if kind == "missing" and len(loc) == 3 and loc[0] == "lines":
@@ -221,6 +222,7 @@ def pydantic_error(err: dict) -> dict:
     return error("field_invalid", field, message)
 
 
-def ledger_error(code: str, message: str) -> dict:
+def ledger_error(code: str, message: str, column: str | None = None) -> dict:
+    """Contract error of a ``DataValidationError``; its ``column``, when set, is the field."""
     contract_code, field = LEDGER_ERRORS.get(code, LEDGER_FALLBACK)
-    return error(contract_code, field, message)
+    return error(contract_code, column or field, message)

@@ -174,7 +174,7 @@ def create_app(
         try:
             validate_ledger(frame, mode="serving")
         except DataValidationError as exc:
-            raise ContractError([ledger_error(exc.code, str(exc))]) from None
+            raise ContractError([ledger_error(exc.code, str(exc), exc.column)]) from None
         served = holder.current()
         if served is None:
             return None

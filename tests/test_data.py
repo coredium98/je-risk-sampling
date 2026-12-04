@@ -419,6 +419,24 @@ def test_incoherent_dates_fail(column, value):
     _fails(ledger, "date_incoherent", column)
 
 
+@pytest.mark.parametrize(
+    "column,value",
+    [
+        ("posting_date", "2025-01-01"),
+        ("document_date", "2023-05-03"),
+        ("entered_date", "2023-05-01 23:59:59"),
+    ],
+)
+def test_incoherent_date_names_its_column(column, value):
+    ledger = _balanced("dt_1", 10.0)
+    ledger[column] = pd.to_datetime(value)
+    assert _fails(ledger, "date_incoherent", column).column == column
+
+
+def test_validation_error_column_defaults_to_none():
+    assert DataValidationError("value_missing", "x").column is None
+
+
 def test_entered_same_day_as_document_is_accepted():
     ledger = _balanced("dt_2", 10.0)
     ledger["entered_date"] = pd.to_datetime("2023-05-02 00:00:00")

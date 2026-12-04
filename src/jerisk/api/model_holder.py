@@ -14,7 +14,11 @@ so ``jerisk`` is always imported before a model loads and MLflow's bundled copy 
 the model would run the API's own feature code. Before a version is swapped in, its run's
 ``code_digest`` tag is therefore compared with the digest of the code this process runs
 (``code_digest(PACKAGE_DIR)``). A missing tag or a different digest refuses that version: it
-is a refresh failure like any other, and the previous model keeps serving.
+is a refresh failure like any other, and the previous model keeps serving. A refusal is
+counted and logged once: while the alias still points to the refused version with the same tag,
+later ticks skip it silently. A new alias value, or a changed tag on that version, is evaluated
+again. Load failures are not remembered: they may be transient and are retried, and counted,
+on every tick.
 """
 
 import logging
@@ -50,6 +54,8 @@ class ModelHolder:
             registry=registry,
         )
         self._served: ServedModel | None = None
+        # Last refused (version, code_digest tag): while the alias stays on it, it is skipped.
+        self._refused: tuple[str, str | None] | None = None
         self._lock = threading.Lock()
         self._refresh_lock = threading.Lock()
         self._stop = threading.Event()
@@ -88,8 +94,7 @@ class ModelHolder:
         """One refresh. True when the served version is the production one afterwards."""
         with self._refresh_lock:
             try:
-                self._refresh()
-                return True
+                return self._refresh()
             except Exception:  # any failure keeps the previous model serving
                 self.refresh_failures.inc()
                 logger.warning(
@@ -97,14 +102,17 @@ class ModelHolder:
                 )
                 return False
 
-    def _refresh(self) -> None:
+    def _refresh(self) -> bool:
         client = mlflow.MlflowClient()
         version = str(client.get_model_version_by_alias(REGISTERED_MODEL, PRODUCTION_ALIAS).version)
         if version == self.version:
-            return
+            return True
         run_id = client.get_model_version(REGISTERED_MODEL, version).run_id
         tag = client.get_run(run_id).data.tags.get("code_digest") if run_id else None
         if tag != self.running_digest:
+            if self._refused == (version, tag):
+                return False  # same refusal as last tick: already counted and logged
+            self._refused = (version, tag)
             raise CodeMismatchError(
                 f"version {version} was built from jerisk code with digest {tag!r}, "
                 f"but this API runs {self.running_digest!r}; refusing to serve it"
@@ -112,4 +120,6 @@ class ModelHolder:
         model = mlflow.pyfunc.load_model(f"models:/{REGISTERED_MODEL}/{version}")
         with self._lock:
             self._served = ServedModel(model, version)
+        self._refused = None
         logger.info("now serving %s version %s", REGISTERED_MODEL, version)
+        return True

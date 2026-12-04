@@ -494,3 +494,52 @@ def test_server_errors_are_counted(client, monkeypatch):
     with pytest.raises(RuntimeError):
         client.post("/score", json=VALID)
     assert metric_value(client, "api_errors_total") == before + 1
+
+
+# --- review fixes: date field precision, malformed JSON, stuck refused version -------------
+
+
+@pytest.mark.parametrize(
+    ("dates", "field"),
+    [
+        ({"posting_date": "2025-01-02", "document_date": "2025-01-02"}, "posting_date"),
+        ({"document_date": "2024-03-06", "entered_date": "2024-03-06T10:00:00"}, "document_date"),
+        ({"entered_date": "2024-03-04T10:00:00"}, "entered_date"),
+    ],
+    ids=["out_of_year", "document_after_posting", "entered_before_document"],
+)
+def test_each_date_rule_reports_its_own_field(client, dates, field):
+    r = client.post("/score", json=with_fields(VALID, **dates))
+    assert r.status_code == 422
+    assert [(e["code"], e["field"]) for e in r.json()["errors"]] == [("field_invalid", field)]
+
+
+def test_truncated_json_body_is_field_invalid_on_body(client):
+    r = client.post(
+        "/score",
+        content=b'{"posting_id": "t-1", "lines": [',
+        headers={"content-type": "application/json"},
+    )
+    assert r.status_code == 422
+    assert [(e["code"], e["field"]) for e in r.json()["errors"]] == [("field_invalid", "body")]
+
+
+def test_a_refused_version_counts_once(registry, rt_model):
+    from prometheus_client import CollectorRegistry
+
+    from jerisk.api.model_holder import ModelHolder
+
+    register(rt_model)
+    holder = ModelHolder(refresh_seconds=60, registry=CollectorRegistry())
+    assert holder.refresh() and holder.version == "1"
+    refused = register(ConstantModel(0.99), digest="0" * 64)
+    assert not holder.refresh()
+    assert not holder.refresh()
+    assert holder.refresh_failures._value.get() == 1
+    assert holder.version == "1"
+    newer = register(ConstantModel(0.5), digest="1" * 64)  # a new alias value is evaluated
+    assert newer != refused
+    assert not holder.refresh()
+    assert holder.refresh_failures._value.get() == 2
+    register(ConstantModel(0.42))  # matching digest: served
+    assert holder.refresh() and holder.version == "4"
