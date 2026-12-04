@@ -176,9 +176,7 @@ def test_replay_order_fields_outcomes_and_rejection(years, monkeypatch, tmp_path
     assert len(rows) == 11
     assert set(rows) == {p["posting_id"] for p in sent} - {rejected_id}
     assert replay() == 0
-    assert len(sent) == 14 and sent[-1]["posting_id"] == rejected_id
-    assert replay() == 0
-    assert len(sent) == 14
+    assert len(sent) == 13  # The rejected entry is behind the last recorded position.
 
 
 @pytest.mark.parametrize("value", [b"onn", b"", b"\xff"])
@@ -196,3 +194,50 @@ def test_invalid_drift_control_keeps_previous_setting(value, tmp_path, monkeypat
     path.write_text("off")
     now[0] = 120
     assert not toggle.read()
+
+
+def test_restart_with_drift_enabled_resumes_after_last_recorded_entry(years, monkeypatch, tmp_path):
+    stream = years[1]
+    stream = stream[stream.posting_id.isin(stream.posting_id.unique()[:40])]
+    schedule = (
+        inject_manipulation(stream, 0.3, np.random.default_rng(42))
+        .sort_values("posting_date", kind="stable")
+        .drop_duplicates("posting_id")
+        .reset_index(drop=True)
+    )
+    first_injection = schedule.index[schedule.is_injected.eq(1)][0]
+    checkpoint = schedule.index[(schedule.index > first_injection) & schedule.is_injected.eq(0)][0]
+    prefix = schedule.iloc[: checkpoint + 1]
+    originals = prefix.loc[prefix.is_injected.eq(0), "posting_id"].tolist()
+    suffix = schedule.iloc[checkpoint + 1 :]
+    assert suffix.is_injected.any()
+    sent = []
+    control = tmp_path / "drift"
+
+    def api(request):
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ready"})
+        if len(sent) == len(originals) and not control.exists():
+            raise RuntimeError("simulated stop")
+        posting_id = json.loads(request.content)["posting_id"]
+        sent.append(posting_id)
+        return httpx.Response(200, json={"posting_id": posting_id})
+
+    mock_client(monkeypatch, api)
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE ground_truth(posting_id TEXT PRIMARY KEY, label, marking, is_injected, sent_at, released_at)"
+            )
+        )
+
+    def replay():
+        return run.replay(stream, "http://api", 100000, False, engine=engine, control=control)
+
+    with pytest.raises(RuntimeError, match="simulated stop"):
+        replay()
+    assert sent == originals
+    control.write_text("on")
+    assert replay() == 0
+    assert sent[len(originals) :] == suffix.posting_id.tolist()
