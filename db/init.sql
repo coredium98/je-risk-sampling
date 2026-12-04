@@ -39,6 +39,48 @@ CREATE TABLE monitoring_metrics (
     PRIMARY KEY (window_end, kind, metric)
 );
 
+-- Monitoring (Task 9a): prepared windows and references, written by the flows container
+-- (jerisk) and read by the monitoring container (Evidently). See src/jerisk/monitoring/tables.py.
+CREATE TABLE monitoring_references (
+    model_version text PRIMARY KEY,
+    numerical_columns jsonb NOT NULL,
+    categorical_columns jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE monitoring_reference_rows (
+    model_version text NOT NULL REFERENCES monitoring_references,
+    posting_id text NOT NULL,
+    features jsonb NOT NULL,
+    PRIMARY KEY (model_version, posting_id)
+);
+
+CREATE TABLE monitoring_passes (
+    window_end timestamptz NOT NULL,
+    kind text NOT NULL CHECK (kind IN ('data', 'performance')),
+    window_start timestamptz NOT NULL,
+    model_version text NOT NULL REFERENCES monitoring_references,
+    status text NOT NULL CHECK (status IN ('ok', 'insufficient_data', 'single_class')),
+    n_entries integer NOT NULL CHECK (n_entries >= 0),
+    prepared_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (window_end, kind)
+);
+
+CREATE TABLE monitoring_window_rows (
+    window_end timestamptz NOT NULL,
+    posting_id text NOT NULL,
+    score double precision NOT NULL CHECK (score BETWEEN 0 AND 1),
+    features jsonb NOT NULL,
+    PRIMARY KEY (window_end, posting_id)
+);
+
+CREATE TABLE monitoring_window_labels (
+    window_end timestamptz NOT NULL,
+    posting_id text NOT NULL,
+    label integer NOT NULL CHECK (label IN (0, 1)),
+    PRIMARY KEY (window_end, posting_id)
+);
+
 CREATE TABLE retraining_events (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     window_end timestamptz NOT NULL UNIQUE,

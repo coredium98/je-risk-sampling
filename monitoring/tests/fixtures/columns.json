@@ -1,0 +1,40 @@
+{
+  "numerical": [
+    "amount_total",
+    "amount_log",
+    "amount_pct_in_account",
+    "posting_hour",
+    "delay_post_to_entry_days"
+  ],
+  "categorical": [
+    "first_digit",
+    "is_round_100",
+    "n_lines",
+    "n_debit_lines",
+    "n_credit_lines",
+    "n_accounts",
+    "account_1000",
+    "account_1100",
+    "account_1400",
+    "account_1576",
+    "account_1600",
+    "account_3400",
+    "account_4100",
+    "account_4120",
+    "account_4130",
+    "account_4710",
+    "account_unknown",
+    "tax_rate_max",
+    "user_Alice",
+    "user_Bob",
+    "user_Charlie",
+    "user_David",
+    "user_Fred",
+    "user_Max",
+    "user_unknown",
+    "has_text",
+    "is_weekend",
+    "is_after_hours",
+    "delay_doc_to_post_days"
+  ]
+}

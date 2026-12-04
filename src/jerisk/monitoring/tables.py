@@ -1,0 +1,123 @@
+"""Tables the monitoring flow reads and writes.
+
+They are created by ``db/init.sql`` in Compose and CI; ``metadata`` mirrors them so unit tests
+can create them on SQLite with ``create_schema`` (with the API tables of ``jerisk.api.db``).
+
+Prepared data, read by the ``monitoring`` container (Evidently, pandas 2, no ``jerisk``):
+
+- ``monitoring_references``: one row per model version, with the column kinds Evidently needs;
+  ``monitoring_reference_rows``: that version's 2023 reference feature table, one row per entry.
+- ``monitoring_passes``: one row per ``(window_end, kind)`` pass, ``kind`` in ``data`` or
+  ``performance``, written once; ``status`` is the window's drift or performance status.
+- ``monitoring_window_rows``: the window's entries (latest prediction per ``posting_id``),
+  their score and their features as the scoring model sees them, written with the data pass;
+  ``monitoring_window_labels``: the labels released by the performance pass.
+
+Features are stored as one JSON object per entry: the feature columns depend on the model
+version (its account and user vocabularies), so a fixed relational layout cannot hold them, and
+one row per entry keeps the labels a plain join on ``(window_end, posting_id)``.
+"""
+
+import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.engine import Connection, Engine
+
+from jerisk.api import db as api_db
+
+_JSON = sa.JSON().with_variant(postgresql.JSONB(), "postgresql")
+_TS = sa.DateTime(timezone=True)
+
+metadata = sa.MetaData()
+
+ground_truth = sa.Table(
+    "ground_truth",
+    metadata,
+    sa.Column("posting_id", sa.Text, primary_key=True),
+    sa.Column("label", sa.Integer, nullable=False),
+    sa.Column("marking", sa.SmallInteger, nullable=False),
+    sa.Column("is_injected", sa.SmallInteger, nullable=False, server_default="0"),
+    sa.Column("sent_at", _TS, nullable=False),
+    sa.Column("released_at", _TS, nullable=False),
+)
+
+monitoring_metrics = sa.Table(
+    "monitoring_metrics",
+    metadata,
+    sa.Column("window_end", _TS, primary_key=True),
+    sa.Column("kind", sa.Text, primary_key=True),
+    sa.Column("metric", sa.Text, primary_key=True),
+    sa.Column("value", sa.Float),
+    sa.Column("status", sa.Text, nullable=False),
+    sa.Column("details", _JSON, nullable=False),
+)
+
+monitoring_references = sa.Table(
+    "monitoring_references",
+    metadata,
+    sa.Column("model_version", sa.Text, primary_key=True),
+    sa.Column("numerical_columns", _JSON, nullable=False),
+    sa.Column("categorical_columns", _JSON, nullable=False),
+    sa.Column("created_at", _TS, nullable=False),
+)
+
+monitoring_reference_rows = sa.Table(
+    "monitoring_reference_rows",
+    metadata,
+    sa.Column(
+        "model_version",
+        sa.Text,
+        sa.ForeignKey("monitoring_references.model_version"),
+        primary_key=True,
+    ),
+    sa.Column("posting_id", sa.Text, primary_key=True),
+    sa.Column("features", _JSON, nullable=False),
+)
+
+monitoring_passes = sa.Table(
+    "monitoring_passes",
+    metadata,
+    sa.Column("window_end", _TS, primary_key=True),
+    sa.Column("kind", sa.Text, primary_key=True),
+    sa.Column("window_start", _TS, nullable=False),
+    sa.Column(
+        "model_version",
+        sa.Text,
+        sa.ForeignKey("monitoring_references.model_version"),
+        nullable=False,
+    ),
+    sa.Column("status", sa.Text, nullable=False),
+    sa.Column("n_entries", sa.Integer, nullable=False),
+    sa.Column("prepared_at", _TS, nullable=False),
+)
+
+monitoring_window_rows = sa.Table(
+    "monitoring_window_rows",
+    metadata,
+    sa.Column("window_end", _TS, primary_key=True),
+    sa.Column("posting_id", sa.Text, primary_key=True),
+    sa.Column("score", sa.Float, nullable=False),
+    sa.Column("features", _JSON, nullable=False),
+)
+
+monitoring_window_labels = sa.Table(
+    "monitoring_window_labels",
+    metadata,
+    sa.Column("window_end", _TS, primary_key=True),
+    sa.Column("posting_id", sa.Text, primary_key=True),
+    sa.Column("label", sa.Integer, nullable=False),
+)
+
+
+def create_schema(engine: Engine) -> None:
+    """Create the API and monitoring tables (unit tests; Compose and CI use ``db/init.sql``)."""
+    api_db.create_schema(engine)
+    metadata.create_all(engine)
+
+
+def insert_ignoring_conflicts(conn: Connection, table: sa.Table):
+    """``INSERT ... ON CONFLICT DO NOTHING`` on the table's primary key (Postgres or SQLite)."""
+    dialects = {"postgresql": postgresql, "sqlite": sqlite}
+    if conn.dialect.name not in dialects:
+        raise ValueError(f"unsupported database dialect {conn.dialect.name!r}")
+    keys = [column.name for column in table.primary_key.columns]
+    return dialects[conn.dialect.name].insert(table).on_conflict_do_nothing(index_elements=keys)
