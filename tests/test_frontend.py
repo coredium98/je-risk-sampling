@@ -618,6 +618,8 @@ def test_visible_text_filter_keeps_autoescape():
 
 @pytest.mark.parametrize("decision", ["accept", "overrule"])
 def test_feedback_form_uses_returned_id_and_posts_reason(decision):
+    submissions = []
+
     def handler(r):
         if r.url.path == "/health":
             return ready_health()
@@ -631,6 +633,7 @@ def test_feedback_form_uses_returned_id_and_posts_reason(decision):
                     "model_version": "1",
                 },
             )
+        submissions.append(r)
         assert r.url.path == "/feedback"
         assert json.loads(r.content) == {
             "posting_id": "api-generated",
@@ -648,7 +651,12 @@ def test_feedback_form_uses_returned_id_and_posts_reason(decision):
         "/feedback",
         data={"posting_id": "api-generated", "decision": decision, "reason": "Checked invoice"},
     )
-    assert "Feedback recorded" in page.get_data(as_text=True)
+    assert page.status_code == 303
+    for _ in range(2):
+        receipt = browser.get(page.location)
+        assert "Feedback recorded" in receipt.text
+        assert 'href="/"' in receipt.text
+    assert len(submissions) == 1
 
 
 @pytest.mark.parametrize(
@@ -673,3 +681,12 @@ def test_feedback_form_displays_contract_error(status, code, field, expected):
     html = page.get_data(as_text=True)
     assert expected in html and "internal text" not in html
     assert "reason to retain" in html
+
+
+def test_feedback_reason_maxlength():
+    page = (
+        make_app(lambda r: httpx.Response(422, json={"errors": []}))
+        .test_client()
+        .post("/feedback", data={"reason": "Retained"})
+    )
+    assert re.search(r'<textarea[^>]*maxlength="1000"', page.text)

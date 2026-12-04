@@ -855,7 +855,14 @@ def test_unknown_feedback_id_and_openapi(client_no_model):
         "/feedback", json={"posting_id": "absent", "decision": "accept", "reason": "Checked"}
     )
     assert r.status_code == 404
-    assert r.json()["errors"][0]["code"] == "posting_id_unknown"
+    import api_contract
+
+    assert (
+        r.json()["errors"][0]["code"]
+        == api_contract.POSTING_ID_UNKNOWN_CODE
+        == "posting_id_unknown"
+    )
+    assert api_contract.POSTING_ID_UNKNOWN_CODE not in ERROR_CODES
     assert r.json()["errors"][0]["field"] == "posting_id"
     assert 'api_feedback_total{decision="accept"} 0.0' in client_no_model.get("/metrics").text
     spec = client_no_model.get("/openapi.json").json()["paths"]["/feedback"]["post"]
@@ -874,6 +881,10 @@ def test_unknown_feedback_id_and_openapi(client_no_model):
         ("reason", " \t"),
         ("reason", "a" * 1001),
         ("reason", None),
+        ("reason", "\x1b[2J\u202e"),
+        ("reason", "memo\u202e"),
+        ("reason", "\u200b"),
+        ("reason", " \ufe0f"),
         ("reason", "a\x00b"),
         ("posting_id", 123),
         ("posting_id", " "),
@@ -886,3 +897,19 @@ def test_invalid_feedback(client_no_model, field, value):
     e = r.json()["errors"][0]
     assert (e["code"], e["field"]) == ("field_invalid", field)
     assert e["message"] and e["code"] in ERROR_CODES
+
+
+@pytest.mark.parametrize(
+    ("path", "raw"),
+    [
+        ("/score", b'{"lines":[{"amount":1,"amount":2}]}'),
+        ("/sample", b'{"k":1,"k":2}'),
+        ("/feedback", b'{"decision":"accept","decision":"overrule"}'),
+    ],
+)
+def test_duplicate_keys_rejected(client, path, raw):
+    response = client.post(path, content=raw)
+    assert response.status_code == 422
+    assert [(e["code"], e["field"]) for e in response.json()["errors"]] == [
+        ("field_invalid", "body")
+    ]

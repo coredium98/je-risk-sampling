@@ -4,7 +4,7 @@
     <p>Posting ID: {{ posting_id | visible }}</p>
     <input type="hidden" name="posting_id" value="{{ posting_id }}">
     <label for="feedback_reason">Reason (required, up to 1,000 characters)</label>
-    <textarea id="feedback_reason" name="reason" required>{{ reason }}</textarea>
+    <textarea id="feedback_reason" name="reason" required maxlength="1000">{{ reason }}</textarea>
     <p><button type="submit" name="decision" value="accept">Accept</button>
        <button type="submit" name="decision" value="overrule">Overrule</button></p>
   </fieldset>

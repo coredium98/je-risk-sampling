@@ -42,6 +42,10 @@ def message_for(code: object) -> str:
     return ERROR_MESSAGES["field_invalid"]
 
 
+POSTING_ID_UNKNOWN_CODE = "posting_id_unknown"
+POSTING_ID_UNKNOWN_MESSAGE = "No scored entry has this posting ID."
+
+
 # 409, not a 422: a different entry is already stored under this posting_id. It is not a
 # validation failure, so it stays outside ERROR_CODES and the user is asked for another ID.
 POSTING_ID_CONFLICT_CODE = "posting_id_conflict"
