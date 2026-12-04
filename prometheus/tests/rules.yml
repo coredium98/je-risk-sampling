@@ -1,0 +1,38 @@
+# The Prometheus queries of grafana/provisioning/alerting/alerts.yml as Prometheus rules, so that
+# promtool can test them (api-alerts.test.yml). Prometheus does not load this file: it is a test
+# fixture. Each "expr" is identical to its Grafana query (checked by
+# tests/test_observability_config.py); the alerting rules mirror the Grafana conditions.
+groups:
+  - name: grafana-api-alerts-mirror
+    rules:
+      # "API degraded", query A.
+      - record: jrs:score_error_share:5m
+        expr: >-
+          sum(increase(api_score_outcomes_total{outcome="error"}[5m]))
+          / clamp_min(sum(increase(api_score_outcomes_total[5m])), 1)
+      # "API degraded", query B.
+      - record: jrs:score_latency_p95:5m
+        expr: >-
+          (histogram_quantile(0.95, sum by (le)
+          (rate(api_request_latency_seconds_bucket{endpoint="/score"}[5m]))) >= 0)
+          or (sum(rate(api_request_latency_seconds_bucket{endpoint="/score",le="+Inf"}[5m])) * 0)
+      # "API down", query A.
+      - record: jrs:api_down
+        expr: (up{job="api"} == bool 0) and (max_over_time(up{job="api"}[1d]) == 1)
+      # "API telemetry missing", query A.
+      - record: jrs:api_telemetry_missing
+        expr: >-
+          max(absent(up{job="api"})
+          or on() (max(up{job="api"}) == 1
+          unless on() (count(api_score_outcomes_total{job="api",outcome="success"})
+          and on() count(api_score_outcomes_total{job="api",outcome="error"})
+          and on() count(api_request_latency_seconds_count{job="api",endpoint="/score"})
+          and on() count(api_request_latency_seconds_bucket{job="api",endpoint="/score",le="+Inf"}))))
+
+      # Grafana conditions, without the 1m pending period (a Grafana setting, not a query).
+      - alert: APIDegraded
+        expr: jrs:score_error_share:5m > 0.05 or jrs:score_latency_p95:5m > 1
+      - alert: APIDown
+        expr: jrs:api_down == 1
+      - alert: APITelemetryMissing
+        expr: jrs:api_telemetry_missing == 1

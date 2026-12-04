@@ -7,6 +7,8 @@ Endpoints:
   ``{"posting_id", "score", "band", "model_version"}``. Validation failures answer 422 with the
   contract body ``{"errors": [{"code", "field", "message"}]}``; no served model answers 503
   ``{"code": "model_not_ready", "detail": "model not ready"}``.
+- ``POST /feedback``: append an accept/overrule decision and reason for a scored posting ID.
+  Answers 201 after commit, 404 for an unknown posting ID or 422 for invalid input.
 - ``POST /sample``: Build-a-sample mode (``jerisk.sampling.working_paper``). The body
   ``{"period_start", "period_end", "k"}`` (``schemas.SampleIn``) is validated like ``/score``'s
   (422 contract); the period's stored entries are re-scored under the current version, the K
@@ -21,7 +23,8 @@ Endpoints:
 - ``GET /health``: ``{"status": "ready" | "not_ready", "model_version"}``.
 - ``GET /metrics``: Prometheus metrics ``api_requests_total{endpoint,status}``,
   ``api_request_latency_seconds{endpoint}``, ``api_errors_total`` (responses with status 500 or
-  more, unhandled exceptions included) and ``api_model_refresh_failures_total``.
+  more, unhandled exceptions included), ``api_model_refresh_failures_total`` and
+  ``api_feedback_total{decision}``.
 
 Re-scoring a stored ``posting_id`` with the identical entry adds a prediction; a different
 entry under it answers 409 ``{"errors": [{"code": "posting_id_conflict", "field":
@@ -56,6 +59,7 @@ from jerisk.api import db
 from jerisk.api.model_holder import ModelHolder
 from jerisk.api.schemas import (
     EntryRejected,
+    FeedbackIn,
     HealthOut,
     JournalEntryIn,
     SampleIn,
@@ -64,12 +68,14 @@ from jerisk.api.schemas import (
     error,
     ledger_error,
     parse_entry,
+    parse_feedback,
     parse_sample,
 )
 from jerisk.data.schema import DataValidationError, validate_ledger
 from jerisk.sampling import working_paper
 
 DEFAULT_REFRESH_SECONDS = 60
+SCORE_PATH = "/score"
 
 logger = logging.getLogger(__name__)
 
@@ -191,10 +197,28 @@ def create_app(
         ["endpoint", "status"],
         registry=registry,
     )
+    feedback_total = Counter(
+        "api_feedback", "Committed feedback decisions.", ["decision"], registry=registry
+    )
+    for decision in ("accept", "overrule"):
+        feedback_total.labels(decision=decision)
     latency = Histogram(
         "api_request_latency_seconds", "Request latency.", ["endpoint"], registry=registry
     )
     errors_total = Counter("api_errors", "Responses with status >= 500.", registry=registry)
+    # /score outcomes for the "API degraded" alert: error = a 5xx response, success = any other
+    # response. Both children, and the /score latency child, are created here at 0, before any
+    # traffic: Prometheus then sees a first burst of errors as an increase from 0, and an idle
+    # API exports its /score series (missing series mean missing telemetry, not idleness).
+    score_outcomes = Counter(
+        "api_score_outcomes",
+        "/score responses by outcome: error (status >= 500) or success.",
+        ["outcome"],
+        registry=registry,
+    )
+    for outcome in ("success", "error"):
+        score_outcomes.labels(outcome=outcome)
+    latency.labels(endpoint=SCORE_PATH)
     holder = holder or ModelHolder(refresh_seconds, registry=registry)
     engine = db.create_engine(database_url)
 
@@ -223,6 +247,8 @@ def create_app(
             latency.labels(endpoint=endpoint).observe(time.perf_counter() - start)
             if status >= 500:
                 errors_total.inc()
+            if endpoint == SCORE_PATH:
+                score_outcomes.labels(outcome="error" if status >= 500 else "success").inc()
 
     @app.exception_handler(db.PostingIdConflict)
     async def on_posting_id_conflict(request: Request, exc: db.PostingIdConflict):
@@ -263,7 +289,7 @@ def create_app(
     # The body is read raw and validated by ``parse_entry`` (exact decimals, contract errors for
     # undecodable bodies) rather than by FastAPI's float-based JSON parsing.
     @app.post(
-        "/score",
+        SCORE_PATH,
         response_model=ScoreOut,
         openapi_extra={
             "requestBody": {
@@ -282,6 +308,42 @@ def create_app(
         if result is None:
             return JSONResponse(status_code=503, content=NOT_READY)
         return result
+
+    @app.post(
+        "/feedback",
+        status_code=201,
+        response_class=Response,
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {"application/json": {"schema": _inline_schema(FeedbackIn)}},
+            }
+        },
+        responses={
+            404: {"description": "Unknown posting ID", "content": _ERRORS_CONTENT},
+            422: {"description": "Invalid feedback", "content": _ERRORS_CONTENT},
+        },
+    )
+    async def feedback(request: Request):
+        decision = parse_feedback(await request.body())
+        stored = await run_in_threadpool(
+            db.store_feedback, engine, decision.posting_id, decision.decision, decision.reason
+        )
+        if not stored:
+            return JSONResponse(
+                status_code=404,
+                content={
+                    "errors": [
+                        error(
+                            "posting_id_unknown",
+                            "posting_id",
+                            "No scored entry has this posting ID.",
+                        )
+                    ]
+                },
+            )
+        feedback_total.labels(decision=decision.decision).inc()
+        return Response(status_code=201)
 
     def sample_paper(raw: bytes) -> tuple[int, dict]:
         """``(status, body)``: 200 and the paper, or 503 when no served model can build one."""

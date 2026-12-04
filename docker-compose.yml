@@ -21,9 +21,13 @@ services:
       POSTGRES_DB: jerisk
       POSTGRES_USER: ${POSTGRES_USER:-jerisk}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-jerisk-dev}
+      # Read-only role for Grafana, created by db/zz-grafana-readonly.sh.
+      GRAFANA_PG_USER: ${GRAFANA_PG_USER:-grafana_ro}
+      GRAFANA_PG_PASSWORD: ${GRAFANA_PG_PASSWORD:-grafana-ro-dev}
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - ./db/zz-grafana-readonly.sh:/docker-entrypoint-initdb.d/zz-grafana-readonly.sh:ro
     healthcheck:
       <<: *health
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d jerisk"]
@@ -174,9 +178,55 @@ services:
       api: {condition: service_healthy}
     restart: on-failure
 
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    healthcheck:
+      <<: *health
+      test: [CMD, wget, -q, -O, /dev/null, "http://localhost:9090/-/ready"]
+
+  alert-sink:
+    build:
+      context: alert_sink
+    image: ${COMPOSE_PROJECT_NAME:-jerisk}-alert-sink:local
+    healthcheck:
+      <<: *health
+      test: [CMD, python, -c, "import urllib.request as u; u.urlopen('http://localhost:8080/health', timeout=3)"]
+
+  grafana:
+    image: grafana/grafana:13.3.1
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-jerisk-dev}
+      # Links in alert notifications follow the published port.
+      GF_SERVER_ROOT_URL: http://localhost:${GRAFANA_PORT:-3000}/
+      # The read-only role, read by the PostgreSQL data source (datasources.yml).
+      GRAFANA_PG_USER: ${GRAFANA_PG_USER:-grafana_ro}
+      GRAFANA_PG_PASSWORD: ${GRAFANA_PG_PASSWORD:-grafana-ro-dev}
+    volumes:
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/provisioning/alerting:/etc/grafana/provisioning/alerting:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    depends_on:
+      postgres: {condition: service_healthy}
+      prometheus: {condition: service_healthy}
+      alert-sink: {condition: service_healthy}
+    healthcheck:
+      <<: *health
+      test: [CMD, wget, -q, -O, /dev/null, "http://localhost:3000/api/health"]
+
 volumes:
   postgres-data:
   mlflow-artifacts:
   prefect-data:
   dib-cache:
   simulator-control:
+  prometheus-data:
+  grafana-data:

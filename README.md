@@ -114,6 +114,18 @@ The training flow (`python -m jerisk.training.flow --register`) is a Prefect flo
 
 Run `docker compose down` to stop the stack and preserve its data. Adding `-v` removes the project volumes, including both databases, model artifacts, Prefect history and the downloaded ledger.
 
+## Dashboards and alerts
+
+Prometheus, Grafana and the alert receiver start with the rest of the stack. They're provisioned from files in [`prometheus/prometheus.yml`](prometheus/prometheus.yml) and [`grafana/provisioning/`](grafana/provisioning/).
+
+- [Prometheus](http://localhost:9090) scrapes the API's `/metrics` every 15 seconds. **Status → Target health** shows the `api` target as UP once the API has started.
+- [Grafana](http://localhost:3000) logs in as `admin` / `jerisk-dev` (dev defaults; override with `GRAFANA_ADMIN_USER` and `GRAFANA_ADMIN_PASSWORD`). Open **Dashboards → JE risk sampling** for request rate, p50/p95 latency, error rate and model refresh failures.
+- The **API degraded** alert fires when more than 5% of `/score` responses are server errors over the last 5 minutes, or when `/score` p95 latency over the last 5 minutes is above 1 s, for at least 1 minute. An idle API is healthy: it exports its `/score` series at 0 from startup, so a first burst of errors counts too. The **API down** alert fires when an API that Prometheus has seen up can't be scraped for 1 minute, and keeps firing until a scrape succeeds again, however long the outage (as long as Grafana keeps its own data volume). It doesn't fire during the first start, while the API doesn't exist yet. It does fire after `docker compose down` and `up` within a day of the last run, while the API waits for bootstrap, because the API really is down then. The **API telemetry missing** alert (a warning, distinct from an outage) fires when Prometheus has no API target, or scrapes the API but misses any of the `/score` series the other alerts read: the success or error outcome counter, the latency count, or the latency histogram buckets that p95 is computed from. The Prometheus queries of these alerts are tested with `promtool` in [`prometheus/tests/`](prometheus/tests/). Grafana sends every notification to the `alert-sink` webhook, which writes one JSON line per notification. To see them, run `docker compose logs alert-sink | grep '"event": "notification"'`.
+
+Grafana reads the `jerisk` database through a read-only role (`GRAFANA_PG_USER` / `GRAFANA_PG_PASSWORD`, default `grafana_ro` / `grafana-ro-dev`). The role can select from every table, including tables added later, but can't write, create tables, temporary tables or large objects, or connect to any other database (`mlflow`, `postgres`, `template1`). Postgres creates the role only when it initialises an empty data volume. If your volumes were created before this change, run `docker compose down -v` once to recreate them; this deletes the stack's data.
+
+Ports default to 9090 and 3000 on 127.0.0.1. Override them with `PROMETHEUS_PORT` and `GRAFANA_PORT`; links in alert notifications follow `GRAFANA_PORT`.
+
 ## Tools
 
 _To be completed._
@@ -220,3 +232,22 @@ its volume is created. On a stack started before monitoring was added, run
 `docker compose down -v` once to recreate the volumes. This deletes the databases and the
 downloaded ledger, and the next start trains again. Until then the `monitoring` service keeps
 restarting.
+
+### Review a score
+
+After scoring an entry, enter a reason (1–1,000 characters, at least one visible
+character; control and format characters are rejected except for tab and line endings) and choose **Accept** or **Overrule**. Each successful `POST /feedback` appends
+the decision and its reason to the entry’s review history. Feedback applies to the posting ID,
+including when that entry has been scored more than once.
+
+The **human-vs-model disagreement rate** is the fraction of reviewed entries whose latest
+decision is **Overrule**, across all stored feedback. The greatest feedback ID determines
+the latest decision for each entry. Later decisions can change the rate while preserving the
+audit trail. With no reviewed entries, the rate is undefined (SQL `NULL`).
+
+For the Grafana Stat panel, use the PostgreSQL datasource and the
+[windowed disagreement rate query](db/disagreement_rate_window.sql) in Table format with the 0–1 percent unit.
+It counts the latest decision per entry among decisions made inside the selected time range.
+An empty range returns SQL `NULL`. The [lifetime query](db/disagreement_rate.sql) uses the full history.
+The API also exports `api_feedback_total` with the decision label `accept` or `overrule` as two cumulative
+event counts per process. Repeat decisions increment these counters.
