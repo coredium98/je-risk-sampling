@@ -673,3 +673,17 @@ def test_out_of_range_number_tokens_answer_like_their_quoted_form(client, token)
     quoted = client.post("/score", json=with_amount(VALID, token))
     assert unquoted.status_code == quoted.status_code == 422
     assert unquoted.json() == quoted.json()
+
+
+@pytest.mark.parametrize("field", ["posting_id", "user"])
+@pytest.mark.parametrize("token", [f"1e{decimal.MAX_EMAX + 1}", "9" * 5000, "900"])
+def test_unquoted_numbers_are_never_accepted_as_identifiers(client, field, token):
+    """Codex re-review 2 of #14: an unquoted number must not become a string identifier."""
+    template = json.dumps({**VALID, field: "PLACEHOLDER"})
+    r = client.post(
+        "/score",
+        content=template.replace('"PLACEHOLDER"', token),
+        headers={"content-type": "application/json"},
+    )
+    assert r.status_code == 422
+    assert [(e["code"], e["field"]) for e in r.json()["errors"]] == [("field_invalid", field)]

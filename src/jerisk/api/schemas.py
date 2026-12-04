@@ -238,24 +238,40 @@ class EntryRejected(Exception):
         self.errors = errors
 
 
-def _exact_float(token: str) -> Decimal | str:
-    """A JSON number token as an exact ``Decimal``.
+class UnrepresentableNumber:
+    """A JSON number token that ``Decimal`` cannot represent (exponent beyond its range).
 
-    A token beyond ``Decimal``'s exponent range is kept as text, so field validation answers it
-    exactly as it answers the same number sent quoted.
+    It is neither a string nor a number, so a string field (``posting_id``, ``user``) rejects it
+    as a wrong type, and the amount validator answers it like the same token sent quoted
+    (``amount_not_numeric``).
     """
+
+    __slots__ = ("token",)
+
+    def __init__(self, token: str) -> None:
+        self.token = token
+
+    def __repr__(self) -> str:
+        return f"UnrepresentableNumber({self.token[:20]!r})"
+
+
+def _exact_float(token: str) -> Decimal | UnrepresentableNumber:
+    """A JSON number token as an exact ``Decimal``, or ``UnrepresentableNumber`` if out of range."""
     try:
         return Decimal(token)
     except InvalidOperation:
-        return token
+        return UnrepresentableNumber(token)
 
 
-def _exact_int(token: str) -> int | str:
-    """A JSON integer token; one longer than Python's int-parsing limit is kept as text."""
+def _exact_int(token: str) -> int | Decimal:
+    """A JSON integer token; one beyond Python's int-parsing digit limit stays an exact Decimal.
+
+    Either way it remains a number, so a string field still rejects it as a wrong type.
+    """
     try:
         return int(token)
     except ValueError:
-        return token
+        return Decimal(token)
 
 
 def parse_entry(raw: bytes) -> JournalEntryIn:
