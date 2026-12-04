@@ -739,3 +739,38 @@ def test_numeric_fields_answer_unquoted_tokens_like_quoted(client, field, token)
             return [(e["code"], e["field"]) for e in response.json()["errors"]]
 
         assert identity(unquoted) == identity(quoted)
+
+
+@pytest.mark.parametrize("field", ["posting_date", "document_date", "entered_date"])
+@pytest.mark.parametrize("token", ["0", "1700000000", f"0e{decimal.MAX_EMAX + 1}", "2024.0331"])
+def test_dates_reject_unquoted_numbers(client, field, token):
+    """Codex re-review 4 of #14: a JSON number is never read as a Unix time for a date."""
+    template = json.dumps({**VALID, field: "PLACEHOLDER"})
+    r = client.post(
+        "/score",
+        content=template.replace('"PLACEHOLDER"', token),
+        headers={"content-type": "application/json"},
+    )
+    assert r.status_code == 422
+    assert [(e["code"], e["field"]) for e in r.json()["errors"]] == [("field_invalid", field)]
+
+
+@pytest.mark.parametrize("token", ["3.4e3", "3400.0", "3.4E+3"])
+def test_account_rejects_decimal_numbers_like_their_quoted_form(client, token):
+    """Codex re-review 4 of #14: unquoted 3.4e3 was accepted as 3400 while "3.4e3" was not."""
+    template = json.dumps(with_account(VALID, "PLACEHOLDER"))
+    unquoted = client.post(
+        "/score",
+        content=template.replace('"PLACEHOLDER"', token),
+        headers={"content-type": "application/json"},
+    )
+    quoted = client.post("/score", json=with_account(VALID, token))
+    assert unquoted.status_code == quoted.status_code == 422
+    assert [(e["code"], e["field"]) for e in unquoted.json()["errors"]] == [
+        ("field_invalid", "lines.0.gl_account")
+    ]
+
+
+def test_integer_accounts_in_both_forms_are_still_scored(client):
+    assert client.post("/score", json=with_account(VALID, 3400)).status_code == 200
+    assert client.post("/score", json=with_account(VALID, "3400")).status_code == 200

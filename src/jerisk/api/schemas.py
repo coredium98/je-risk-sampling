@@ -15,6 +15,7 @@ Two layers validate an entry:
 """
 
 import json
+import re
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Annotated, Literal, Self
@@ -81,6 +82,9 @@ def _not_bool(value, field: str, code: str):
     return value
 
 
+_DIGITS = re.compile(r"[0-9]+")
+
+
 class LineIn(BaseModel):
     gl_account: Annotated[int, Field(gt=0, lt=MAX_ACCOUNT)]
     amount: Decimal
@@ -93,6 +97,13 @@ class LineIn(BaseModel):
         value = _present(value, info)
         if info.field_name != "cd_flag":
             _not_bool(value, info.field_name, "field_invalid")
+        if info.field_name == "gl_account" and (
+            isinstance(value, float | Decimal)
+            or (isinstance(value, str) and not _DIGITS.fullmatch(value.strip()))
+        ):
+            # An account number is a JSON integer or a string of ASCII digits, never a decimal
+            # such as 3.4e3 or 3400.0, quoted or not.
+            raise PydanticCustomError("field_invalid", "gl_account must be an integer")
         return value
 
     @field_validator("amount", mode="before")
@@ -143,6 +154,16 @@ class JournalEntryIn(BaseModel):
     user: str
     text: str = ""
     lines: list[LineIn]
+
+    @field_validator("posting_date", "document_date", "entered_date", mode="before")
+    @classmethod
+    def _dates_are_text(cls, value, info: ValidationInfo):
+        """Dates are ISO strings only: a JSON number would otherwise be read as a Unix time."""
+        if not isinstance(value, str):
+            raise PydanticCustomError(
+                "field_invalid", f"{info.field_name} must be an ISO date string"
+            )
+        return value
 
     @field_validator("posting_id")
     @classmethod
