@@ -83,6 +83,11 @@ def _not_bool(value, field: str, code: str):
 
 
 _DIGITS = re.compile(r"[0-9]+")
+_ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+# Naive local time: date, "T" or space, hours and minutes, optional seconds and fraction.
+_ISO_DATETIME = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]{1,6})?)?"
+)
 
 
 class LineIn(BaseModel):
@@ -99,10 +104,10 @@ class LineIn(BaseModel):
             _not_bool(value, info.field_name, "field_invalid")
         if info.field_name == "gl_account" and (
             isinstance(value, float | Decimal)
-            or (isinstance(value, str) and not _DIGITS.fullmatch(value.strip()))
+            or (isinstance(value, str) and not _DIGITS.fullmatch(value))
         ):
-            # An account number is a JSON integer or a string of ASCII digits, never a decimal
-            # such as 3.4e3 or 3400.0, quoted or not.
+            # An account number is a JSON integer or a string of ASCII digits only (no sign, no
+            # spaces), never a decimal such as 3.4e3 or 3400.0, quoted or not.
             raise PydanticCustomError("field_invalid", "gl_account must be an integer")
         return value
 
@@ -157,9 +162,13 @@ class JournalEntryIn(BaseModel):
 
     @field_validator("posting_date", "document_date", "entered_date", mode="before")
     @classmethod
-    def _dates_are_text(cls, value, info: ValidationInfo):
-        """Dates are ISO strings only: a JSON number would otherwise be read as a Unix time."""
-        if not isinstance(value, str):
+    def _dates_are_iso_text(cls, value, info: ValidationInfo):
+        """Dates are ISO strings only, checked literally before Pydantic parses them.
+
+        Pydantic would read a number, or a numeric string such as "0", as a Unix time.
+        """
+        pattern = _ISO_DATETIME if info.field_name == "entered_date" else _ISO_DATE
+        if not isinstance(value, str) or not pattern.fullmatch(value):
             raise PydanticCustomError(
                 "field_invalid", f"{info.field_name} must be an ISO date string"
             )

@@ -774,3 +774,46 @@ def test_account_rejects_decimal_numbers_like_their_quoted_form(client, token):
 def test_integer_accounts_in_both_forms_are_still_scored(client):
     assert client.post("/score", json=with_account(VALID, 3400)).status_code == 200
     assert client.post("/score", json=with_account(VALID, "3400")).status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("document_date", "0"),
+        ("posting_date", "1700000000"),
+        ("posting_date", " 2024-03-05"),
+        ("posting_date", "2024-03-05T00:00:00"),
+        ("entered_date", "0"),
+        ("entered_date", "2024-03-05"),
+        ("entered_date", "2024-03-05T10:00:00+00:00"),
+        ("entered_date", "2024-03-05T10:00:00Z"),
+    ],
+)
+def test_dates_must_be_literal_iso_strings(client, field, value):
+    """Codex re-review 5 of #14: "0" was read as a Unix time and stored as 1970-01-01."""
+    r = client.post("/score", json={**VALID, field: value})
+    assert r.status_code == 422
+    assert [(e["code"], e["field"]) for e in r.json()["errors"]] == [("field_invalid", field)]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2024-03-05T10:00",
+        "2024-03-05T10:00:00",
+        "2024-03-05 10:00:00",
+        "2024-03-05T10:00:00.250000",
+    ],
+)
+def test_iso_entered_dates_are_accepted(client, value):
+    assert client.post("/score", json={**VALID, "entered_date": value}).status_code == 200
+
+
+@pytest.mark.parametrize("value", [" 3400 ", "3400 ", "+3400", "３４００"])
+def test_account_strings_are_ascii_digits_only(client, value):
+    """Codex re-review 5 of #14: a padded account was accepted and stored as 3400."""
+    r = client.post("/score", json=with_account(VALID, value))
+    assert r.status_code == 422
+    assert [(e["code"], e["field"]) for e in r.json()["errors"]] == [
+        ("field_invalid", "lines.0.gl_account")
+    ]
