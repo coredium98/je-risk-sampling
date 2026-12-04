@@ -93,7 +93,9 @@ def _write_bundle(bundle: ReferenceBundle, directory: Path) -> None:
 
 
 def parse_digit_profile(payload: dict) -> np.ndarray:
-    """The nine first-digit shares of a ``digit_profile.json`` payload, layout checked."""
+    """The nine first-digit shares of a ``digit_profile.json`` payload, layout and values
+    checked: nine finite non-negative shares summing to one (``np.isclose``, as the digit
+    tests require of a reference profile)."""
     if payload.get("digits") != DIGITS:
         raise ValueError(
             f"digit_profile.json: expected digits {DIGITS}, got {payload.get('digits')}"
@@ -101,6 +103,11 @@ def parse_digit_profile(payload: dict) -> np.ndarray:
     profile = np.asarray(payload.get("profile"), dtype=float)
     if profile.shape != (9,):
         raise ValueError(f"digit_profile.json: expected 9 digit shares, got shape {profile.shape}")
+    if not np.isfinite(profile).all() or (profile < 0).any() or not np.isclose(profile.sum(), 1):
+        raise ValueError(
+            f"digit_profile.json: expected finite non-negative digit shares summing to one, "
+            f"got {profile.tolist()}"
+        )
     return profile
 
 

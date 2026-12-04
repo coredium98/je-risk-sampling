@@ -909,8 +909,15 @@ def test_digit_statistic_failure_keeps_the_window(engine, stream, run_once, monk
     assert metrics["n_entries"]["status"] == "ok"
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"profile": [0.1] * 9},  # layout: no digits key
+        {"digits": list(range(1, 10)), "profile": [0.0] * 9},  # values: not a distribution
+    ],
+)
 def test_malformed_bundle_is_unavailable_and_later_versions_continue(
-    registry, engine, stream, model, parts, bundle, tmp_path
+    registry, engine, stream, model, parts, bundle, tmp_path, payload
 ):
     from jerisk.registry import BUNDLE_DIR, _write_bundle
 
@@ -919,7 +926,7 @@ def test_malformed_bundle_is_unavailable_and_later_versions_continue(
     bundle_dir = tmp_path / "bad_bundle"
     bundle_dir.mkdir()
     _write_bundle(bundle, bundle_dir)
-    (bundle_dir / "digit_profile.json").write_text(json.dumps({"profile": [0.1] * 9}) + "\n")
+    (bundle_dir / "digit_profile.json").write_text(json.dumps(payload) + "\n")
     with mlflow.start_run() as run:
         mlflow.set_tag("code_digest", code_digest(PACKAGE_DIR))
         mlflow.log_artifacts(str(bundle_dir), artifact_path=BUNDLE_DIR)
@@ -1000,6 +1007,40 @@ def test_digit_threshold_unavailable_with_its_calibration(engine, stream, run_on
     (digit,) = _rows(engine, tables.monitoring_metrics, metric="digit_mad")
     assert (digit["value"], digit["status"]) == (None, "unavailable")
     assert digit["details"]["reason"] == "threshold_unavailable"
+
+
+def test_digit_calibration_failure_keeps_drift_and_later_versions(engine, stream, run_once, bundle):
+    # A profile that bypassed the loader's checks: calibrate_mad_threshold refuses it.
+    broken = dataclasses.replace(bundle, digit_profile=np.zeros(9))
+    fill_window(engine, stream[:MIN_ENTRIES], T0, version="1", label=0)
+    fill_window(
+        engine,
+        stream[MIN_ENTRIES : 2 * MIN_ENTRIES],
+        T0 + timedelta(minutes=5),
+        version="2",
+        label=0,
+    )
+    result = run_once(
+        engine,
+        T0 + timedelta(minutes=10, seconds=30),
+        load_bundle=lambda version: broken if version == "1" else bundle,
+    )
+    first, second = T0 + timedelta(minutes=5), T0 + timedelta(minutes=10)
+    assert result.data_passes == [first, second]
+    assert first in result.performance_passes  # labels of the first window are mature
+    data = _passes(engine)
+    assert data[first]["status"] == "ok" and data[second]["status"] == "ok"
+    rows = {r["model_version"]: r for r in _digit_threshold(engine)}
+    assert (rows["1"]["value"], rows["1"]["status"]) == (None, "unavailable")
+    assert rows["1"]["details"]["reason"] == "threshold_unavailable"
+    assert rows["2"]["status"] == "ok" and rows["2"]["value"] is not None
+    digits = {
+        r["window_end"].replace(tzinfo=UTC): r
+        for r in _rows(engine, tables.monitoring_metrics, metric="digit_mad")
+    }
+    assert (digits[first]["value"], digits[first]["status"]) == (None, "unavailable")
+    assert digits[first]["details"]["reason"] == "threshold_unavailable"
+    assert digits[second]["status"] in ("pass", "fail")
 
 
 def test_digit_statistic_needs_a_threshold(engine, stream, bundle):

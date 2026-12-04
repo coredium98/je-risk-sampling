@@ -95,9 +95,10 @@ DATA, PERFORMANCE = "data", "performance"
 UNAVAILABLE = "unavailable"
 
 # First-digit threshold (study 2026-12-04, full DIB data, 2024 replay in 600-entry windows): no
-# candidate kept false alarms on clean evaluation windows at or below 5%; the best, the MAD
-# calibration of Task 4b, false-alarmed on 12.7%. The digit test is therefore shown with its
-# threshold but does not alert. The decision is stored literally on the threshold row.
+# candidate kept its alarm rate on unmodified 2024 evaluation windows (which contain native DIB
+# label-1 entries) at or below the pre-set 5%; the best, the MAD calibration of Task 4b, alarmed
+# on 12.7%. The digit test is therefore recorded with its threshold, available to the
+# dashboard, but does not alert. The decision is stored literally on the threshold row.
 DIGIT_ALERTS = False
 DIGIT_DECISION = "false_alarm_rate_above_bound"
 
@@ -184,7 +185,8 @@ def load_version_bundle(version: str) -> ReferenceBundle:
         raise
     except (ValueError, KeyError, TypeError) as exc:
         # Decoding or layout of files already downloaded: invalid JSON, a missing key, a
-        # wrong digit-profile layout, an unreadable parquet (pyarrow's errors are ValueErrors).
+        # digit profile of the wrong layout or not a distribution, an unreadable parquet
+        # (pyarrow's errors are ValueErrors).
         # Connection failures surface as MlflowException or OSError above, never here.
         raise Unavailable("bundle_invalid") from exc
 
@@ -375,9 +377,17 @@ class DigitThreshold:
 
 def prepare_digit_threshold(bundle: ReferenceBundle, holdout_lines: pd.DataFrame) -> DigitThreshold:
     """``calibrate_mad_threshold`` on the label-0 entries of the holdout's calibration half, as
-    Task 4b's bundle does (same population, 200 windows of 300, q 0.99, seed 0)."""
-    amounts = clean_entry_amounts(calibration_half(holdout_lines))
-    return DigitThreshold(calibrate_mad_threshold(amounts, bundle.digit_profile), None)
+    Task 4b's bundle does (same population, 200 windows of 300, q 0.99, seed 0).
+
+    A calibration that cannot be computed from this data (no usable entry amounts, a profile
+    that is not a distribution) is permanent: only the digit threshold is unavailable
+    (``threshold_unavailable``), and the window keeps its drift and performance passes.
+    """
+    try:
+        amounts = clean_entry_amounts(calibration_half(holdout_lines))
+        return DigitThreshold(calibrate_mad_threshold(amounts, bundle.digit_profile), None)
+    except ValueError:
+        return DigitThreshold(None, "threshold_unavailable")
 
 
 def _digit_threshold_row(conn, version: str):
