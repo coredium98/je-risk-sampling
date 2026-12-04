@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Read-only Postgres role for Grafana's PostgreSQL data source.
 #
-# Runs once, at database initialisation, after init.sql (the Postgres image runs
-# /docker-entrypoint-initdb.d scripts in name order; "zz-" sorts last in any locale).
+# Runs once, at database initialisation, after init.sql. The Postgres image runs
+# /docker-entrypoint-initdb.d scripts in name order under the en_US.utf8 locale, which ignores
+# punctuation at first level: a name like "init-grafana-ro.sh" would sort before "init.sql"
+# ("initg..." < "inits..."). "zz-" sorts last under both locale and byte order.
 # Credentials: GRAFANA_PG_USER / GRAFANA_PG_PASSWORD (dev defaults in docker-compose.yml).
 # The role can read every table of the jerisk database, including tables the owner creates
 # later (default privileges), and cannot write, create objects or connect to mlflow.

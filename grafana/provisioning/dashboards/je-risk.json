@@ -85,7 +85,7 @@
       "id": 2,
       "type": "timeseries",
       "title": "Latency p50 / p95",
-      "description": "Request latency quantiles from api_request_latency_seconds, all endpoints. The red line is the 1 s p95 threshold of the API degraded alert.",
+      "description": "Request latency quantiles from api_request_latency_seconds, by endpoint. The red line is the 1 s p95 threshold of the API degraded alert, which watches /score.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -138,8 +138,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.50, sum by (le) (rate(api_request_latency_seconds_bucket[$__rate_interval])))",
-          "legendFormat": "p50",
+          "expr": "histogram_quantile(0.50, sum by (le, endpoint) (rate(api_request_latency_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "p50 {{endpoint}}",
           "range": true,
           "editorMode": "code"
         },
@@ -149,8 +149,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(api_request_latency_seconds_bucket[$__rate_interval])))",
-          "legendFormat": "p95",
+          "expr": "histogram_quantile(0.95, sum by (le, endpoint) (rate(api_request_latency_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "p95 {{endpoint}}",
           "range": true,
           "editorMode": "code"
         }
@@ -160,7 +160,7 @@
       "id": 3,
       "type": "timeseries",
       "title": "Error rate",
-      "description": "Share of responses with status 500 or more over the last 5 minutes. The red line is the 5% threshold of the API degraded alert.",
+      "description": "Share of responses with status 5xx over the last 5 minutes, by endpoint. The red line is the 5% threshold of the API degraded alert, which watches /score.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -213,8 +213,8 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "sum(rate(api_errors_total[5m])) / sum(rate(api_requests_total[5m]))",
-          "legendFormat": "error rate (5 min)",
+          "expr": "(sum by (endpoint) (rate(api_requests_total{status=~\"5..\"}[5m])) or sum by (endpoint) (rate(api_requests_total[5m])) * 0) / sum by (endpoint) (rate(api_requests_total[5m]))",
+          "legendFormat": "{{endpoint}}",
           "range": true,
           "editorMode": "code"
         }

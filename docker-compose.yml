@@ -175,6 +175,8 @@ services:
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-jerisk-dev}
+      # Links in alert notifications follow the published port.
+      GF_SERVER_ROOT_URL: http://localhost:${GRAFANA_PORT:-3000}/
       # The read-only role, read by the PostgreSQL data source (datasources.yml).
       GRAFANA_PG_USER: ${GRAFANA_PG_USER:-grafana_ro}
       GRAFANA_PG_PASSWORD: ${GRAFANA_PG_PASSWORD:-grafana-ro-dev}

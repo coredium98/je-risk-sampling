@@ -24,8 +24,16 @@ POSTGRES_UID = "jerisk-postgres"
 CONTACT_POINT = "alert-sink"
 ALERT_SINK_URL = "http://alert-sink:8080/alerts"
 
-ERROR_RATE_EXPR = "sum(rate(api_errors_total[5m])) / sum(rate(api_requests_total[5m]))"
-P95_EXPR = "histogram_quantile(0.95, sum by (le) (rate(api_request_latency_seconds_bucket[5m])))"
+# The alert measures user traffic: /score only (health probes and scrapes would dilute it). Both
+# queries answer 0 when there is no scoring traffic, so "no data" can only mean a broken query.
+SCORE_5XX = 'sum(rate(api_requests_total{endpoint="/score",status=~"5.."}[5m]))'
+SCORE_ALL = 'sum(rate(api_requests_total{endpoint="/score"}[5m]))'
+ERROR_RATE_EXPR = f"({SCORE_5XX} or vector(0)) / (({SCORE_ALL} > 0) or vector(1))"
+P95_EXPR = (
+    "histogram_quantile(0.95, sum by (le) "
+    '(rate(api_request_latency_seconds_bucket{endpoint="/score"}[5m]))) or vector(0)'
+)
+API_UP_EXPR = 'up{job="api"}'
 
 GRAFANA_IMAGE = "grafana/grafana:13.3.1"
 PROMETHEUS_IMAGE = "prom/prometheus:v3.16.0"
@@ -149,14 +157,19 @@ def test_dashboard_latency_panel_shows_p50_and_p95(dashboard):
         re.match(r"histogram_quantile\((0\.\d+),", t["expr"]).group(1) for t in panel["targets"]
     )
     assert quantiles == ["0.50", "0.95"]
-    assert all("api_request_latency_seconds_bucket" in t["expr"] for t in panel["targets"])
+    for target in panel["targets"]:
+        assert "api_request_latency_seconds_bucket" in target["expr"]
+        # Split by endpoint, so the /score line is the one the alert watches.
+        assert "sum by (le, endpoint)" in target["expr"]
+        assert "{{endpoint}}" in target["legendFormat"]
 
 
-def test_dashboard_error_rate_matches_the_alert(dashboard, rules):
+def test_dashboard_error_rate_is_split_by_endpoint(dashboard):
     [panel] = [p for p in dashboard["panels"] if p["title"] == "Error rate"]
     [target] = panel["targets"]
-    alert_a = next(q for q in rules["API degraded"]["data"] if q["refId"] == "A")
-    assert target["expr"] == alert_a["model"]["expr"]
+    assert 'api_requests_total{status=~"5.."}[5m]' in target["expr"]
+    assert "sum by (endpoint)" in target["expr"]
+    assert target["legendFormat"] == "{{endpoint}}"
 
 
 def test_dashboard_panel_ids_are_unique(dashboard):
@@ -183,6 +196,40 @@ def test_api_degraded_rule(rules, exposed_samples):
     assert condition["datasourceUid"] == "__expr__"
     assert condition["model"]["type"] == "math"
     assert condition["model"]["expression"] == "$A > 0.05 || $B > 1"
+    # A short pending period against flapping; missing data never reads as healthy.
+    assert rule["for"] == "1m"
+    assert rule["noDataState"] == "Alerting"
+    assert rule["execErrState"] == "Error"
+
+
+def test_api_down_rule(rules):
+    rule = rules["API down"]
+    queries = {query["refId"]: query for query in rule["data"]}
+    assert set(queries) == {"A", "B"}
+    assert rule["condition"] == "B"
+    up, condition = queries["A"], queries["B"]
+    assert up["datasourceUid"] == PROMETHEUS_UID
+    assert up["model"]["expr"] == API_UP_EXPR
+    assert up["model"]["instant"] is True
+    # The job name is the API's scrape job in prometheus.yml.
+    jobs = load_yaml(ROOT / "prometheus" / "prometheus.yml")["scrape_configs"]
+    assert {"job_name": "api", "static_configs": [{"targets": ["api:8000"]}]} in jobs
+    assert condition["model"]["type"] == "math"
+    assert condition["model"]["expression"] == "$A == 0"
+    assert rule["for"] == "1m"
+    # No "up" series at all (target missing) is not healthy either.
+    assert rule["noDataState"] == "Alerting"
+    assert rule["execErrState"] == "Error"
+    assert rule["labels"] == {"severity": "critical"}
+
+
+def test_api_rules_share_the_group_and_the_contact_point():
+    groups = load_yaml(PROVISIONING / "alerting" / "alerts.yml")["groups"]
+    [group] = [g for g in groups if g["name"] == "api"]
+    assert {rule["title"] for rule in group["rules"]} == {"API degraded", "API down"}
+    for rule in group["rules"]:
+        # No per-rule notification settings: the root policy sends everything to alert-sink.
+        assert "notification_settings" not in rule
 
 
 def test_rule_labels_route_to_the_sink(rules):
@@ -194,7 +241,7 @@ def test_rule_labels_route_to_the_sink(rules):
 def test_only_part_one_alerts_are_provisioned(rules):
     # Part 2 (after the monitoring tables merge) adds "Possible manipulation — investigate" and
     # "Retraining triggered".
-    assert set(rules) == {"API degraded"}
+    assert set(rules) == {"API degraded", "API down"}
 
 
 def test_contact_point_is_the_alert_sink_webhook():
@@ -268,6 +315,11 @@ def test_compose_mounts_configuration_read_only(compose):
     for kind in ("datasources", "dashboards", "alerting"):
         mount = f"./grafana/provisioning/{kind}:/etc/grafana/provisioning/{kind}:ro"
         assert mount in services["grafana"]["volumes"]
+
+
+def test_grafana_links_follow_the_configured_port(compose):
+    environment = compose["services"]["grafana"]["environment"]
+    assert environment["GF_SERVER_ROOT_URL"] == "http://localhost:${GRAFANA_PORT:-3000}/"
 
 
 def test_compose_grafana_variables_have_dev_defaults(compose):
