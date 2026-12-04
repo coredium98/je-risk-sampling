@@ -74,7 +74,7 @@ How to read it: [docs/architecture.md](docs/architecture.md).
 
 Run `docker compose up -d` from a clean clone. An `.env` file is optional. The first start downloads and verifies the DIB ledger, runs the training matrix through Prefect, promotes the first model and scores three fixture entries. Follow progress with `docker compose logs -f flows bootstrap`. The bootstrap container exits successfully after printing `je-risk v1 promoted; smoke score ok`.
 
-On macOS Docker Desktop, the clean-clone run at `fc94c10` took **29 min 43 s** from starting Compose with empty volumes through the image build, 20 trials per family/tier, promotion and bootstrap exit. Later starts reuse a production model with a matching code digest. If the digest differs, bootstrap runs the training deployment once and checks the resulting production version before scoring.
+Allow **15–30 minutes for the first start** because it trains the full matrix with `TRAINING_TRIALS=20` (20 trials per model family and feature tier). On macOS Docker Desktop, the clean-clone run at `fc94c10` took **29 min 43 s** from starting Compose with empty volumes through the image build, 20 trials per family/tier, promotion and bootstrap exit. Later starts reuse a production model with a matching code digest. If the digest differs, bootstrap runs the training deployment once and checks the resulting production version before scoring.
 
 Open [Prefect](http://localhost:4200) and select **Deployments → training → Run** to train again. In [MLflow](http://localhost:5001), select **Model training → je-risk-sampling → Runs**. MLflow listens on port 5000 inside Compose. Its host port defaults to 5001. See [.env.example](.env.example) for port and trial-budget overrides.
 
