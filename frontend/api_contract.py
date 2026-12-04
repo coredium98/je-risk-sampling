@@ -37,3 +37,9 @@ def message_for(code: object) -> str:
     if isinstance(code, str) and code in ERROR_MESSAGES:
         return ERROR_MESSAGES[code]
     return ERROR_MESSAGES["field_invalid"]
+
+
+# The audited period: the API refuses a posting date outside it (Task 1b serving rule, fiscal
+# years of ``jerisk.data.schema.FISCAL_YEARS``). The frontend image does not install ``jerisk``,
+# so the bounds are repeated here; tests/test_frontend.py checks that both agree.
+AUDITED_PERIOD = ("2023-01-01", "2024-12-31")

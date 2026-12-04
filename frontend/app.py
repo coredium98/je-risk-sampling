@@ -4,7 +4,7 @@ import math
 import os
 
 import httpx
-from api_contract import message_for
+from api_contract import AUDITED_PERIOD, message_for
 from flask import Flask, render_template, request
 
 DEFAULT_API_URL = "http://api:8000"
@@ -162,7 +162,10 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
             context["disabled"] = True
         except ServiceUnavailable:
             context["banner"] = "unavailable"
-        return render_template("score.html", **context)
+        period_start, period_end = AUDITED_PERIOD
+        return render_template(
+            "score.html", period_start=period_start, period_end=period_end, **context
+        )
 
     return app
 

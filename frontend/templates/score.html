@@ -48,7 +48,8 @@
     <legend>Entry</legend>
     {% for name, label, kind in [("posting_id", "Posting ID (optional)", "text"), ("posting_date", "Posting date", "date"), ("document_date", "Document date", "date"), ("entered_date", "Entered at", "datetime-local"), ("user", "User", "text"), ("text", "Description", "text")] %}
       <label for="{{ name }}">{{ label }}</label>
-      <input id="{{ name }}" name="{{ name }}" type="{{ kind }}" value="{{ header[name] }}">
+      <input id="{{ name }}" name="{{ name }}" type="{{ kind }}" value="{{ header[name] }}"{% if name == "posting_date" %} min="{{ period_start }}" max="{{ period_end }}" aria-describedby="posting_date_hint"{% endif %}>
+      {% if name == "posting_date" %}<p class="small" id="posting_date_hint">Audited period: {{ period_start[:4] }}&ndash;{{ period_end[:4] }}</p>{% endif %}
       {{ field_errors(name) }}
     {% endfor %}
     <h2>Lines</h2>

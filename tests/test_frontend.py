@@ -5,14 +5,14 @@ import re
 
 import httpx
 import pytest
-from api_contract import ERROR_CODES, ERROR_MESSAGES
+from api_contract import AUDITED_PERIOD, ERROR_CODES, ERROR_MESSAGES
 from app import create_app
 
 HEADER = {
     "posting_id": "JE-1",
-    "posting_date": "2026-03-31",
-    "document_date": "2026-03-30",
-    "entered_date": "2026-03-31T10:15",
+    "posting_date": "2024-03-31",
+    "document_date": "2024-03-30",
+    "entered_date": "2024-03-31T10:15",
     "user": "JSMITH",
     "text": "Accrual March",
 }
@@ -151,7 +151,7 @@ def test_shows_score_and_band(app_with_api_stub):
     assert "Risk score" in html and "Review" in html
     assert "42.1%" in html and "v1" in html
     payload = app_with_api_stub.posted[0]
-    assert payload["entered_date"] == "2026-03-31T10:15:00"
+    assert payload["entered_date"] == "2024-03-31T10:15:00"
     assert payload["lines"][0] == {
         "gl_account": 400000,
         "amount": 100.0,
@@ -371,3 +371,15 @@ def test_bad_health_is_unavailable_not_warming(health):
     html = client(app).get("/").text
     assert UNAVAILABLE in html
     assert "Model warming up" not in html and "disabled" not in html
+
+
+def test_audited_period_matches_the_serving_rule():
+    from jerisk.data.schema import FISCAL_YEARS
+
+    assert AUDITED_PERIOD == (f"{min(FISCAL_YEARS)}-01-01", f"{max(FISCAL_YEARS)}-12-31")
+
+
+def test_posting_date_input_is_bounded_to_the_audited_period(app_with_api_stub):
+    html = app_with_api_stub.test_client().get("/").get_data(as_text=True)
+    assert 'min="2023-01-01" max="2024-12-31"' in html
+    assert "Audited period: 2023&ndash;2024" in html
