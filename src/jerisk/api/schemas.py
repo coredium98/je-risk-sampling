@@ -14,6 +14,7 @@ Two layers validate an entry:
    are mapped to contract codes by ``LEDGER_ERRORS``.
 """
 
+import json
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Annotated, Literal
@@ -22,6 +23,7 @@ from pydantic import (
     BaseModel,
     Field,
     NaiveDatetime,
+    ValidationError,
     ValidationInfo,
     field_validator,
 )
@@ -226,3 +228,28 @@ def ledger_error(code: str, message: str, column: str | None = None) -> dict:
     """Contract error of a ``DataValidationError``; its ``column``, when set, is the field."""
     contract_code, field = LEDGER_ERRORS.get(code, LEDGER_FALLBACK)
     return error(contract_code, column or field, message)
+
+
+class EntryRejected(Exception):
+    """A request body that fails the contract, already expressed as contract errors."""
+
+    def __init__(self, errors: list[dict]):
+        super().__init__(errors)
+        self.errors = errors
+
+
+def parse_entry(raw: bytes) -> JournalEntryIn:
+    """Validate a raw ``/score`` body; JSON numbers are read as exact decimals.
+
+    ``json.loads(parse_float=Decimal)`` keeps every number token exact, so an amount such as
+    ``1.00000000000000001`` reaches the cents check unrounded (a binary float would round it to
+    1.0). A body that is not JSON, or not decodable text, is ``field_invalid`` on ``body``.
+    """
+    try:
+        data = json.loads(raw, parse_float=Decimal)
+    except (ValueError, RecursionError) as exc:  # JSONDecodeError and UnicodeDecodeError
+        raise EntryRejected([error("field_invalid", "body", f"body is not valid JSON: {exc}")])
+    try:
+        return JournalEntryIn.model_validate(data)
+    except ValidationError as exc:
+        raise EntryRejected([pydantic_error(e) for e in exc.errors()]) from None

@@ -4,6 +4,7 @@ Run with the stack up: ``docker compose -f docker-compose.ci.yml up -d --wait`` 
 ``pytest -m integration``. The API and Postgres are reached through their mapped ports.
 """
 
+import json
 import os
 import uuid
 
@@ -94,3 +95,29 @@ def test_changed_entry_under_a_stored_posting_id_is_a_409(api, conn):
         sa.text("SELECT count(*) FROM predictions WHERE posting_id = :p"), {"p": posting_id}
     ).scalar_one()
     assert stored == 2
+
+
+def test_identical_resend_with_negative_zero_tax_rate_is_not_a_conflict(api, conn):
+    """Postgres stores -0.0 as 0.0 in jsonb; an identical resend must still be accepted."""
+    posting_id = f"ci-{uuid.uuid4()}"
+    entry = with_fields(VALID, posting_id=posting_id)
+    entry["lines"][0]["tax_rate"] = -0.0
+    assert [api.post("/score", json=entry).status_code for _ in range(2)] == [200, 200]
+    counts = conn.execute(
+        sa.text(
+            "SELECT (SELECT count(*) FROM scored_entries WHERE posting_id = :p),"
+            " (SELECT count(*) FROM predictions WHERE posting_id = :p)"
+        ),
+        {"p": posting_id},
+    ).one()
+    assert tuple(counts) == (1, 2)
+
+
+def test_json_number_amount_keeps_its_precision(api):
+    text = json.dumps(with_fields(VALID, posting_id=f"ci-{uuid.uuid4()}"))
+    text = text.replace('"amount": 100.0', '"amount": 1.00000000000000001')
+    r = api.post("/score", content=text, headers={"content-type": "application/json"})
+    assert r.status_code == 422
+    assert ("amount_too_precise", "lines.0.amount") in [
+        (e["code"], e["field"]) for e in r.json()["errors"]
+    ]

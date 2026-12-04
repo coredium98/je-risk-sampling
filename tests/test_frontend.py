@@ -2,10 +2,17 @@
 
 import json
 import re
+from decimal import Decimal, InvalidOperation
 
 import httpx
 import pytest
-from api_contract import AUDITED_PERIOD, ERROR_CODES, ERROR_MESSAGES
+from api_contract import (
+    AUDITED_PERIOD,
+    ERROR_CODES,
+    ERROR_MESSAGES,
+    POSTING_ID_CONFLICT_CODE,
+    POSTING_ID_CONFLICT_MESSAGE,
+)
 from app import create_app
 
 HEADER = {
@@ -55,20 +62,31 @@ def make_app(handler):
     return create_app(api_url="http://api.test", transport=httpx.MockTransport(handler))
 
 
+def _decimal(amount):
+    """The amount as the API reads it: an exact decimal, or None when not a finite number."""
+    if isinstance(amount, bool):
+        return None
+    try:
+        value = Decimal(repr(amount) if isinstance(amount, float) else str(amount).strip())
+    except InvalidOperation:
+        return None
+    return value if value.is_finite() else None
+
+
 def contract_errors(payload):
-    """Apply the documented validation contract to a posted /score body."""
+    """Apply the documented validation contract to a posted /score body (same order as the API)."""
     errors = []
     lines = payload["lines"]
     for i, line in enumerate(lines):
-        amount = line["amount"]
-        if isinstance(amount, str):
+        amount = _decimal(line["amount"])
+        if amount is None:
             errors.append(("amount_not_numeric", f"lines.{i}.amount"))
-        elif amount < 0.01:
+        elif amount < Decimal("0.01"):
             errors.append(("amount_not_positive", f"lines.{i}.amount"))
-        elif round(amount, 2) != amount:
-            errors.append(("amount_too_precise", f"lines.{i}.amount"))
         elif amount > 10_000_000:
             errors.append(("amount_too_large", f"lines.{i}.amount"))
+        elif amount != amount.quantize(Decimal("0.01")):
+            errors.append(("amount_too_precise", f"lines.{i}.amount"))
     if errors:
         return errors
     sides = {line["cd_flag"] for line in lines}
@@ -77,10 +95,12 @@ def contract_errors(payload):
     elif sides != {"D", "C"}:
         errors.append(("entry_one_sided", "lines"))
     else:
-        # Compare integer cents: amounts already passed the 2-decimal check above.
-        debits = sum(round(line["amount"] * 100) for line in lines if line["cd_flag"] == "D")
-        credits = sum(round(line["amount"] * 100) for line in lines if line["cd_flag"] == "C")
-        if abs(debits - credits) > 1:
+        # Integer cents: amounts already passed the 2-decimal check above.
+        cents = {
+            side: sum(int(_decimal(x["amount"]) * 100) for x in lines if x["cd_flag"] == side)
+            for side in ("D", "C")
+        }
+        if abs(cents["D"] - cents["C"]) > 1:
             errors.append(("entry_unbalanced", "lines"))
     return errors
 
@@ -154,7 +174,7 @@ def test_shows_score_and_band(app_with_api_stub):
     assert payload["entered_date"] == "2024-03-31T10:15:00"
     assert payload["lines"][0] == {
         "gl_account": 400000,
-        "amount": 100.0,
+        "amount": "100.00",  # exactly as typed: never through a binary float
         "cd_flag": "D",
         "tax_rate": 0.0,
     }
@@ -264,12 +284,49 @@ def test_error_messages_cover_exactly_the_error_codes():
     assert ERROR_MESSAGES["amount_too_precise"] == "Amount can have at most 2 decimals"
 
 
-@pytest.mark.parametrize("raw", ["nan", "inf", "-inf", "1e999"])
-def test_non_finite_amount_is_reported_not_a_server_error(app_with_contract_stub, raw):
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        ("nan", "Amount must be a number"),
+        ("inf", "Amount must be a number"),
+        ("-inf", "Amount must be a number"),
+        # Sent as typed, "1e999" is an exact (huge) decimal for the API, not an infinity.
+        ("1e999", "Amount must be at most 10,000,000"),
+    ],
+)
+def test_non_finite_amount_is_reported_not_a_server_error(app_with_contract_stub, raw, message):
     form = make_form(("400000", raw, "D", "0"), ("200000", "100", "C", "0"))
     response = post_form(app_with_contract_stub, form)
     assert response.status_code == 200
-    assert "Amount must be a number" in response.text
+    assert message in response.text
+
+
+@pytest.mark.parametrize("raw", ["1.00000000000000001", "10000000.0000000001", "100.10"])
+def test_amount_is_sent_exactly_as_typed(app_with_api_stub, raw):
+    post_form(
+        app_with_api_stub, make_form(("400000", f" {raw} ", "D", "0"), ("200000", raw, "C", "0"))
+    )
+    assert [line["amount"] for line in app_with_api_stub.posted[0]["lines"]] == [raw, raw]
+
+
+def test_posting_id_conflict_is_explained_at_the_posting_id():
+    def handler(request):
+        if request.url.path == "/health":
+            return ready_health()
+        body = {"errors": [{"code": "posting_id_conflict", "field": "posting_id", "message": "x"}]}
+        return httpx.Response(409, json=body)
+
+    form = make_form(("400000", "100.00", "D", "0"), ("200000", "100.00", "C", "0"))
+    form["posting_id"] = "JE-77"
+    html = post_form(make_app(handler), form).text
+    assert "The scoring service is unavailable" not in html and "Risk score" not in html
+    assert message_after(html, 'id="posting_id"', POSTING_ID_CONFLICT_MESSAGE)
+    assert 'value="JE-77"' in html and 'value="100.00"' in html  # the form keeps its values
+
+
+def test_conflict_code_stays_outside_the_422_contract():
+    assert POSTING_ID_CONFLICT_CODE == "posting_id_conflict"
+    assert POSTING_ID_CONFLICT_CODE not in ERROR_CODES
 
 
 def test_non_finite_tax_rate_does_not_crash(app_with_api_stub):

@@ -543,3 +543,99 @@ def test_a_refused_version_counts_once(registry, rt_model):
     assert holder.refresh_failures._value.get() == 2
     register(ConstantModel(0.42))  # matching digest: served
     assert holder.refresh() and holder.version == "4"
+
+
+# --- Codex review of PR #14 -----------------------------------------------------------------
+
+JSON = {"content-type": "application/json"}
+
+
+def body_with_amount_token(token: str) -> bytes:
+    """VALID as raw JSON with both amounts written as the literal ``token``."""
+    import json
+
+    text = json.dumps(with_amount(VALID, 100.0))
+    assert text.count('"amount": 100.0') == 2
+    return text.replace('"amount": 100.0', f'"amount": {token}').encode()
+
+
+@pytest.mark.parametrize(
+    ("token", "code"),
+    [
+        ("10000000.0000000001", "amount_too_large"),
+        ("1.00000000000000001", "amount_too_precise"),
+        ('"10000000.0000000001"', "amount_too_large"),
+        ('"1.00000000000000001"', "amount_too_precise"),
+    ],
+    ids=["number_large", "number_precise", "string_large", "string_precise"],
+)
+def test_amounts_are_exact_decimals_in_both_transports(client, token, code):  # finding 1
+    r = client.post("/score", content=body_with_amount_token(token), headers=JSON)
+    assert r.status_code == 422
+    assert (code, "lines.0.amount") in [(e["code"], e["field"]) for e in r.json()["errors"]]
+
+
+@pytest.mark.parametrize("token", ["100.00", '"100.00"', "100", "1E+2"])
+def test_exact_amounts_are_accepted_in_both_transports(client, database_url, token):
+    r = client.post("/score", content=body_with_amount_token(token), headers=JSON)
+    assert r.status_code == 200
+    (entry,) = rows(database_url, "scored_entries", "t-1")
+    assert [line["amount"] for line in entry["lines"]] == [100.0, 100.0]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b'{"posting_id": "t-1", "lines": [', b'{"text":"\xff"}', b"\xff\xfe\x00"],
+    ids=["truncated", "invalid_utf8", "binary"],
+)
+def test_malformed_body_uses_the_contract_envelope(client, content):  # finding 6
+    r = client.post("/score", content=content, headers=JSON)
+    assert r.status_code == 422
+    assert r.json() == {
+        "errors": [
+            {"code": "field_invalid", "field": "body", "message": r.json()["errors"][0]["message"]}
+        ]
+    }
+
+
+@pytest.mark.parametrize("content", [b"[]", b'"x"', b"null"], ids=["list", "string", "null"])
+def test_non_object_body_is_field_invalid_on_body(client, content):
+    r = client.post("/score", content=content, headers=JSON)
+    assert r.status_code == 422
+    assert [(e["code"], e["field"]) for e in r.json()["errors"]] == [("field_invalid", "body")]
+
+
+def test_identical_resend_with_negative_zero_is_not_a_conflict(client, database_url):  # finding 3
+    payload = drop_line_field(VALID, "tax_rate")
+    payload["lines"][0]["tax_rate"] = -0.0
+    assert [client.post("/score", json=payload).status_code for _ in range(2)] == [200, 200]
+    assert len(rows(database_url, "scored_entries", "t-1")) == 1
+    assert len(rows(database_url, "predictions", "t-1")) == 2
+
+
+def test_rollback_during_load_discards_the_withdrawn_candidate(registry, rt_model, monkeypatch):
+    """Finding 2: production moves to v2, then back to v1 while v2's files download."""
+    from prometheus_client import CollectorRegistry
+
+    from jerisk.api import model_holder
+
+    register(rt_model)
+    holder = model_holder.ModelHolder(refresh_seconds=60, registry=CollectorRegistry())
+    assert holder.refresh() and holder.version == "1"
+    register(ConstantModel(0.99))  # v2 promoted
+    real_load = model_holder.mlflow.pyfunc.load_model
+    loads = []
+
+    def load_then_roll_back(uri):
+        loads.append(uri)
+        model = real_load(uri)
+        mlflow.MlflowClient().set_registered_model_alias(REGISTERED_MODEL, PRODUCTION_ALIAS, "1")
+        return model
+
+    monkeypatch.setattr(model_holder.mlflow.pyfunc, "load_model", load_then_roll_back)
+    assert not holder.refresh()
+    assert loads == [f"models:/{REGISTERED_MODEL}/2"]
+    assert holder.version == "1"
+    assert holder.refresh_failures._value.get() == 0  # superseded, not a failure
+    assert holder.refresh() and holder.version == "1"
+    assert loads == [f"models:/{REGISTERED_MODEL}/2"]  # v1 still served, nothing reloaded

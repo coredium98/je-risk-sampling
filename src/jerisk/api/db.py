@@ -9,9 +9,10 @@ Every scoring adds a ``predictions`` row; monitoring reads the latest one per ``
 A ``posting_id`` therefore names one entry only: re-scoring it with the identical entry adds a
 prediction, while a different entry under a stored ``posting_id`` raises ``PostingIdConflict``
 and writes nothing (its prediction would describe data that is not the stored entry). The
-comparison, the entry and its prediction all happen in one transaction; on Postgres the stored
-row is locked (``FOR UPDATE``) and a concurrent insert of the same key waits for the first
-transaction, so two concurrent requests cannot both pass.
+comparison (jsonb equality on Postgres, see ``_same_entry``), the entry and its prediction all
+happen in one transaction; on Postgres the stored row is locked (``FOR UPDATE``) and a
+concurrent insert of the same key waits for the first transaction, so two concurrent requests
+cannot both pass.
 """
 
 import hashlib
@@ -89,6 +90,29 @@ def _insert_entry_if_new(engine: Engine):
     )
 
 
+def _same_entry(conn, posting_id: str, header: dict, lines: list[dict]) -> bool:
+    """Whether the stored entry equals ``header`` and ``lines``, its row locked for the check.
+
+    On Postgres the comparison is jsonb equality in the database, so both sides go through the
+    same jsonb normalization (``-0.0`` equals ``0.0``, ``100.0`` equals ``100``). Elsewhere
+    (SQLite in unit tests) both sides are hashed in the same canonical JSON.
+    """
+    if conn.dialect.name == "postgresql":
+        return conn.execute(
+            sa.text(
+                "SELECT header = CAST(:header AS jsonb) AND lines = CAST(:lines AS jsonb)"
+                " FROM scored_entries WHERE posting_id = :posting_id FOR UPDATE"
+            ),
+            {"posting_id": posting_id, "header": json.dumps(header), "lines": json.dumps(lines)},
+        ).scalar_one()
+    stored = conn.execute(
+        sa.select(scored_entries.c.header, scored_entries.c.lines).where(
+            scored_entries.c.posting_id == posting_id
+        )
+    ).one()
+    return entry_digest(stored.header, stored.lines) == entry_digest(header, lines)
+
+
 def store_scoring(
     engine: Engine,
     posting_id: str,
@@ -110,14 +134,8 @@ def store_scoring(
             _insert_entry_if_new(engine).returning(scored_entries.c.posting_id),
             {"posting_id": posting_id, "header": header, "lines": lines, "received_at": now},
         ).first()
-        if inserted is None:
-            stored = conn.execute(
-                sa.select(scored_entries.c.header, scored_entries.c.lines)
-                .where(scored_entries.c.posting_id == posting_id)
-                .with_for_update()
-            ).one()
-            if entry_digest(stored.header, stored.lines) != entry_digest(header, lines):
-                raise PostingIdConflict(posting_id)
+        if inserted is None and not _same_entry(conn, posting_id, header, lines):
+            raise PostingIdConflict(posting_id)
         conn.execute(
             predictions.insert(),
             {

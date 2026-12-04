@@ -30,7 +30,6 @@ from contextlib import asynccontextmanager
 
 import pandas as pd
 from fastapi import FastAPI, Request
-from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from prometheus_client import (
     CONTENT_TYPE_LATEST,
@@ -44,25 +43,18 @@ from starlette.concurrency import run_in_threadpool
 from jerisk.api import db
 from jerisk.api.model_holder import ModelHolder
 from jerisk.api.schemas import (
+    EntryRejected,
     HealthOut,
     JournalEntryIn,
     ScoreOut,
     band_for,
     error,
     ledger_error,
-    pydantic_error,
+    parse_entry,
 )
 from jerisk.data.schema import TRAINING_COLUMNS, DataValidationError, validate_ledger
 
 DEFAULT_REFRESH_SECONDS = 60
-
-
-class ContractError(Exception):
-    """A validation failure already expressed as contract errors."""
-
-    def __init__(self, errors: list[dict]):
-        super().__init__(errors)
-        self.errors = errors
 
 
 def entry_record(entry: JournalEntryIn, posting_id: str) -> tuple[dict, list[dict]]:
@@ -80,7 +72,7 @@ def entry_record(entry: JournalEntryIn, posting_id: str) -> tuple[dict, list[dic
             "gl_account": line.gl_account,
             "amount": float(line.amount),
             "cd_flag": line.cd_flag,
-            "tax_rate": line.tax_rate,
+            "tax_rate": line.tax_rate + 0.0,  # -0.0 is stored as 0.0, as Postgres jsonb does
         }
         for line in entry.lines
     ]
@@ -151,21 +143,11 @@ def create_app(
             if status >= 500:
                 errors_total.inc()
 
-    @app.exception_handler(RequestValidationError)
-    async def on_validation_error(request: Request, exc: RequestValidationError):
-        return JSONResponse(
-            status_code=422, content={"errors": [pydantic_error(e) for e in exc.errors()]}
-        )
-
     @app.exception_handler(db.PostingIdConflict)
     async def on_posting_id_conflict(request: Request, exc: db.PostingIdConflict):
         # A 409, outside the frontend's 422 contract: posting_id_conflict is not in ERROR_CODES.
         conflict = error("posting_id_conflict", "posting_id", str(exc))
         return JSONResponse(status_code=409, content={"errors": [conflict]})
-
-    @app.exception_handler(ContractError)
-    async def on_contract_error(request: Request, exc: ContractError):
-        return JSONResponse(status_code=422, content={"errors": exc.errors})
 
     def score_entry(entry: JournalEntryIn) -> ScoreOut | None:
         posting_id = entry.posting_id or f"api-{uuid.uuid4()}"
@@ -174,7 +156,7 @@ def create_app(
         try:
             validate_ledger(frame, mode="serving")
         except DataValidationError as exc:
-            raise ContractError([ledger_error(exc.code, str(exc), exc.column)]) from None
+            raise EntryRejected([ledger_error(exc.code, str(exc), exc.column)]) from None
         served = holder.current()
         if served is None:
             return None
@@ -190,9 +172,18 @@ def create_app(
             model_version=served.version,
         )
 
+    @app.exception_handler(EntryRejected)
+    async def on_entry_rejected(request: Request, exc: EntryRejected):
+        return JSONResponse(status_code=422, content={"errors": exc.errors})
+
+    def parse_and_score(raw: bytes) -> ScoreOut | None:
+        return score_entry(parse_entry(raw))
+
+    # The body is read raw and validated by ``parse_entry`` (exact decimals, contract errors for
+    # undecodable bodies) rather than by FastAPI's float-based JSON parsing.
     @app.post("/score", response_model=ScoreOut)
-    async def score(entry: JournalEntryIn):
-        result = await run_in_threadpool(score_entry, entry)
+    async def score(request: Request):
+        result = await run_in_threadpool(parse_and_score, await request.body())
         if result is None:
             return JSONResponse(status_code=503, content={"detail": "model not ready"})
         return result

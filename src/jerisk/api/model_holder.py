@@ -17,7 +17,9 @@ the model would run the API's own feature code. Before a version is swapped in, 
 is a refresh failure like any other, and the previous model keeps serving. A refusal is
 counted and logged once: while the alias still points to the refused version with the same tag,
 later ticks skip it silently. A new alias value, or a changed tag on that version, is evaluated
-again. Load failures are not remembered: they may be transient and are retried, and counted,
+again. After a load, the alias is read again: when it moved meanwhile (for example a
+rollback during the download) the loaded candidate is discarded, which is not a failure, and
+the next tick resolves the alias anew. Load failures are not remembered: they may be transient and are retried, and counted,
 on every tick.
 """
 
@@ -118,6 +120,12 @@ class ModelHolder:
                 f"but this API runs {self.running_digest!r}; refusing to serve it"
             )
         model = mlflow.pyfunc.load_model(f"models:/{REGISTERED_MODEL}/{version}")
+        now = str(client.get_model_version_by_alias(REGISTERED_MODEL, PRODUCTION_ALIAS).version)
+        if now != version:  # production moved while the files downloaded (e.g. a rollback)
+            logger.info(
+                "discarding version %s: production moved to %s during loading", version, now
+            )
+            return False
         with self._lock:
             self._served = ServedModel(model, version)
         self._refused = None
