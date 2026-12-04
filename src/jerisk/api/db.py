@@ -1,7 +1,8 @@
 """Storage of scored entries and predictions.
 
-The tables are created by ``db/init.sql`` in Compose and CI; ``metadata`` mirrors the two the
-API writes, so unit tests can create them on SQLite with ``create_schema``.
+The tables are created by ``db/init.sql`` in Compose and CI; ``metadata`` mirrors the three the
+API writes (``scored_entries``, ``predictions`` and ``working_papers``), so unit tests can create
+them on SQLite with ``create_schema``.
 
 ``scored_entries`` keeps the first raw entry stored under a ``posting_id`` (``header`` holds the
 entry-level fields, ``lines`` the line-level ones: together exactly ``TRAINING_COLUMNS``).
@@ -17,11 +18,15 @@ cannot both pass.
 
 import hashlib
 import json
+from collections.abc import Iterable
 from datetime import UTC, datetime
 
+import pandas as pd
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.engine import Engine
+
+from jerisk.data.schema import TRAINING_COLUMNS
 
 _JSON = sa.JSON().with_variant(postgresql.JSONB(), "postgresql")
 
@@ -52,6 +57,35 @@ predictions = sa.Table(
     sa.Column("score", sa.Float, nullable=False),
     sa.Column("latency_ms", sa.Float, nullable=False),
 )
+
+# Build-a-sample working papers (Task 13, ``jerisk.sampling.working_paper``).
+working_papers = sa.Table(
+    "working_papers",
+    metadata,
+    sa.Column("id", sa.BigInteger().with_variant(sa.Integer, "sqlite"), primary_key=True),
+    sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+    sa.Column("period_start", sa.Date, nullable=False),
+    sa.Column("period_end", sa.Date, nullable=False),
+    sa.Column("k", sa.Integer, nullable=False),
+    sa.Column("model_version", sa.Text, nullable=False),
+    sa.Column("run_id", sa.Text, nullable=False),
+    sa.Column("snapshot", sa.LargeBinary, nullable=False),
+    sa.Column("data_hash", sa.Text, nullable=False),
+    sa.Column("selected", _JSON, nullable=False),
+)
+
+
+def ledger_lines(header: dict, lines: list[dict]) -> pd.DataFrame:
+    """One row per line with exactly ``TRAINING_COLUMNS``, typed as the ledger loader types them."""
+    return entries_lines([(header, lines)])
+
+
+def entries_lines(entries: Iterable[tuple[dict, list[dict]]]) -> pd.DataFrame:
+    """``ledger_lines`` of several stored entries ``(header, lines)``, in one frame."""
+    df = pd.DataFrame([{**header, **line} for header, lines in entries for line in lines])
+    for column in ("posting_date", "document_date", "entered_date"):
+        df[column] = pd.to_datetime(df[column], format="ISO8601")
+    return df[list(TRAINING_COLUMNS)]
 
 
 class PostingIdConflict(Exception):

@@ -283,7 +283,8 @@ def test_422_body_follows_the_contract(client, payload, code, field):
 
 def test_api_error_codes_equal_the_frontend_contract():
     assert API_ERROR_CODES == ERROR_CODES
-    assert {code for _, code, _ in CONTRACT_CASES} == set(ERROR_CODES)
+    # period_empty is /sample's code: its case is in tests/test_working_paper.py.
+    assert {code for _, code, _ in CONTRACT_CASES} == set(ERROR_CODES) - {"period_empty"}
 
 
 def test_one_cent_difference_is_balanced(client):
