@@ -126,6 +126,35 @@ tests:
         alertname: APIDown
         exp_alerts: []
 
+  # PR #23 review round 2: the API is scored (outcomes and the latency count grow) but exports no
+  # latency buckets. p95 has nothing to compute from, so it answers nothing rather than 0, and the
+  # missing buckets raise the telemetry warning.
+  - name: latency buckets missing while scoring
+    interval: 15s
+    input_series:
+      - series: 'up{job="api",instance="api:8000"}'
+        values: '1x40'
+      - series: 'api_score_outcomes_total{job="api",instance="api:8000",outcome="success"}'
+        values: '0+2x40'
+      - series: 'api_score_outcomes_total{job="api",instance="api:8000",outcome="error"}'
+        values: '0x40'
+      - series: 'api_request_latency_seconds_count{job="api",instance="api:8000",endpoint="/score"}'
+        values: '0+2x40'
+    promql_expr_test:
+      - expr: 'jrs:score_latency_p95:5m'
+        eval_time: 5m
+        exp_samples: []
+      - expr: 'jrs:api_telemetry_missing'
+        eval_time: 5m
+        exp_samples:
+          - labels: 'jrs:api_telemetry_missing'
+            value: 1
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: APITelemetryMissing
+        exp_alerts:
+          - exp_labels: {}
+
   # No "api" target at all: telemetry missing, not an outage.
   - name: no api target
     interval: 15s

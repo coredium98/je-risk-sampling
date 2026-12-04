@@ -33,11 +33,11 @@ ERROR_SHARE_EXPR = (
     "/ clamp_min(sum(increase(api_score_outcomes_total[5m])), 1)"
 )
 # histogram_quantile answers NaN when /score had no request in the window; ">= 0" drops it and
-# the right-hand side answers 0, from the /score count series (so nothing if it is missing).
+# the right-hand side answers 0, from the /score +Inf bucket (so nothing if the buckets are missing).
 P95_EXPR = (
     "(histogram_quantile(0.95, sum by (le) "
     '(rate(api_request_latency_seconds_bucket{endpoint="/score"}[5m]))) >= 0) '
-    'or (sum(rate(api_request_latency_seconds_count{endpoint="/score"}[5m])) * 0)'
+    'or (sum(rate(api_request_latency_seconds_bucket{endpoint="/score",le="+Inf"}[5m])) * 0)'
 )
 # 1 when the latest scrape failed, 0 when it succeeded, while Prometheus saw the API up in the
 # last day; no data otherwise (never up, down for over a day, no target), which noDataState
@@ -49,7 +49,8 @@ TELEMETRY_MISSING_EXPR = (
     'or on() (max(up{job="api"}) == 1 '
     'unless on() (count(api_score_outcomes_total{job="api",outcome="success"}) '
     'and on() count(api_score_outcomes_total{job="api",outcome="error"}) '
-    'and on() count(api_request_latency_seconds_count{job="api",endpoint="/score"}))))'
+    'and on() count(api_request_latency_seconds_count{job="api",endpoint="/score"}) '
+    'and on() count(api_request_latency_seconds_bucket{job="api",endpoint="/score",le="+Inf"}))))'
 )
 # Grafana rule title and query refId -> the promtool recording rule mirroring it.
 MIRRORED_QUERIES = {
