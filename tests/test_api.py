@@ -687,3 +687,55 @@ def test_unquoted_numbers_are_never_accepted_as_identifiers(client, field, token
     )
     assert r.status_code == 422
     assert [(e["code"], e["field"]) for e in r.json()["errors"]] == [("field_invalid", field)]
+
+
+def test_huge_integer_account_is_rejected_without_int_conversion(client, monkeypatch):
+    """Security review of 2ba82d1: a huge unquoted integer never reaches int() as a number."""
+    template = json.dumps(with_account(VALID, "PLACEHOLDER"))
+    started = time.monotonic()
+    r = client.post(
+        "/score",
+        content=template.replace('"PLACEHOLDER"', "9" * 1_000_000),
+        headers={"content-type": "application/json"},
+    )
+    assert r.status_code == 422
+    assert [e["field"] for e in r.json()["errors"]] == ["lines.0.gl_account"]
+    assert time.monotonic() - started < 5
+
+
+def _put(payload: dict, field: str, value) -> dict:
+    out = json.loads(json.dumps(payload))
+    if field in ("gl_account", "amount", "tax_rate"):
+        for line in out["lines"]:
+            line[field] = value
+    else:
+        out[field] = value
+    return out
+
+
+@pytest.mark.parametrize("field", ["amount", "tax_rate", "gl_account"])
+@pytest.mark.parametrize(
+    "token",
+    [
+        f"1e{decimal.MAX_EMAX + 1}",
+        f"0e{decimal.MAX_EMAX + 1}",
+        f"-1e{decimal.MAX_EMAX + 1}",
+        "9" * 5000,
+    ],
+)
+def test_numeric_fields_answer_unquoted_tokens_like_quoted(client, field, token):
+    """Codex re-review 3 of #14: same answer for a number token unquoted and quoted."""
+    template = json.dumps(_put(VALID, field, "PLACEHOLDER"))
+    unquoted = client.post(
+        "/score",
+        content=template.replace('"PLACEHOLDER"', token),
+        headers={"content-type": "application/json"},
+    )
+    quoted = client.post("/score", json=_put(VALID, field, token))
+    assert unquoted.status_code == quoted.status_code
+    if quoted.status_code == 422:  # the contract identity is (code, field); messages are text
+
+        def identity(response):
+            return [(e["code"], e["field"]) for e in response.json()["errors"]]
+
+        assert identity(unquoted) == identity(quoted)

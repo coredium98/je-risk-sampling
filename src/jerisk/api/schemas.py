@@ -17,7 +17,7 @@ Two layers validate an entry:
 import json
 from datetime import date
 from decimal import Decimal, InvalidOperation
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
 from pydantic import (
     BaseModel,
@@ -108,7 +108,11 @@ class LineIn(BaseModel):
         _not_bool(value, "amount", "amount_not_numeric")
         not_numeric = PydanticCustomError("amount_not_numeric", "amount must be a finite number")
         try:
-            if isinstance(value, float):
+            if isinstance(value, UnrepresentableNumber):
+                # Answered like the same token quoted: a huge integer is too large, a number
+                # beyond Decimal's exponent range is not numeric (InvalidOperation below).
+                number = Decimal(value.token)
+            elif isinstance(value, float):
                 number = Decimal(repr(value))  # shortest repr: 0.1 stays 0.1
             elif isinstance(value, int | str | Decimal):
                 number = Decimal(value.strip() if isinstance(value, str) else value)
@@ -238,21 +242,23 @@ class EntryRejected(Exception):
         self.errors = errors
 
 
-class UnrepresentableNumber:
-    """A JSON number token that ``Decimal`` cannot represent (exponent beyond its range).
+class UnrepresentableNumber(float):
+    """A JSON number token that ``Decimal`` or ``int`` cannot hold exactly.
 
-    It is neither a string nor a number, so a string field (``posting_id``, ``user``) rejects it
-    as a wrong type, and the amount validator answers it like the same token sent quoted
-    (``amount_not_numeric``).
+    Two cases: a float token beyond ``Decimal``'s exponent range, and an integer token beyond
+    Python's int-parsing digit limit. Its float value (``float(token)``: 0.0, ±inf or a rounded
+    value) is what the same token sent quoted gives a float field, so ``tax_rate`` answers both
+    forms alike; it is never a string, so ``posting_id`` and ``user`` reject it; it is never
+    converted to a huge ``int`` (``int(Decimal)`` is quadratic in the digits). The amount
+    validator reads ``token`` and answers like the quoted form.
     """
 
-    __slots__ = ("token",)
+    token: str
 
-    def __init__(self, token: str) -> None:
-        self.token = token
-
-    def __repr__(self) -> str:
-        return f"UnrepresentableNumber({self.token[:20]!r})"
+    def __new__(cls, token: str) -> Self:
+        number = super().__new__(cls, float(token))
+        number.token = token
+        return number
 
 
 def _exact_float(token: str) -> Decimal | UnrepresentableNumber:
@@ -263,15 +269,16 @@ def _exact_float(token: str) -> Decimal | UnrepresentableNumber:
         return UnrepresentableNumber(token)
 
 
-def _exact_int(token: str) -> int | Decimal:
-    """A JSON integer token; one beyond Python's int-parsing digit limit stays an exact Decimal.
+def _exact_int(token: str) -> int | UnrepresentableNumber:
+    """A JSON integer token; one beyond Python's int-parsing digit limit is ``UnrepresentableNumber``.
 
-    Either way it remains a number, so a string field still rejects it as a wrong type.
+    It is never handed to a numeric field as a number (converting a huge ``Decimal`` to ``int``
+    costs time quadratic in its digits), and a string field rejects it as a wrong type.
     """
     try:
         return int(token)
     except ValueError:
-        return Decimal(token)
+        return UnrepresentableNumber(token)
 
 
 def parse_entry(raw: bytes) -> JournalEntryIn:
