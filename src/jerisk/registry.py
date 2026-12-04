@@ -94,14 +94,15 @@ def _write_bundle(bundle: ReferenceBundle, directory: Path) -> None:
 
 def parse_digit_profile(payload: dict) -> np.ndarray:
     """The nine first-digit shares of a ``digit_profile.json`` payload, layout checked."""
-    # A JSON root that is not an object (a list, null, ...) has no digits: the layout check
-    # below rejects it with the same ValueError as any other wrong layout.
-    fields = payload if isinstance(payload, dict) else {}
-    if fields.get("digits") != DIGITS:
+    # A JSON root that is not an object (a list, null, ...) is a wrong type; load_version_bundle
+    # records TypeError and ValueError alike as the permanent bundle_invalid.
+    if not isinstance(payload, dict):
+        raise TypeError(f"digit_profile.json: expected a JSON object, got {type(payload).__name__}")
+    if payload.get("digits") != DIGITS:
         raise ValueError(
-            f"digit_profile.json: expected digits {DIGITS}, got {fields.get('digits')}"
+            f"digit_profile.json: expected digits {DIGITS}, got {payload.get('digits')}"
         )
-    profile = np.asarray(fields.get("profile"), dtype=float)
+    profile = np.asarray(payload.get("profile"), dtype=float)
     if profile.shape != (9,):
         raise ValueError(f"digit_profile.json: expected 9 digit shares, got shape {profile.shape}")
     return profile

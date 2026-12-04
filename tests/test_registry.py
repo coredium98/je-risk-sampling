@@ -369,12 +369,18 @@ def test_a_run_is_registered_at_most_once(mlflow_tmp, tiny_parts):
         {"digits": list(range(9)), "profile": [1 / 9] * 9},
         {"digits": list(range(1, 10)), "profile": [1 / 8] * 8},
         {"profile": [1 / 9] * 9},
-        [],  # PR #20 review: a JSON root that is not an object is a layout error too
-        None,
     ],
 )
 def test_digit_profile_layout_is_checked(payload):
     with pytest.raises(ValueError, match="digit"):
+        parse_digit_profile(payload)
+
+
+@pytest.mark.parametrize(("payload", "kind"), [([], "list"), (None, "NoneType")])
+def test_digit_profile_root_must_be_an_object(payload, kind):
+    # PR #20 review: a JSON root that is not an object; load_version_bundle maps TypeError to
+    # bundle_invalid like the layout ValueErrors.
+    with pytest.raises(TypeError, match=f"expected a JSON object, got {kind}"):
         parse_digit_profile(payload)
 
 
