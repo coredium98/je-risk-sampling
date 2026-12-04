@@ -111,7 +111,8 @@ class WorkingPaper:
         period = f"{self.period_start.isoformat()} to {self.period_end.isoformat()}"
         version = _cell(self.model_version)
         method = (
-            f"Every journal entry posted in the period was scored with model version {version}. "
+            f"Every journal entry posted in the period was scored with model version "
+            f"{self.model_version}. "
             "The entries are ranked by score, highest first, ties by posting ID; the first K are "
             "selected. A score ranks an entry for review: it is not a finding. The reasons are "
             "the rule flags observed on each entry: entered on a weekend, entered after hours "
@@ -127,19 +128,19 @@ class WorkingPaper:
             "",
             "| Field | Value |",
             "| --- | --- |",
-            f"| Period (posting date) | {period} |",
+            f"| Period (posting date) | {_cell(period)} |",
             f"| Population | {n} journal entries |",
             f"| Sample size (K) | {self.k} (selected: {len(self.selected)}) |",
             f"| Model | je-risk version {version} |",
             f"| MLflow run ID | {_cell(self.run_id)} |",
-            f"| Data hash (SHA-256 of the snapshot) | {self.data_hash} |",
-            f"| Created (UTC) | {_timestamp(self.created_at)} |",
+            f"| Data hash (SHA-256 of the snapshot) | {_cell(self.data_hash)} |",
+            f"| Created (UTC) | {_cell(_timestamp(self.created_at))} |",
             "",
             "## Method",
             "",
-            method,
+            _cell(method),
             "",
-            snapshot,
+            _cell(snapshot),
             "",
             "## Selected entries",
             "",
@@ -155,9 +156,22 @@ class WorkingPaper:
         return "\n".join(lines) + "\n"
 
 
+# Every value written into the Markdown goes through ``_cell``: HTML-significant characters
+# become entities and Markdown metacharacters are backslash-escaped, so a client-chosen value
+# (a posting ID sent to /score) renders as literal text: no link, image, HTML or broken table.
+_MARKDOWN_ESCAPES = {
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    "\r": " ",
+    "\n": " ",
+    **{char: "\\" + char for char in "\\`*_[]()#|!"},
+}
+
+
 def _cell(text: str) -> str:
-    """Text safe inside a Markdown table cell."""
-    return str(text).replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ")
+    """Text rendered literally in Markdown, inside a table cell or a paragraph."""
+    return "".join(_MARKDOWN_ESCAPES.get(char, char) for char in str(text))
 
 
 def _timestamp(moment: datetime) -> str:

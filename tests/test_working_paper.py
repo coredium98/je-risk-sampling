@@ -428,7 +428,7 @@ def test_markdown_is_regenerated_byte_for_byte(conn_with_entries, holder):
     text = p.to_markdown()
     assert regenerate(p.id, conn_with_entries).to_markdown() == text
     for value in (p.model_version, p.run_id, p.data_hash, *p.selected_ids):
-        assert value in text
+        assert working_paper._cell(value) in text  # values are written Markdown-escaped
 
 
 def test_tampered_snapshot_is_refused(conn_with_entries, holder):
@@ -583,3 +583,26 @@ def test_regenerated_paper_survives_a_new_client(api, make_client):
     paper = api.post("/sample", json=body()).json()
     other: TestClient = make_client()
     assert other.get(f"/sample/{paper['id']}").json() == paper
+
+
+# --- Markdown escaping (security review) --------------------------------------------------
+
+HOSTILE_ID = "x](javascript:alert(1)) <img src=x> | *b*\r\nnext"
+
+
+def test_hostile_posting_id_is_literal_text_in_the_markdown(engine, holder):
+    store(engine, [handmade(HOSTILE_ID, "2024-02-07T10:00:00", 123.45)])
+    text = build_sample(D1, D2, 1, engine, holder).to_markdown()
+    escaped = r"x\]\(javascript:alert\(1\)\) &lt;img src=x&gt; \| \*b\*  next"
+    (row,) = [line for line in text.splitlines() if line.startswith("| 1 |")]
+    assert escaped in row
+    cells = row.replace(r"\|", "")
+    assert cells.count("|") == 5  # four cells: the row's own separators only
+    assert "<" not in row and ">" not in row and "](" not in row
+    assert "\r" not in text
+
+
+def test_cell_escapes_every_markdown_metacharacter():
+    assert working_paper._cell("a&b<c>d\\e`f*g_h[i]j(k)l#m|n!o") == (
+        r"a&amp;b&lt;c&gt;d\\e\`f\*g\_h\[i\]j\(k\)l\#m\|n\!o"
+    )
