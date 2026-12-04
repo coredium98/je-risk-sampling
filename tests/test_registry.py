@@ -1,4 +1,5 @@
 import subprocess
+import threading
 from pathlib import Path
 
 import mlflow
@@ -24,6 +25,7 @@ from jerisk.registry import (
     parse_digit_profile,
     promote_if_better,
     promotion_decision,
+    promotion_lock,
     register_and_promote,
 )
 from jerisk.training.flow import (
@@ -46,6 +48,7 @@ def client() -> mlflow.MlflowClient:
 def mlflow_tmp(tmp_path, monkeypatch, prefect_harness):
     """Fresh tracking store and model registry for one test."""
     monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path}/mlflow.db")
+    monkeypatch.setenv("JERISK_LOCK_DIR", str(tmp_path / "locks"))
     monkeypatch.chdir(tmp_path)  # default artifact root lands under tmp_path
     return tmp_path
 
@@ -502,6 +505,43 @@ def test_concurrent_alias_change_is_not_overwritten(register_fake, monkeypatch):
     assert client().get_run(run_id).data.tags["promotion_code"] == "alias_changed"
     alias = client().get_model_version_by_alias(REGISTERED_MODEL, PRODUCTION_ALIAS)
     assert str(alias.version) == other["version"]
+
+
+def test_the_alias_is_set_while_the_promotion_lock_is_held(register_fake, monkeypatch):
+    real_set = mlflow.MlflowClient.set_registered_model_alias
+    seen = []
+
+    def checked(self, name, alias, version):
+        try:
+            with promotion_lock(blocking=False):
+                seen.append("free")
+        except BlockingIOError:
+            seen.append("held")
+        return real_set(self, name, alias, version)
+
+    monkeypatch.setattr(mlflow.MlflowClient, "set_registered_model_alias", checked)
+    _, _, promoted, _ = register_fake()
+    assert promoted and seen == ["held"]
+
+
+def test_a_competing_promotion_waits_and_is_gated_against_the_new_alias(register_fake):
+    """Codex's interleaving: another writer moves the alias while a promotion is in progress."""
+    first_run, first, _, _ = register_fake()
+    source = client().get_model_version(REGISTERED_MODEL, first).source
+    result = {}
+    with promotion_lock():  # the other writer is inside its read-to-set section
+        worker = threading.Thread(target=lambda: result.update(out=register_fake()))
+        worker.start()
+        worker.join(timeout=3)
+        assert worker.is_alive()  # the candidate waits instead of reading the alias now
+        theirs = client().create_model_version(REGISTERED_MODEL, source, run_id=first_run)
+        client().set_registered_model_alias(REGISTERED_MODEL, PRODUCTION_ALIAS, theirs.version)
+    worker.join(timeout=300)
+    assert not worker.is_alive()
+    run_id = result["out"][0]
+    tags = client().get_run(run_id).data.tags
+    assert tags["gate_production_version"] == str(theirs.version)  # compared with the new alias
+    assert tags["promotion_code"] != "alias_changed"
 
 
 def test_code_digest_matches_the_bundled_code(tiny_flow):

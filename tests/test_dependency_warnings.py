@@ -11,11 +11,16 @@ import pytest
 PYPROJECT = Path(__file__).parents[1] / "pyproject.toml"
 MESSAGE = "Any type hint is inferred as AnyType"
 MODULE = "mlflow.types.type_hints"
-IGNORE = (
-    r"ignore:(\x1b\[[0-9;]*m)?Any type hint is inferred as AnyType"
-    r":UserWarning:mlflow\.types\.type_hints$"
+FULL_MESSAGE = (
+    f"{MESSAGE}, and MLflow doesn't validate the data for this type. "
+    "Please use a more specific type hint to enable data validation."
 )
-ANSI_MESSAGE = f"\x1b[1;33m{MESSAGE}, and MLflow doesn't validate the data for this type.\x1b[0m"
+IGNORE = (
+    r"ignore:(\x1b\[[0-9;]*m)?Any type hint is inferred as AnyType, and MLflow doesn't validate "
+    r"the data for this type\. Please use a more specific type hint to enable data validation\."
+    r"(\x1b\[0m)?$:UserWarning:mlflow\.types\.type_hints$"
+)
+ANSI_MESSAGE = f"\x1b[1;33m{FULL_MESSAGE}\x1b[0m"
 
 
 def _configured_filters() -> list[str]:
@@ -65,9 +70,10 @@ def test_the_filter_is_exactly_sufficient():
     assert result.returncode == 0, result.stderr
 
 
-def test_the_configured_ignore_matches_the_ansi_message_in_process():
+@pytest.mark.parametrize("message", [ANSI_MESSAGE, FULL_MESSAGE])
+def test_the_configured_ignore_matches_the_known_message_in_process(message):
     # pytest applies the configured filters to this test: the ignored warning passes silently.
-    warnings.warn_explicit(ANSI_MESSAGE, UserWarning, "type_hints.py", 1, module=MODULE)
+    warnings.warn_explicit(message, UserWarning, "type_hints.py", 1, module=MODULE)
 
 
 @pytest.mark.parametrize(
@@ -77,6 +83,9 @@ def test_the_configured_ignore_matches_the_ansi_message_in_process():
         (ANSI_MESSAGE, MODULE + "_extra"),  # end anchor on the module
         (ANSI_MESSAGE, "mlflowXtypesXtype_hints"),  # escaped dots
         (f"prefix {MESSAGE}", MODULE),  # message anchored at its start
+        (f"{MESSAGE}; DIFFERENT diagnostic", MODULE),  # Codex's probe: same start, other text
+        (f"{FULL_MESSAGE} More text.", MODULE),  # message anchored at its end
+        (f"\x1b[1;33m{FULL_MESSAGE}\x1b[0m trailing", MODULE),  # nothing after the colour reset
     ],
 )
 def test_other_warnings_still_error(message, module):

@@ -5,12 +5,15 @@ Each registered version's run carries an artifact directory ``reference_bundle/`
 monitoring reads through ``load_reference_bundle`` only.
 """
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from importlib.metadata import version as installed_version
 from pathlib import Path
@@ -231,6 +234,34 @@ def _production_version(client: mlflow.MlflowClient) -> str | None:
     return None if current is None else str(current)
 
 
+def _lock_path(registry_uri: str) -> Path:
+    """Lock file shared by every promotion into the registry at ``registry_uri`` on this host."""
+    directory = Path(
+        os.environ.get("JERISK_LOCK_DIR") or Path(tempfile.gettempdir()) / "jerisk-locks"
+    )
+    directory.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha256(f"{registry_uri}\n{REGISTERED_MODEL}".encode()).hexdigest()[:16]
+    return directory / f"promotion-{key}.lock"
+
+
+@contextlib.contextmanager
+def promotion_lock(blocking: bool = True) -> Iterator[None]:
+    """Hold the exclusive promotion lock for the current registry (``fcntl.flock``, POSIX only).
+
+    Every write of the ``production`` alias in this package happens inside this lock, so two
+    promotions through ``register_and_promote`` cannot interleave between reading the alias and
+    setting it. The lock is local to one host: it does not serialize writers on other machines,
+    or code that sets the alias through MLflow directly. With ``blocking=False`` a held lock
+    raises ``BlockingIOError`` instead of waiting.
+    """
+    with open(_lock_path(mlflow.get_registry_uri()), "a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 def git_commit(directory: Path = PACKAGE_DIR) -> str:
     """``git rev-parse HEAD`` in ``directory``, or "unknown" outside a git checkout."""
     try:
@@ -309,11 +340,14 @@ def register_and_promote(
     metric is kept as the tag ``task4a_holdout_topk_hit_rate``; for LightGBM the packaged value
     must equal it.
 
-    Concurrency: the flow is single-writer per registered model. Run one ``training_flow`` at a
-    time (for example a Prefect concurrency limit of 1 on the deployment). As a guard, the alias
-    is re-read just before it is set; if it no longer points to the version that was compared,
-    the candidate is not promoted (code ``alias_changed``). MLflow has no compare-and-set on
-    aliases, so this narrows the race window but does not close it.
+    Concurrency: MLflow has no compare-and-set on aliases, so everything from reading the current
+    production version to setting the alias runs inside ``promotion_lock``; a second promotion
+    through this function waits for the first and is then gated against whatever it promoted.
+    The lock is host-local: writers on other hosts, or code that sets the alias through MLflow
+    directly, are not serialized by it. For those, the alias is re-read just before it is set; if
+    it no longer points to the version that was compared, the candidate is not promoted (code
+    ``alias_changed``), which narrows but cannot close that outside race. A deployment with
+    several hosts must keep one promoting writer (for example a Prefect concurrency limit of 1).
 
     Code: the model is logged with ``code_paths`` holding a copy of the ``jerisk`` source, and
     the run is tagged ``git_commit`` (checkout HEAD, which ignores uncommitted changes and can be
@@ -335,54 +369,57 @@ def register_and_promote(
     candidate_metric = packaged_hit_rate(model.predict(None, holdout_lines), holdout_lines)
     check_packaged_parity(model.family, candidate_metric, task4a_metric)
 
-    gate_tags = {
-        "task4a_holdout_topk_hit_rate": repr(task4a_metric),
-        "gate_candidate_hit_rate": repr(candidate_metric),
-    }
-    current = _production_version(client)
-    current_metric, holdout_status = None, "same"
-    if current is not None:
-        current_run = client.get_run(client.get_model_version(REGISTERED_MODEL, current).run_id)
-        current_hash = current_run.data.tags.get("holdout_hash", "")
-        if not current_hash:
-            holdout_status = "unverified"
-        elif current_hash != holdout_hash:
-            holdout_status = "mismatch"
-        gate_tags["gate_production_version"] = current
-        current_metric = float("nan")  # not compared unless both holdouts are identified as equal
-        if holdout_status == "same":
-            scored = score_version_in_fresh_process(current, holdout_lines)
-            current_metric = packaged_hit_rate(scored, holdout_lines)
-            gate_tags["gate_production_hit_rate"] = repr(current_metric)
-    decision = promotion_decision(candidate_metric, current_metric, random_rate, holdout_status)
+    with promotion_lock():
+        gate_tags = {
+            "task4a_holdout_topk_hit_rate": repr(task4a_metric),
+            "gate_candidate_hit_rate": repr(candidate_metric),
+        }
+        current = _production_version(client)
+        current_metric, holdout_status = None, "same"
+        if current is not None:
+            current_run = client.get_run(client.get_model_version(REGISTERED_MODEL, current).run_id)
+            current_hash = current_run.data.tags.get("holdout_hash", "")
+            if not current_hash:
+                holdout_status = "unverified"
+            elif current_hash != holdout_hash:
+                holdout_status = "mismatch"
+            gate_tags["gate_production_version"] = current
+            current_metric = float(
+                "nan"
+            )  # not compared unless both holdouts are identified as equal
+            if holdout_status == "same":
+                scored = score_version_in_fresh_process(current, holdout_lines)
+                current_metric = packaged_hit_rate(scored, holdout_lines)
+                gate_tags["gate_production_hit_rate"] = repr(current_metric)
+        decision = promotion_decision(candidate_metric, current_metric, random_rate, holdout_status)
 
-    requirements = [f"{p}=={installed_version(p)}" for p in _RUNTIME_PACKAGES]
-    with mlflow.start_run(run_id=run_id):
-        mlflow.set_tags(
-            {"git_commit": git_commit(), "code_digest": code_digest(PACKAGE_DIR), **gate_tags}
-        )
-        info = mlflow.pyfunc.log_model(
-            name=MODEL_NAME,
-            python_model=model,
-            pip_requirements=requirements,
-            code_paths=[str(PACKAGE_DIR)],
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            _write_bundle(bundle, Path(tmp))
-            mlflow.log_artifacts(tmp, artifact_path=BUNDLE_DIR)
-        mlflow.log_metric("packaged_holdout_topk_hit_rate", candidate_metric)
-
-    version = str(mlflow.register_model(info.model_uri, REGISTERED_MODEL).version)
-    if decision.promoted:
-        now = _production_version(client)
-        if now != current:
-            decision = PromotionDecision(
-                False,
-                "alias_changed",
-                f"production alias moved from version {current} to {now} during registration",
+        requirements = [f"{p}=={installed_version(p)}" for p in _RUNTIME_PACKAGES]
+        with mlflow.start_run(run_id=run_id):
+            mlflow.set_tags(
+                {"git_commit": git_commit(), "code_digest": code_digest(PACKAGE_DIR), **gate_tags}
             )
-        else:
-            client.set_registered_model_alias(REGISTERED_MODEL, PRODUCTION_ALIAS, version)
+            info = mlflow.pyfunc.log_model(
+                name=MODEL_NAME,
+                python_model=model,
+                pip_requirements=requirements,
+                code_paths=[str(PACKAGE_DIR)],
+            )
+            with tempfile.TemporaryDirectory() as tmp:
+                _write_bundle(bundle, Path(tmp))
+                mlflow.log_artifacts(tmp, artifact_path=BUNDLE_DIR)
+            mlflow.log_metric("packaged_holdout_topk_hit_rate", candidate_metric)
+
+        version = str(mlflow.register_model(info.model_uri, REGISTERED_MODEL).version)
+        if decision.promoted:
+            now = _production_version(client)
+            if now != current:
+                decision = PromotionDecision(
+                    False,
+                    "alias_changed",
+                    f"production alias moved from version {current} to {now} during registration",
+                )
+            else:
+                client.set_registered_model_alias(REGISTERED_MODEL, PRODUCTION_ALIAS, version)
     tags = {
         "promoted": str(decision.promoted).lower(),
         "promotion_code": decision.code,
