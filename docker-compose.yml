@@ -1,0 +1,137 @@
+x-app: &app
+  image: ${COMPOSE_PROJECT_NAME:-jerisk}-core:local
+  pull_policy: never
+
+x-client: &client
+  PREFECT_API_URL: http://prefect:4200/api
+  MLFLOW_TRACKING_URI: http://mlflow:5000
+
+x-health: &health
+  interval: 10s
+  timeout: 5s
+  retries: 18
+  start_period: 30s
+
+services:
+  postgres:
+    image: postgres:16-bookworm
+    environment:
+      POSTGRES_DB: jerisk
+      POSTGRES_USER: ${POSTGRES_USER:-jerisk}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-jerisk-dev}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      <<: *health
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d jerisk"]
+
+  mlflow:
+    <<: *app
+    build:
+      context: .
+      dockerfile: docker/flows.Dockerfile
+    pull_policy: build
+    command:
+      - mlflow
+      - server
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5000"
+      - --backend-store-uri
+      - postgresql+psycopg://postgres:5432/mlflow
+      - --serve-artifacts
+      - --artifacts-destination
+      - /artifacts
+      - --allowed-hosts
+      - mlflow:5000,localhost:*,127.0.0.1:*
+    environment:
+      PGUSER: ${POSTGRES_USER:-jerisk}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-jerisk-dev}
+    ports:
+      - "127.0.0.1:${MLFLOW_PORT:-5001}:5000"
+    volumes:
+      - mlflow-artifacts:/artifacts
+    depends_on:
+      postgres: {condition: service_healthy}
+    healthcheck:
+      <<: *health
+      test: [CMD, python, -c, "import urllib.request as u; u.urlopen('http://localhost:5000/health', timeout=3)"]
+
+  prefect:
+    <<: *app
+    command: [prefect, server, start, --host, 0.0.0.0]
+    environment:
+      PREFECT_HOME: /prefect
+      PREFECT_SERVER_UI_API_URL: http://localhost:${PREFECT_PORT:-4200}/api
+    volumes:
+      - prefect-data:/prefect
+    ports:
+      - "127.0.0.1:${PREFECT_PORT:-4200}:4200"
+    healthcheck:
+      <<: *health
+      test: [CMD, python, -c, "import urllib.request as u; u.urlopen('http://localhost:4200/api/health', timeout=3)"]
+
+  flows:
+    <<: *app
+    command: [python, -m, jerisk.flows_runner]
+    environment:
+      <<: *client
+      TRAINING_TRIALS: ${TRAINING_TRIALS:-20}
+    volumes:
+      - dib-cache:/root/.cache/jerisk
+    depends_on:
+      mlflow: {condition: service_healthy}
+      prefect: {condition: service_healthy}
+    healthcheck:
+      <<: *health
+      test: [CMD, python, -c, "import os, urllib.request as u; os.kill(1, 0); u.urlopen(os.environ['PREFECT_API_URL'] + '/deployments/name/training_flow/training', timeout=3)"]
+
+  bootstrap:
+    <<: *app
+    command: [python, -m, jerisk.bootstrap]
+    environment: *client
+    volumes:
+      - dib-cache:/root/.cache/jerisk
+    depends_on:
+      mlflow: {condition: service_healthy}
+      prefect: {condition: service_healthy}
+      flows: {condition: service_healthy}
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/api.Dockerfile
+    image: ${COMPOSE_PROJECT_NAME:-jerisk}-api:local
+    environment:
+      JERISK_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-jerisk}:${POSTGRES_PASSWORD:-jerisk-dev}@postgres:5432/jerisk
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MODEL_REFRESH_SECONDS: ${MODEL_REFRESH_SECONDS:-60}
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    depends_on:
+      postgres: {condition: service_healthy}
+      mlflow: {condition: service_healthy}
+      bootstrap: {condition: service_completed_successfully}
+    healthcheck:
+      <<: *health
+      # Healthy only once a model is served (status "ready").
+      test: [CMD, python, -c, "import json, urllib.request as u; assert json.load(u.urlopen('http://localhost:8000/health', timeout=3))['status'] == 'ready'"]
+
+  frontend:
+    build:
+      context: frontend
+    image: ${COMPOSE_PROJECT_NAME:-jerisk}-frontend:local
+    environment:
+      API_URL: http://api:8000
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-8080}:8080"
+    depends_on:
+      api: {condition: service_started}
+
+volumes:
+  postgres-data:
+  mlflow-artifacts:
+  prefect-data:
+  dib-cache:

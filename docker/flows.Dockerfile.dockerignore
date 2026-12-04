@@ -1,0 +1,12 @@
+**
+!pyproject.toml
+!README.md
+!src/
+!src/**
+!tests/
+!tests/fixtures/
+!tests/fixtures/README.md
+!tests/fixtures/make_fixture.py
+!tests/fixtures/ledger_sample.csv
+**/__pycache__/
+**/*.egg-info/
