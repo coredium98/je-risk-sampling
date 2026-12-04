@@ -205,16 +205,24 @@ def _cell(text: object) -> str:
 # backslash is shown as \\, newline, carriage return and tab as \n, \r and \t, and any other
 # control, format or line/paragraph separator character as \u{XXXX}.
 _VISIBLE_ESCAPES = {"\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
-_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Zs"})
 
 
 def visible_text(value: object) -> str:
-    """``value`` as text in which every character is visible and no two values look alike."""
+    """``value`` as text in which every character is visible and no two values look alike.
+
+    A plain space is kept only between two other characters: leading, trailing and repeated
+    spaces collapse when Markdown or HTML is rendered, so they are shown as \\u{0020}, like
+    every other space separator (no-break space, en space…).
+    """
+    text = str(value)
     out = []
-    for char in str(value):
+    for i, char in enumerate(text):
         if char in _VISIBLE_ESCAPES:
             out.append(_VISIBLE_ESCAPES[char])
-        elif unicodedata.category(char) in _HIDDEN_CATEGORIES:
+        elif char == " " and 0 < i < len(text) - 1 and text[i - 1] != " " and text[i + 1] != " ":
+            out.append(char)
+        elif char == " " or unicodedata.category(char) in _HIDDEN_CATEGORIES:
             out.append(f"\\u{{{ord(char):04X}}}")
         else:
             out.append(char)
@@ -461,6 +469,10 @@ def regenerate(paper_id: int, conn: sa.Engine | sa.Connection) -> WorkingPaper:
         ) from None
 
 
+def _canonical(value) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=True, allow_nan=False)
+
+
 def _checked_paper(row) -> WorkingPaper:
     """The paper of a stored row, after every check; malformed values raise from the parsing."""
     paper_id = row.id
@@ -510,7 +522,9 @@ def _checked_paper(row) -> WorkingPaper:
         for r in e.reasons
     ):
         raise SnapshotMismatch(f"working paper {paper_id}: malformed reasons")
-    if row.selected != [_selected_record(entry) for entry in selected]:
+    # Compared as canonical JSON, not Python values: True == 1 in Python, but a stored rank of
+    # `true` is not the rank the snapshot recorded.
+    if _canonical(row.selected) != _canonical([_selected_record(e) for e in selected]):
         raise SnapshotMismatch(f"working paper {paper_id}: the stored selection differs")
     return WorkingPaper(
         id=int(row.id),

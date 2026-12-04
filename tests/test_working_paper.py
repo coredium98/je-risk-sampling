@@ -815,6 +815,9 @@ def test_paper_states_the_population_and_the_trust_boundary(conn_small, holder):
         ("JE\rA\tB", "JE\\rA\\tB"),
         ("a\\b", "a\\\\b"),
         ("x\x00y\x7fz\x85", "x\\u{0000}y\\u{007F}z\\u{0085}"),
+        ("JE  A", "JE\\u{0020}\\u{0020}A"),  # Codex re-review of #19: repeated spaces
+        (" JE A ", "\\u{0020}JE A\\u{0020}"),
+        ("JE\u00a0A", "JE\\u{00A0}A"),  # no-break space looks like a space
     ],
 )
 def test_visible_text_is_unambiguous(raw, shown):
@@ -824,7 +827,17 @@ def test_visible_text_is_unambiguous(raw, shown):
 def test_frontend_shows_text_exactly_like_the_paper():
     from display import visible_text as frontend_visible
 
-    for raw in ("JE A", "JE\nA", "JE\rA\tB", "a\\b", "x\x00y\x7fz\x85\u2028", "é"):
+    for raw in (
+        "JE A",
+        "JE\nA",
+        "JE\rA\tB",
+        "a\\b",
+        "x\x00y\x7fz\x85\u2028",
+        "é",
+        "JE  A",
+        " a ",
+        "a\u00a0b",
+    ):
         assert frontend_visible(raw) == working_paper.visible_text(raw)
 
 
@@ -904,3 +917,13 @@ def test_503_bodies_carry_a_stable_code(client_no_model):
         r = client_no_model.post(path, json=payload)
         assert r.status_code == 503
         assert r.json() == {"code": "model_not_ready", "detail": "model not ready"}
+
+
+def test_boolean_rank_in_stored_selection_is_a_snapshot_mismatch(conn_flags, holder):
+    """Codex re-review of #19: a stored rank of JSON `true` must not pass as rank 1."""
+    p = build_sample(D1, D2, 4, conn_flags, holder)
+    stored = [dict(record) for record in p.to_dict()["selected"]]
+    stored[0]["rank"] = True
+    tamper(conn_flags, p.id, selected=stored)
+    with pytest.raises(SnapshotMismatch):
+        regenerate(p.id, conn_flags)
