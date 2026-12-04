@@ -33,7 +33,10 @@ P95_EXPR = (
     "histogram_quantile(0.95, sum by (le) "
     '(rate(api_request_latency_seconds_bucket{endpoint="/score"}[5m]))) or vector(0)'
 )
-API_UP_EXPR = 'up{job="api"}'
+# 1 when the API was up within the last day and its latest scrape failed, 0 otherwise (also 0
+# while the API has never been up, e.g. during the first start's training). Empty only when
+# Prometheus has no "up" series for the job at all.
+API_DOWN_EXPR = '(up{job="api"} == bool 0) * (max_over_time(up{job="api"}[1d]) == bool 1)'
 
 GRAFANA_IMAGE = "grafana/grafana:13.3.1"
 PROMETHEUS_IMAGE = "prom/prometheus:v3.16.0"
@@ -209,13 +212,13 @@ def test_api_down_rule(rules):
     assert rule["condition"] == "B"
     up, condition = queries["A"], queries["B"]
     assert up["datasourceUid"] == PROMETHEUS_UID
-    assert up["model"]["expr"] == API_UP_EXPR
+    assert up["model"]["expr"] == API_DOWN_EXPR
     assert up["model"]["instant"] is True
     # The job name is the API's scrape job in prometheus.yml.
     jobs = load_yaml(ROOT / "prometheus" / "prometheus.yml")["scrape_configs"]
     assert {"job_name": "api", "static_configs": [{"targets": ["api:8000"]}]} in jobs
     assert condition["model"]["type"] == "math"
-    assert condition["model"]["expression"] == "$A == 0"
+    assert condition["model"]["expression"] == "$A == 1"
     assert rule["for"] == "1m"
     # No "up" series at all (target missing) is not healthy either.
     assert rule["noDataState"] == "Alerting"
