@@ -7,7 +7,8 @@ proof of delivery. The line holds the receiver, status, title, one summary per a
 Endpoints:
 
 - ``POST /alerts``: a Grafana webhook notification (a JSON object). Answers
-  ``{"received": <number of alerts>}``; a body that is not a JSON object answers 400.
+  ``{"received": <number of alerts>}``; a body that is not a JSON object answers 400, a body
+  over 1 MiB answers 413 (both logged as ``rejected``, the body cut to its first 1000 characters).
 - ``GET /health``: ``{"status": "ok"}``.
 
 Run with ``gunicorn app:app`` (see ``Dockerfile``).
@@ -18,8 +19,11 @@ import logging
 import sys
 
 from flask import Flask, request
+from werkzeug.exceptions import RequestEntityTooLarge
 
 LOGGER_NAME = "alert_sink"
+MAX_BODY_BYTES = 1024 * 1024
+LOGGED_BODY_CHARS = 1000
 
 
 def _stdout_logger() -> logging.Logger:
@@ -47,7 +51,25 @@ def _alert_summary(alert) -> dict:
 
 def create_app() -> Flask:
     app = Flask(__name__)
+    # Flask answers 413 for a larger body (RequestEntityTooLarge, handled below).
+    app.config["MAX_CONTENT_LENGTH"] = MAX_BODY_BYTES
     logger = _stdout_logger()
+
+    @app.errorhandler(RequestEntityTooLarge)
+    def too_large(_error):
+        # The body is not read in full; only its first characters are logged.
+        head = request.environ["wsgi.input"].read(LOGGED_BODY_CHARS)
+        logger.warning(
+            json.dumps(
+                {
+                    "event": "rejected",
+                    "reason": "body larger than 1 MiB",
+                    "content_length": request.content_length,
+                    "body": head.decode("utf-8", errors="replace")[:LOGGED_BODY_CHARS],
+                }
+            )
+        )
+        return {"error": "body larger than 1 MiB"}, 413
 
     @app.post("/alerts")
     def alerts():
@@ -58,7 +80,7 @@ def create_app() -> Flask:
                     {
                         "event": "rejected",
                         "reason": "body is not a JSON object",
-                        "body": request.get_data(as_text=True)[:1000],
+                        "body": request.get_data(as_text=True)[:LOGGED_BODY_CHARS],
                     }
                 )
             )

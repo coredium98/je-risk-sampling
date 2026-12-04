@@ -29,9 +29,12 @@ ALERT_SINK_URL = "http://alert-sink:8080/alerts"
 SCORE_5XX = 'sum(rate(api_requests_total{endpoint="/score",status=~"5.."}[5m]))'
 SCORE_ALL = 'sum(rate(api_requests_total{endpoint="/score"}[5m]))'
 ERROR_RATE_EXPR = f"({SCORE_5XX} or vector(0)) / (({SCORE_ALL} > 0) or vector(1))"
+# histogram_quantile answers NaN (not an empty result) once /score has been idle for 5 minutes
+# after serving traffic; ">= 0" drops that NaN sample so "or vector(0)" applies. Without it,
+# Grafana evaluates "$A > 0.05 || $B > 1" to NaN and the rule goes to Alerting.
 P95_EXPR = (
-    "histogram_quantile(0.95, sum by (le) "
-    '(rate(api_request_latency_seconds_bucket{endpoint="/score"}[5m]))) or vector(0)'
+    "(histogram_quantile(0.95, sum by (le) "
+    '(rate(api_request_latency_seconds_bucket{endpoint="/score"}[5m]))) >= 0) or vector(0)'
 )
 # 1 when the API was up within the last day and its latest scrape failed, 0 otherwise (also 0
 # while the API has never been up, e.g. during the first start's training). Empty only when
@@ -173,6 +176,8 @@ def test_dashboard_error_rate_is_split_by_endpoint(dashboard):
     assert 'api_requests_total{status=~"5.."}[5m]' in target["expr"]
     assert "sum by (endpoint)" in target["expr"]
     assert target["legendFormat"] == "{{endpoint}}"
+    # An idle endpoint has no series rather than 0/0 = NaN.
+    assert target["expr"].endswith("/ (sum by (endpoint) (rate(api_requests_total[5m])) > 0)")
 
 
 def test_dashboard_panel_ids_are_unique(dashboard):
@@ -195,6 +200,9 @@ def test_api_degraded_rule(rules, exposed_samples):
         assert query["model"]["expr"] == expr
         assert query["model"]["instant"] is True
         assert api_metric_names(expr) <= exposed_samples
+    # No query can answer NaN: a NaN operand makes the math condition NaN, which alerts.
+    assert ") >= 0) or vector(0)" in p95["model"]["expr"]
+    assert "> 0) or vector(1)" in error_rate["model"]["expr"]
     # Error rate above 5% over 5 min, or p95 latency above 1 s.
     assert condition["datasourceUid"] == "__expr__"
     assert condition["model"]["type"] == "math"
@@ -385,6 +393,8 @@ def test_read_only_script_grants_select_only():
         'GRANT SELECT ON ALL TABLES IN SCHEMA public TO :"ro_user"',
         'ALTER DEFAULT PRIVILEGES FOR ROLE :"owner" IN SCHEMA public GRANT SELECT ON TABLES TO :"ro_user"',
         "REVOKE CONNECT ON DATABASE mlflow FROM PUBLIC",
+        # No temporary tables for the read-only role (PUBLIC has TEMPORARY by default).
+        'REVOKE TEMPORARY ON DATABASE :"db" FROM PUBLIC',
     ]:
         assert statement in sql, statement
     for forbidden in ("INSERT", "UPDATE", "DELETE", "ALL PRIVILEGES", "CREATE ON"):

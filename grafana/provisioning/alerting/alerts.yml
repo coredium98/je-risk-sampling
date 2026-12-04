@@ -16,7 +16,8 @@ groups:
         title: API degraded
         condition: C
         data:
-          # A: share of /score responses with status 5xx over the last 5 minutes (0 when idle).
+          # A: share of /score responses with status 5xx over the last 5 minutes. 0 when idle:
+          # a zero request rate is filtered out by "> 0" and replaced by 1 in the denominator.
           # /score only: health probes and Prometheus scrapes would dilute the rate.
           - refId: A
             relativeTimeRange:
@@ -35,7 +36,10 @@ groups:
               range: false
               intervalMs: 1000
               maxDataPoints: 43200
-          # B: p95 /score latency in seconds over the last 5 minutes (0 when idle).
+          # B: p95 /score latency in seconds over the last 5 minutes. histogram_quantile answers
+          # NaN once /score has been idle for 5 minutes after serving traffic (and nothing
+          # before the first request); ">= 0" drops the NaN sample so "or vector(0)" yields 0.
+          # A NaN B would make C NaN, which Grafana treats as alerting.
           - refId: B
             relativeTimeRange:
               from: 600
@@ -47,8 +51,8 @@ groups:
                 type: prometheus
                 uid: prometheus
               expr: >-
-                histogram_quantile(0.95, sum by (le)
-                (rate(api_request_latency_seconds_bucket{endpoint="/score"}[5m]))) or vector(0)
+                (histogram_quantile(0.95, sum by (le)
+                (rate(api_request_latency_seconds_bucket{endpoint="/score"}[5m]))) >= 0) or vector(0)
               instant: true
               range: false
               intervalMs: 1000

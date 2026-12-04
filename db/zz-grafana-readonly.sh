@@ -7,7 +7,8 @@
 # ("initg..." < "inits..."). "zz-" sorts last under both locale and byte order.
 # Credentials: GRAFANA_PG_USER / GRAFANA_PG_PASSWORD (dev defaults in docker-compose.yml).
 # The role can read every table of the jerisk database, including tables the owner creates
-# later (default privileges), and cannot write, create objects or connect to mlflow.
+# later (default privileges), and cannot write, create objects (temporary tables included)
+# or connect to mlflow.
 set -euo pipefail
 
 psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" \
@@ -24,4 +25,6 @@ ALTER DEFAULT PRIVILEGES FOR ROLE :"owner" IN SCHEMA public
     GRANT SELECT ON TABLES TO :"ro_user";
 -- MLflow's database: only its owner (the superuser) connects to it.
 REVOKE CONNECT ON DATABASE mlflow FROM PUBLIC;
+-- No temporary tables in jerisk for non-owner roles (PUBLIC has TEMPORARY by default).
+REVOKE TEMPORARY ON DATABASE :"db" FROM PUBLIC;
 EOSQL

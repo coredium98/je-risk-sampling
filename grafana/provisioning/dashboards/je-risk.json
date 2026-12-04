@@ -213,7 +213,7 @@
             "type": "prometheus",
             "uid": "prometheus"
           },
-          "expr": "(sum by (endpoint) (rate(api_requests_total{status=~\"5..\"}[5m])) or sum by (endpoint) (rate(api_requests_total[5m])) * 0) / sum by (endpoint) (rate(api_requests_total[5m]))",
+          "expr": "(sum by (endpoint) (rate(api_requests_total{status=~\"5..\"}[5m])) or sum by (endpoint) (rate(api_requests_total[5m])) * 0) / (sum by (endpoint) (rate(api_requests_total[5m])) > 0)",
           "legendFormat": "{{endpoint}}",
           "range": true,
           "editorMode": "code"

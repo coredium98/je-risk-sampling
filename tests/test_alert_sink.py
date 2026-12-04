@@ -118,3 +118,39 @@ def test_json_is_read_whatever_the_content_type(client, caplog):
         r = client.post("/alerts", data=json.dumps(FIRING), content_type="text/plain")
     assert r.status_code == 200
     assert [n["status"] for n in notification_records(caplog)] == ["firing"]
+
+
+MAX_BODY = 1024 * 1024
+
+
+def rejected_records(caplog):
+    return [
+        json.loads(record.getMessage())
+        for record in caplog.records
+        if record.name == "alert_sink" and record.levelno == logging.WARNING
+    ]
+
+
+def test_body_over_1_mib_is_rejected_with_a_truncated_log_line(client, caplog):
+    body = b'{"pad": "' + b"x" * MAX_BODY + b'"}'
+    with caplog.at_level(logging.INFO, logger="alert_sink"):
+        r = client.post("/alerts", data=body, content_type="application/json")
+    assert r.status_code == 413
+    assert r.get_json() == {"error": "body larger than 1 MiB"}
+    [rejected] = rejected_records(caplog)
+    assert rejected["event"] == "rejected"
+    assert rejected["content_length"] == len(body)
+    assert len(rejected["body"]) <= 1000
+    assert rejected["body"].startswith('{"pad": "xxx')
+    assert notification_records(caplog) == []
+
+
+def test_body_of_exactly_1_mib_is_accepted(client, caplog):
+    head = b'{"status": "firing", "pad": "'
+    body = head + b"x" * (MAX_BODY - len(head) - 2) + b'"}'
+    assert len(body) == MAX_BODY
+    with caplog.at_level(logging.INFO, logger="alert_sink"):
+        r = client.post("/alerts", data=body, content_type="application/json")
+    assert r.status_code == 200
+    [logged] = notification_records(caplog)
+    assert logged["status"] == "firing"
