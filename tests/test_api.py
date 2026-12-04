@@ -818,3 +818,98 @@ def test_account_strings_are_ascii_digits_only(client, value):
     assert [(e["code"], e["field"]) for e in r.json()["errors"]] == [
         ("field_invalid", "lines.0.gl_account")
     ]
+
+
+def test_feedback_history_and_latest_decision_rate(client, database_url):
+    query = sa.text((Path(__file__).resolve().parents[1] / "db/disagreement_rate.sql").read_text())
+    engine = sa.create_engine(database_url)
+    with engine.connect() as conn:
+        assert conn.scalar(query) is None
+    for posting_id in ("A", "B"):
+        assert client.post("/score", json=with_fields(VALID, posting_id=posting_id)).is_success
+    for posting_id, decision, expected in [
+        ("A", "overrule", 1),
+        ("B", "overrule", 1),
+        ("A", "accept", 0.5),
+    ]:
+        body = {"posting_id": posting_id, "decision": decision, "reason": "Checked invoice"}
+        assert client.post("/feedback", json=body).status_code == 201
+        with engine.connect() as conn:
+            assert conn.scalar(query) == expected
+    with engine.connect() as conn:
+        assert conn.execute(
+            sa.text("SELECT decision, reason FROM overrules ORDER BY id")
+        ).all() == [
+            ("overrule", "Checked invoice"),
+            ("overrule", "Checked invoice"),
+            ("accept", "Checked invoice"),
+        ]
+    engine.dispose()
+    metrics = client.get("/metrics").text
+    assert 'api_feedback_total{decision="overrule"} 2.0' in metrics
+    assert 'api_feedback_total{decision="accept"} 1.0' in metrics
+
+
+def test_unknown_feedback_id_and_openapi(client_no_model):
+    r = client_no_model.post(
+        "/feedback", json={"posting_id": "absent", "decision": "accept", "reason": "Checked"}
+    )
+    assert r.status_code == 404
+    import api_contract
+
+    assert (
+        r.json()["errors"][0]["code"]
+        == api_contract.POSTING_ID_UNKNOWN_CODE
+        == "posting_id_unknown"
+    )
+    assert api_contract.POSTING_ID_UNKNOWN_CODE not in ERROR_CODES
+    assert r.json()["errors"][0]["field"] == "posting_id"
+    assert 'api_feedback_total{decision="accept"} 0.0' in client_no_model.get("/metrics").text
+    spec = client_no_model.get("/openapi.json").json()["paths"]["/feedback"]["post"]
+    assert set(spec["requestBody"]["content"]["application/json"]["schema"]["required"]) == {
+        "posting_id",
+        "decision",
+        "reason",
+    }
+    assert {"201", "404", "422"} <= spec["responses"].keys()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("decision", "approve"),
+        ("reason", " \t"),
+        ("reason", "a" * 1001),
+        ("reason", None),
+        ("reason", "\x1b[2J\u202e"),
+        ("reason", "memo\u202e"),
+        ("reason", "\u200b"),
+        ("reason", " \ufe0f"),
+        ("reason", "a\x00b"),
+        ("posting_id", 123),
+        ("posting_id", " "),
+    ],
+)
+def test_invalid_feedback(client_no_model, field, value):
+    body = {"posting_id": "A", "decision": "accept", "reason": "Checked", field: value}
+    r = client_no_model.post("/feedback", json=body)
+    assert r.status_code == 422
+    e = r.json()["errors"][0]
+    assert (e["code"], e["field"]) == ("field_invalid", field)
+    assert e["message"] and e["code"] in ERROR_CODES
+
+
+@pytest.mark.parametrize(
+    ("path", "raw"),
+    [
+        ("/score", b'{"lines":[{"amount":1,"amount":2}]}'),
+        ("/sample", b'{"k":1,"k":2}'),
+        ("/feedback", b'{"decision":"accept","decision":"overrule"}'),
+    ],
+)
+def test_duplicate_keys_rejected(client, path, raw):
+    response = client.post(path, content=raw)
+    assert response.status_code == 422
+    assert [(e["code"], e["field"]) for e in response.json()["errors"]] == [
+        ("field_invalid", "body")
+    ]
