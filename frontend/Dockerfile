@@ -2,7 +2,7 @@ FROM python:3.11-slim
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY app.py api_contract.py ./
+COPY app.py api_contract.py display.py ./
 COPY templates ./templates
 RUN useradd --system --no-create-home app
 USER app

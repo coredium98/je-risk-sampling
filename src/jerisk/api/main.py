@@ -5,7 +5,19 @@ Endpoints:
 - ``POST /score``: validates one entry (``schemas.JournalEntryIn``, then the Task 1b serving
   rules), scores it, stores the raw entry and the prediction, and answers
   ``{"posting_id", "score", "band", "model_version"}``. Validation failures answer 422 with the
-  contract body ``{"errors": [{"code", "field", "message"}]}``; no served model answers 503.
+  contract body ``{"errors": [{"code", "field", "message"}]}``; no served model answers 503
+  ``{"code": "model_not_ready", "detail": "model not ready"}``.
+- ``POST /sample``: Build-a-sample mode (``jerisk.sampling.working_paper``). The body
+  ``{"period_start", "period_end", "k"}`` (``schemas.SampleIn``) is validated like ``/score``'s
+  (422 contract); the period's stored entries are re-scored under the current version, the K
+  riskiest are selected with their reasons, and the stored working paper is answered. No entry
+  in the period answers 422 ``period_empty`` and stores nothing; no served model answers 503
+  ``{"code": "model_not_ready", "detail"}``, a model without reference statistics 503
+  ``{"code": "sampling_unavailable", "detail"}``.
+- ``GET /sample/{id}``: the stored paper, regenerated from its snapshot (no model needed). A
+  paper that fails its integrity check answers 500 ``{"code": "paper_integrity_failed",
+  "detail"}`` and is logged.
+- ``GET /sample/{id}.md``: the same paper as a Markdown download.
 - ``GET /health``: ``{"status": "ready" | "not_ready", "model_version"}``.
 - ``GET /metrics``: Prometheus metrics ``api_requests_total{endpoint,status}``,
   ``api_request_latency_seconds{endpoint}``, ``api_errors_total`` (responses with status 500 or
@@ -23,14 +35,14 @@ environment: ``JERISK_DATABASE_URL`` (required), ``MODEL_REFRESH_SECONDS`` (defa
 usual ``MLFLOW_TRACKING_URI``.
 """
 
+import logging
 import os
 import time
 import uuid
 from contextlib import asynccontextmanager
 
-import pandas as pd
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from prometheus_client import (
     CONTENT_TYPE_LATEST,
     CollectorRegistry,
@@ -46,15 +58,32 @@ from jerisk.api.schemas import (
     EntryRejected,
     HealthOut,
     JournalEntryIn,
+    SampleIn,
     ScoreOut,
     band_for,
     error,
     ledger_error,
     parse_entry,
+    parse_sample,
 )
-from jerisk.data.schema import TRAINING_COLUMNS, DataValidationError, validate_ledger
+from jerisk.data.schema import DataValidationError, validate_ledger
+from jerisk.sampling import working_paper
 
 DEFAULT_REFRESH_SECONDS = 60
+
+logger = logging.getLogger(__name__)
+
+# A stored working paper that fails its integrity check (``working_paper.SnapshotMismatch``):
+# answered 500, not 409, because the client can do nothing to resolve it; the stored record no
+# longer agrees with its own hash and must be investigated. The code is what clients key on.
+PAPER_INTEGRITY_CODE = "paper_integrity_failed"
+
+# 503 bodies carry a stable code next to their detail: no served model yet (``model_not_ready``,
+# /score and /sample), or a served model without reference statistics (``sampling_unavailable``,
+# /sample only: a model is served, so it is not a warm-up).
+NOT_READY = {"code": "model_not_ready", "detail": "model not ready"}
+SAMPLING_UNAVAILABLE = {"code": "sampling_unavailable", "detail": "model not ready for sampling"}
+PAPER_INTEGRITY_DETAIL = "working paper integrity check failed"
 
 
 # The error envelope of ``/score`` (422 contract and 409 conflict), declared for the API docs.
@@ -126,17 +155,21 @@ def entry_record(entry: JournalEntryIn, posting_id: str) -> tuple[dict, list[dic
     return header, lines
 
 
-def ledger_lines(header: dict, lines: list[dict]) -> pd.DataFrame:
-    """One row per line with exactly ``TRAINING_COLUMNS``, typed as the ledger loader types them."""
-    df = pd.DataFrame([{**header, **line} for line in lines])
-    for column in ("posting_date", "document_date", "entered_date"):
-        df[column] = pd.to_datetime(df[column], format="ISO8601")
-    return df[list(TRAINING_COLUMNS)]
-
-
 def _route_path(request: Request) -> str:
     route = request.scope.get("route")
     return getattr(route, "path", "other")
+
+
+def _configure_logging() -> None:
+    """Send the ``jerisk`` loggers to stderr at INFO, so container logs show model swaps,
+    refusals and integrity failures; left alone when the host already configured logging."""
+    package = logging.getLogger("jerisk")
+    if package.handlers or logging.getLogger().handlers:
+        return
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    package.addHandler(handler)
+    package.setLevel(logging.INFO)
 
 
 def create_app(
@@ -144,6 +177,7 @@ def create_app(
     refresh_seconds: int | None = None,
     holder: ModelHolder | None = None,
 ) -> FastAPI:
+    _configure_logging()
     database_url = database_url or os.environ.get("JERISK_DATABASE_URL")
     if not database_url:
         raise RuntimeError("JERISK_DATABASE_URL is not set")
@@ -199,7 +233,7 @@ def create_app(
     def score_entry(entry: JournalEntryIn) -> ScoreOut | None:
         posting_id = entry.posting_id or f"api-{uuid.uuid4()}"
         header, lines = entry_record(entry, posting_id)
-        frame = ledger_lines(header, lines)
+        frame = db.ledger_lines(header, lines)
         try:
             validate_ledger(frame, mode="serving")
         except DataValidationError as exc:
@@ -246,8 +280,78 @@ def create_app(
     async def score(request: Request):
         result = await run_in_threadpool(parse_and_score, await request.body())
         if result is None:
-            return JSONResponse(status_code=503, content={"detail": "model not ready"})
+            return JSONResponse(status_code=503, content=NOT_READY)
         return result
+
+    def sample_paper(raw: bytes) -> tuple[int, dict]:
+        """``(status, body)``: 200 and the paper, or 503 when no served model can build one."""
+        request = parse_sample(raw)
+        try:
+            paper = working_paper.build_sample(
+                request.period_start, request.period_end, request.k, engine, holder
+            )
+        except working_paper.ModelNotReadyForSampling:
+            return 503, SAMPLING_UNAVAILABLE
+        except working_paper.ModelNotReady:
+            return 503, NOT_READY
+        except working_paper.EmptyPopulation as exc:
+            raise EntryRejected([error("period_empty", "period", str(exc))]) from None
+        return 200, paper.to_dict()
+
+    # Raw body, like /score: dates and K are checked literally (no float or Unix-time parsing).
+    @app.post(
+        "/sample",
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {"application/json": {"schema": _inline_schema(SampleIn)}},
+            }
+        },
+        responses={
+            422: {"description": "Invalid request or empty period", "content": _ERRORS_CONTENT},
+            503: {"description": "Model not ready, or not ready for sampling"},
+        },
+    )
+    async def sample(request: Request):
+        status, result = await run_in_threadpool(sample_paper, await request.body())
+        if status != 200:
+            return JSONResponse(status_code=status, content=result)
+        return result
+
+    @app.exception_handler(working_paper.SnapshotMismatch)
+    async def on_snapshot_mismatch(request: Request, exc: working_paper.SnapshotMismatch):
+        logger.error("working paper integrity check failed: %s", exc)
+        return JSONResponse(
+            status_code=500,
+            content={"code": PAPER_INTEGRITY_CODE, "detail": PAPER_INTEGRITY_DETAIL},
+        )
+
+    def stored_paper(paper_id: str) -> working_paper.WorkingPaper | None:
+        if not paper_id.isascii() or not paper_id.isdigit():
+            return None
+        try:
+            return working_paper.regenerate(int(paper_id), engine)
+        except working_paper.PaperNotFound:
+            return None
+
+    # Declared before /sample/{paper_id}, which would otherwise also match "1.md".
+    @app.get("/sample/{paper_id}.md", response_class=PlainTextResponse)
+    async def sample_markdown(paper_id: str):
+        paper = await run_in_threadpool(stored_paper, paper_id)
+        if paper is None:
+            return JSONResponse(status_code=404, content={"detail": "working paper not found"})
+        return PlainTextResponse(
+            paper.to_markdown(),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="working-paper-{paper.id}.md"'},
+        )
+
+    @app.get("/sample/{paper_id}")
+    async def sample_json(paper_id: str):
+        paper = await run_in_threadpool(stored_paper, paper_id)
+        if paper is None:
+            return JSONResponse(status_code=404, content={"detail": "working paper not found"})
+        return paper.to_dict()
 
     @app.get("/health", response_model=HealthOut)
     async def health():
