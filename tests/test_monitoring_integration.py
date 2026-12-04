@@ -90,6 +90,14 @@ def test_windows_prepared_on_postgres_get_their_evidently_rows(engine):
     assert len(got) == 6
 
     th = tables.monitoring_thresholds
+    with engine.connect() as conn:
+        digit = conn.execute(
+            sa.select(th.c.value, th.c.status, th.c.alerts).where(
+                th.c.model_version == version, th.c.metric == "digit_mad"
+            )
+        ).one()
+    assert digit.status == "ok" and digit.alerts is False
+    assert digit.value == pytest.approx(bundle.mad_threshold)
     threshold = None
     while time.monotonic() < deadline and threshold is None:
         with engine.connect() as conn:

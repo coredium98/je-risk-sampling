@@ -140,6 +140,7 @@ monitoring_thresholds = sa.Table(
     sa.Column("metric", sa.Text, primary_key=True),
     sa.Column("value", sa.Float),
     sa.Column("status", sa.Text, nullable=False),
+    sa.Column("alerts", sa.Boolean, nullable=False),
     sa.Column("q", sa.Float, nullable=False),
     sa.Column("n_windows", sa.Integer, nullable=False),
     sa.Column("window_size", sa.Integer, nullable=False),
@@ -486,6 +487,7 @@ def threshold_pass(engine, calibration, references: dict) -> None:
     row = {
         "model_version": calibration.model_version,
         "metric": "drift_share",
+        "alerts": True,  # drift-share study of 2026-12-04: alert strictly above the value
         "q": calibration.q,
         "n_windows": calibration.n_windows,
         "window_size": calibration.window_size,

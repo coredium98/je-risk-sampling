@@ -100,13 +100,17 @@ CREATE TABLE monitoring_calibration_windows (
     PRIMARY KEY (model_version, window_index)
 );
 
--- Written once per version by the monitoring container: the q-quantile of the calibration
--- windows' drift shares (null when the calibration is unavailable).
+-- Per version and metric, written once: drift_share by the monitoring container (q-quantile of
+-- the calibration windows' drift shares), digit_mad by the flows container (the MAD
+-- calibration). value is null when the calibration is unavailable.
 CREATE TABLE monitoring_thresholds (
     model_version text NOT NULL REFERENCES monitoring_calibrations,
     metric text NOT NULL,
     value double precision,
     status text NOT NULL CHECK (status IN ('ok', 'unavailable')),
+    -- Whether a window above this threshold raises an alert (false for digit_mad: see the
+    -- first-digit study of 2026-12-04; details.reason holds the literal decision code).
+    alerts boolean NOT NULL,
     q double precision NOT NULL,
     n_windows integer NOT NULL,
     window_size integer NOT NULL,

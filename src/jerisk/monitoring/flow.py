@@ -5,8 +5,11 @@
 1. lists the closed windows after the last data pass (``tumbling_windows``) and, for each one,
    picks the version that scored most of its entries (ties: the latest version), loads that
    version's model and reference bundle, and writes in one transaction: the version's reference
-   table (once per version), the data pass, the window's entries with their score and their
-   features as that model sees them, and the ``data`` metrics (``n_entries``, ``digit_mad``);
+   table and calibration windows (once per version), its first-digit threshold row
+   (``monitoring_thresholds``, metric ``digit_mad``, ``alerts`` false; once per version), the
+   data pass, the window's entries with their score and their features as that model sees
+   them, and the ``data`` metrics (``n_entries``, ``digit_mad`` judged against that stored
+   threshold, not the bundle's ``mad_threshold``, which stays the registry's record);
 2. for each data pass whose labels are mature and that has no performance pass yet, joins the
    entries of that data pass with the labels released by then and writes, in one transaction,
    the performance pass, the released labels and the ``performance`` metrics
@@ -53,6 +56,7 @@ from jerisk.features.digits import (
     CALIBRATION_Q,
     CALIBRATION_SEED,
     CALIBRATION_WINDOW,
+    calibrate_mad_threshold,
     calibration_windows,
     clean_entry_amounts,
 )
@@ -89,6 +93,13 @@ logger = logging.getLogger(__name__)
 
 DATA, PERFORMANCE = "data", "performance"
 UNAVAILABLE = "unavailable"
+
+# First-digit threshold (study 2026-12-04, full DIB data, 2024 replay in 600-entry windows): no
+# candidate kept false alarms on clean evaluation windows at or below 5%; the best, the MAD
+# calibration of Task 4b, false-alarmed on 12.7%. The digit test is therefore shown with its
+# threshold but does not alert. The decision is stored literally on the threshold row.
+DIGIT_ALERTS = False
+DIGIT_DECISION = "false_alarm_rate_above_bound"
 
 
 @dataclass
@@ -354,14 +365,59 @@ def _unavailable_data_pass(engine, window, version, n, details, reason, now) -> 
     return True
 
 
-def _digit_metric(window: Window, metrics, bundle, details: dict) -> dict:
+@dataclass(frozen=True)
+class DigitThreshold:
+    """A version's first-digit MAD threshold as monitoring uses it, or why there is none."""
+
+    value: float | None
+    reason: str | None  # literal code when unavailable
+
+
+def prepare_digit_threshold(bundle: ReferenceBundle, holdout_lines: pd.DataFrame) -> DigitThreshold:
+    """``calibrate_mad_threshold`` on the label-0 entries of the holdout's calibration half, as
+    Task 4b's bundle does (same population, 200 windows of 300, q 0.99, seed 0)."""
+    amounts = clean_entry_amounts(calibration_half(holdout_lines))
+    return DigitThreshold(calibrate_mad_threshold(amounts, bundle.digit_profile), None)
+
+
+def _digit_threshold_row(conn, version: str):
+    th = t.monitoring_thresholds
+    return conn.execute(
+        sa.select(th.c.value, th.c.status).where(
+            th.c.model_version == version, th.c.metric == "digit_mad"
+        )
+    ).first()
+
+
+def _insert_digit_threshold(conn, version: str, threshold: DigitThreshold, now) -> None:
+    reason = DIGIT_DECISION if threshold.reason is None else threshold.reason
+    conn.execute(
+        t.insert_ignoring_conflicts(conn, t.monitoring_thresholds),
+        {
+            "model_version": version,
+            "metric": "digit_mad",
+            "value": threshold.value,
+            "status": "ok" if threshold.reason is None else UNAVAILABLE,
+            "alerts": DIGIT_ALERTS,
+            "q": CALIBRATION_Q,
+            "n_windows": CALIBRATION_N_WINDOWS,
+            "window_size": CALIBRATION_WINDOW,
+            "seed": CALIBRATION_SEED,
+            "details": {"reason": reason, "source": "calibrate_mad_threshold"},
+            "created_at": now,
+        },
+    )
+
+
+def _digit_metric(window: Window, metrics, threshold: float | None, details: dict) -> dict:
     digit = metrics.digit
+    details = {**details, "alerts": DIGIT_ALERTS}
     if digit is None:
         reason = {"reason": metrics.digit_reason}
         return _metric(window, DATA, "digit_mad", None, UNAVAILABLE, {**details, **reason})
-    threshold = {} if bundle is None else {"mad_threshold": bundle.mad_threshold}
+    used = {} if threshold is None else {"mad_threshold": threshold}
     return _metric(
-        window, DATA, "digit_mad", digit.mad, digit.status, {**details, "n": digit.n, **threshold}
+        window, DATA, "digit_mad", digit.mad, digit.status, {**details, "n": digit.n, **used}
     )
 
 
@@ -384,14 +440,16 @@ def data_pass(
         data = load_window(conn, window, now)
         version = scoring_version(data.entries["model_version"])
         reference_exists = _reference_exists(conn, version)
+        stored_digit = _digit_threshold_row(conn, version)
     n = len(data.entries)
     versions = {str(k): int(v) for k, v in data.entries["model_version"].value_counts().items()}
     details = {"model_version": version, "versions": versions}
     scores = data.entries.set_index("posting_id")["score"]
 
+    digit_threshold = None  # prepared in this pass when the version has no stored row yet
     if n < MIN_ENTRIES:
-        metrics = compute_data_metrics(data, None)
-        bundle, features, calibration = None, None, None
+        metrics = compute_data_metrics(data, None, None)
+        bundle, features, calibration, mad_threshold = None, None, None, None
     else:
         try:
             bundle, model = load_bundle(version), load_model(version)
@@ -404,18 +462,37 @@ def data_pass(
         except Unavailable as exc:
             logger.warning("window %s unavailable: %s", window.end, exc.code)
             return _unavailable_data_pass(engine, window, version, n, details, exc.code, now)
-        metrics = compute_data_metrics(data, bundle)
         calibration = None
-        if not reference_exists:
+        if not reference_exists or stored_digit is None:
+            holdout_reason = None
             try:
-                calibration = prepare_calibration(model, load_holdout(version))
+                holdout = load_holdout(version)
             except Unavailable as exc:
-                calibration = Calibration(None, [], exc.code)
+                holdout, holdout_reason = None, exc.code
+            if not reference_exists:
+                calibration = (
+                    Calibration(None, [], holdout_reason)
+                    if holdout is None
+                    else prepare_calibration(model, holdout)
+                )
+            if stored_digit is None:
+                digit_threshold = (
+                    DigitThreshold(None, holdout_reason)
+                    if holdout is None
+                    else prepare_digit_threshold(bundle, holdout)
+                )
+        if digit_threshold is not None:
+            mad_threshold = digit_threshold.value
+        else:
+            mad_threshold = stored_digit.value if stored_digit.status == "ok" else None
+        metrics = compute_data_metrics(data, bundle, mad_threshold)
 
     with engine.begin() as conn:
         reference_written = bundle is not None and _insert_reference(conn, version, bundle, now)
         if reference_written and calibration is not None:
             _insert_calibration(conn, version, calibration, now)
+        if digit_threshold is not None:
+            _insert_digit_threshold(conn, version, digit_threshold, now)
         if not _insert_pass(
             conn, window, DATA, version, metrics.drift_status, metrics.n_entries, now
         ):
@@ -444,7 +521,7 @@ def data_pass(
                 _metric(
                     window, DATA, "n_entries", metrics.n_entries, metrics.drift_status, details
                 ),
-                _digit_metric(window, metrics, bundle, details),
+                _digit_metric(window, metrics, mad_threshold, details),
             ],
         )
     return True

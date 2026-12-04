@@ -203,8 +203,21 @@ On the full 2024 replay cut into 600-entry windows, this threshold was measured 
 windows from late April to December. No clean window was above it, and every window with the
 simulator's 30% injection was above it. Clean windows often sit exactly at 0.0909, so the
 comparison must stay strict. With 300-entry windows (a slower simulator), 8.6% of clean
-windows were above the threshold. On the same clean 600-entry windows, the first-digit test
-failed 12.7% of the time.
+windows were above the threshold.
+
+The first-digit test is shown on the dashboard but does not raise alerts. For each model
+version the `flows` container stores its threshold in `monitoring_thresholds` (metric
+`digit_mad`, `alerts = false`), with the same calibration as the model's registry record:
+200 random windows of 300 label-0 entries from the 2023 holdout's calibration half, 0.99
+quantile. The record in the registry bundle is left as it is. Each window's digit status
+(pass or fail) is compared against the stored row.
+
+The digit test cannot alert because the first-digit profile of the 2024 amounts differs from
+2023: over all of 2024 the deviation from the training profile is 0.0126, against 0.0030 for
+the 2023 holdout. On the 2024 replay, every calibration tried (random or consecutive 2023
+windows, longer windows, the first quarter of 2024) failed more than 5% of clean 600-entry
+windows. The best one, the current calibration, failed 12.7%, while every window with 30%
+injected traffic failed.
 While a version's threshold is pending, windows still get their drift share, judged once the threshold exists.
 
 Follow it with `docker compose logs -f monitoring`.

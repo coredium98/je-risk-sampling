@@ -346,6 +346,7 @@ def test_threshold_is_the_quantile_of_200_normal_windows(calibrated, calibration
     (row,) = thresholds(engine)
     assert len(calibration_windows) == 200 and {len(w) for w in calibration_windows} == {300}
     assert (row["model_version"], row["metric"], row["status"]) == ("1", "drift_share", "ok")
+    assert row["alerts"] is True  # the drift share alerts strictly above its threshold
     assert (row["q"], row["n_windows"], row["window_size"], row["seed"]) == (0.99, 200, 300, 0)
     shares = row["details"]["shares"]
     assert len(shares) == 200
