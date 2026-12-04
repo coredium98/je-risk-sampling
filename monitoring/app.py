@@ -48,6 +48,7 @@ https://docs.evidentlyai.com/metrics/all_metrics.
 """
 
 import logging
+import math
 import os
 import time
 from datetime import UTC, datetime
@@ -279,22 +280,42 @@ class InputUnavailable(Exception):
         self.code = code
 
 
-def _features(rows, columns: list[str], empty_code: str, index=None) -> pd.DataFrame:
-    """Feature rows as a numeric frame of ``columns``, validated."""
+def _is_feature_value(value, indicator: bool) -> bool:
+    """True for a finite JSON number a float can hold. A boolean is accepted only as a 0/1
+    indicator (a categorical column), never as an amount or another magnitude."""
+    if isinstance(value, bool):
+        return indicator
+    if isinstance(value, int):
+        try:
+            return math.isfinite(float(value))
+        except OverflowError:  # a JSON integer beyond float range
+            return False
+    return isinstance(value, float) and math.isfinite(value)
+
+
+def _features(
+    rows, numerical: list[str], categorical: list[str], empty_code: str, index=None
+) -> pd.DataFrame:
+    """Feature rows as a numeric frame of ``numerical + categorical``, validated value by value
+    before pandas sees them, so that no stored value can be coerced (a boolean amount), overflow
+    (an integer beyond float range) or raise: every invalid input is the permanent
+    ``features_invalid``, never a retry."""
     if not rows:
         raise InputUnavailable(empty_code)
     if any(not isinstance(row.features, dict) for row in rows):
         # A stored JSON null, list or scalar can never be a feature row: permanent, not retried.
         raise InputUnavailable("features_invalid")
+    columns = numerical + categorical
     expected = set(columns)
     if any(expected - set(row.features) for row in rows):
         raise InputUnavailable("features_missing")
-    frame = pd.DataFrame([row.features for row in rows], columns=columns, index=index)
-    numeric = frame.apply(pd.to_numeric, errors="coerce")
-    values = numeric.to_numpy(dtype=float)
-    if not np.isfinite(values).all():
+    indicators = set(categorical)
+    if not all(
+        _is_feature_value(row.features[c], c in indicators) for row in rows for c in columns
+    ):
         raise InputUnavailable("features_invalid")
-    return numeric
+    frame = pd.DataFrame([row.features for row in rows], columns=columns, index=index)
+    return frame.astype(float)
 
 
 def _write(engine, prepared, kind: str, values: dict, status: str | None = None) -> None:
@@ -341,7 +362,7 @@ def _reference(engine, version: str, references: dict):
             if ref is None:
                 raise InputUnavailable("reference_missing")
             numerical, categorical = list(ref.numerical_columns), list(ref.categorical_columns)
-            frame = _features(rows, numerical + categorical, "reference_missing")
+            frame = _features(rows, numerical, categorical, "reference_missing")
             references[version] = (numerical, categorical, frame)
         except InputUnavailable as exc:
             references[version] = exc
@@ -373,7 +394,7 @@ def drift_pass(engine, prepared, references: dict) -> None:
                     monitoring_window_rows.c.window_end == prepared.window_end
                 )
             ).all()
-        current = _features(rows, numerical + categorical, "window_empty")
+        current = _features(rows, numerical, categorical, "window_empty")
     except InputUnavailable as exc:
         logger.warning("window %s: drift unavailable (%s)", prepared.window_end, exc.code)
         unavailable = {**details, "reason": exc.code}
@@ -470,7 +491,8 @@ def _calibration_inputs(engine, calibration, references: dict):
         ).all()
     features = _features(
         population,
-        numerical + categorical,
+        numerical,
+        categorical,
         "calibration_missing",
         index=[r.posting_id for r in population],
     )

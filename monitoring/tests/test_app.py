@@ -448,6 +448,55 @@ def test_window_row_whose_features_are_json_null_is_unavailable_after_one_run(
     assert app.run_once(engine) == (0, 0, 0)
 
 
+def _set_feature(engine, posting_id: str, column: str, value) -> None:
+    rows = app.monitoring_window_rows
+    with engine.begin() as conn:
+        features = conn.execute(
+            sa.select(rows.c.features).where(rows.c.posting_id == posting_id)
+        ).scalar_one()
+        conn.execute(
+            rows.update()
+            .where(rows.c.posting_id == posting_id)
+            .values(features={**features, column: value})
+        )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [True, 10**309, "N/A", {"nested": 1}, [1.0], None],
+    ids=["boolean", "beyond_float", "text", "object", "list", "null"],
+)
+def test_numerical_feature_of_the_wrong_type_is_unavailable_after_one_run(
+    engine, frames, kinds, value
+):
+    """PR #20 re-review 3: every value of a numerical column must be a finite JSON number that a
+    float can hold; a boolean is not an amount. Permanent: written unavailable, never retried."""
+    prepare(engine, kinds, frames["reference"], frames["clean"])
+    _set_feature(engine, "w0", kinds["numerical"][0], value)
+    assert app.run_once(engine) == (1, 0, 0)
+    rows = metrics(engine, "drift")
+    assert {m: rows[m]["status"] for m in app.DRIFT_METRICS} == dict.fromkeys(
+        app.DRIFT_METRICS, "unavailable"
+    )
+    assert rows["drift_share"]["details"]["reason"] == "features_invalid"
+    assert app.run_once(engine) == (0, 0, 0)
+
+
+def test_boolean_in_a_categorical_column_is_an_indicator(engine, frames, kinds):
+    """A 0/1 indicator stored as a JSON boolean stays valid in a categorical column."""
+    prepare(engine, kinds, frames["reference"], frames["clean"])
+    column = kinds["categorical"][0]
+    with engine.begin() as conn:
+        current = conn.execute(
+            sa.select(app.monitoring_window_rows.c.features).where(
+                app.monitoring_window_rows.c.posting_id == "w0"
+            )
+        ).scalar_one()[column]
+    _set_feature(engine, "w0", column, bool(current))
+    app.run_once(engine)
+    assert metrics(engine, "drift")["drift_share"]["status"] == "ok"
+
+
 def test_ok_performance_pass_without_labels_is_unavailable(engine):
     with engine.begin() as conn:
         conn.execute(
