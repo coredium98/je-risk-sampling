@@ -88,6 +88,18 @@ The training flow (`python -m jerisk.training.flow --register`) is a Prefect flo
 
 Run `docker compose down` to stop the stack and preserve its data. Adding `-v` removes the project volumes, including both databases, model artifacts, Prefect history and the downloaded ledger.
 
+## Dashboards and alerts
+
+Prometheus, Grafana and the alert receiver start with the rest of the stack. They're provisioned from files in [`prometheus/prometheus.yml`](prometheus/prometheus.yml) and [`grafana/provisioning/`](grafana/provisioning/).
+
+- [Prometheus](http://localhost:9090) scrapes the API's `/metrics` every 15 seconds. **Status → Target health** shows the `api` target as UP once the API has started.
+- [Grafana](http://localhost:3000) logs in as `admin` / `jerisk-dev` (dev defaults; override with `GRAFANA_ADMIN_USER` and `GRAFANA_ADMIN_PASSWORD`). Open **Dashboards → JE risk sampling** for request rate, p50/p95 latency, error rate and model refresh failures.
+- The **API degraded** alert fires when more than 5% of responses are server errors over the last 5 minutes, or when p95 latency over the last 5 minutes is above 1 s. Grafana sends every notification to the `alert-sink` webhook, which writes one JSON line per notification. To see them, run `docker compose logs alert-sink | grep '"event": "notification"'`.
+
+Grafana reads the `jerisk` database through a read-only role (`GRAFANA_PG_USER` / `GRAFANA_PG_PASSWORD`, default `grafana_ro` / `grafana-ro-dev`). The role can select from every table, including tables added later, but can't write, create tables or connect to the MLflow database. Postgres creates the role only when it initialises an empty data volume. If your volumes were created before this change, run `docker compose down -v` once to recreate them; this deletes the stack's data.
+
+Ports default to 9090 and 3000 on 127.0.0.1. Override them with `PROMETHEUS_PORT` and `GRAFANA_PORT`.
+
 ## Tools
 
 _To be completed._
