@@ -151,11 +151,24 @@ def _route_path(request: Request) -> str:
     return getattr(route, "path", "other")
 
 
+def _configure_logging() -> None:
+    """Send the ``jerisk`` loggers to stderr at INFO, so container logs show model swaps,
+    refusals and integrity failures; left alone when the host already configured logging."""
+    package = logging.getLogger("jerisk")
+    if package.handlers or logging.getLogger().handlers:
+        return
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    package.addHandler(handler)
+    package.setLevel(logging.INFO)
+
+
 def create_app(
     database_url: str | None = None,
     refresh_seconds: int | None = None,
     holder: ModelHolder | None = None,
 ) -> FastAPI:
+    _configure_logging()
     database_url = database_url or os.environ.get("JERISK_DATABASE_URL")
     if not database_url:
         raise RuntimeError("JERISK_DATABASE_URL is not set")
