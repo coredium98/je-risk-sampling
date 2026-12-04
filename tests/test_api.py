@@ -312,12 +312,78 @@ def test_entry_and_prediction_are_stored(client, database_url):
     assert [line["amount"] for line in entry["lines"]] == [100.0, 100.0]
 
 
-def test_rescoring_adds_a_prediction_and_keeps_the_first_entry(client, database_url):
+def test_rescoring_the_same_entry_adds_a_prediction(client, database_url):
+    first = client.post("/score", json=VALID)
+    again = client.post("/score", json=VALID)
+    assert first.status_code == again.status_code == 200
+    assert len(rows(database_url, "scored_entries", "t-1")) == 1
+    assert len(rows(database_url, "predictions", "t-1")) == 2
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        with_fields(VALID, text="changed"),
+        with_amount(VALID, 250.0),
+        with_account(VALID, 4930),
+        with_fields(VALID, entered_date="2024-03-05T23:30:00"),
+    ],
+    ids=["text", "amount", "account", "entered_date"],
+)
+def test_a_different_entry_under_a_stored_posting_id_is_a_409(client, database_url, changed):
     client.post("/score", json=VALID)
-    client.post("/score", json=with_fields(VALID, text="changed"))
+    r = client.post("/score", json=changed)
+    assert r.status_code == 409
+    assert r.json() == {
+        "errors": [
+            {
+                "code": "posting_id_conflict",
+                "field": "posting_id",
+                "message": r.json()["errors"][0]["message"],
+            }
+        ]
+    }
+    assert r.json()["errors"][0]["message"]
     (entry,) = rows(database_url, "scored_entries", "t-1")
     assert entry["header"]["text"] == "Rake"
-    assert len(rows(database_url, "predictions", "t-1")) == 2
+    assert len(rows(database_url, "predictions", "t-1")) == 1
+
+
+def test_posting_id_conflict_is_not_a_422_contract_code():
+    # 409 answers sit outside the frontend's 422 contract (ERROR_CODES).
+    assert "posting_id_conflict" not in API_ERROR_CODES
+
+
+@pytest.mark.parametrize(
+    ("amount", "code"),
+    [
+        (1e30, "amount_too_large"),
+        ("1e30", "amount_too_large"),
+        ("Infinity", "amount_not_numeric"),
+        ("-Infinity", "amount_not_numeric"),
+        ("NaN", "amount_not_numeric"),
+        ("sNaN", "amount_not_numeric"),
+        ("1e-1000000", "amount_not_positive"),
+        ("1e1000000", "amount_too_large"),
+        (-0.0, "amount_not_positive"),
+        ("-0", "amount_not_positive"),
+        ("10000000.001", "amount_too_large"),
+        ("0.001", "amount_not_positive"),
+    ],
+)
+def test_exotic_amounts_are_422_not_500(client, amount, code):
+    r = client.post("/score", json=with_amount(VALID, amount))
+    assert r.status_code == 422
+    assert {"code": code, "field": "lines.0.amount"} in [
+        {"code": e["code"], "field": e["field"]} for e in r.json()["errors"]
+    ]
+
+
+@pytest.mark.parametrize("amount", ["1E+2", 1e2, "100.00", "1.00E+2"])
+def test_amount_with_an_exponent_is_valid(client, database_url, amount):
+    assert client.post("/score", json=with_amount(VALID, amount)).status_code == 200
+    (entry,) = rows(database_url, "scored_entries", "t-1")
+    assert [line["amount"] for line in entry["lines"]] == [100.0, 100.0]
 
 
 def test_rejected_entry_is_not_stored(client, database_url):

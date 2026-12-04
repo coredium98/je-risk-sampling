@@ -14,7 +14,6 @@ Two layers validate an entry:
    are mapped to contract codes by ``LEDGER_ERRORS``.
 """
 
-import math
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Annotated, Literal
@@ -30,6 +29,8 @@ from pydantic_core import PydanticCustomError
 
 from jerisk.training.risk_model import MAX_ACCOUNT
 
+# The 422 codes, equal to the frontend's ERROR_CODES. The 409 code ``posting_id_conflict``
+# (main.py) is deliberately not one of them: it is not a validation failure.
 API_ERROR_CODES = frozenset(
     {
         "amount_not_positive",
@@ -95,29 +96,37 @@ class LineIn(BaseModel):
     @field_validator("amount", mode="before")
     @classmethod
     def _amount(cls, value, info: ValidationInfo) -> Decimal:
-        """Cents-only amount in [0.01, 10,000,000] (revision 5)."""
+        """Cents-only amount in [0.01, 10,000,000] (revision 5), returned with 2 decimals.
+
+        The checks run in this order so that ``Decimal`` arithmetic only ever sees a finite
+        number within the range (``quantize`` raises ``InvalidOperation`` on huge exponents):
+        not a finite number, below 0.01, above 10,000,000, more than 2 decimals.
+        """
         value = _present(value, info)
         _not_bool(value, "amount", "amount_not_numeric")
+        not_numeric = PydanticCustomError("amount_not_numeric", "amount must be a finite number")
         try:
             if isinstance(value, float):
-                if not math.isfinite(value):
-                    raise InvalidOperation
                 number = Decimal(repr(value))  # shortest repr: 0.1 stays 0.1
             elif isinstance(value, int | str | Decimal):
                 number = Decimal(value.strip() if isinstance(value, str) else value)
             else:
-                raise InvalidOperation
+                raise not_numeric
         except (InvalidOperation, ValueError):
-            raise PydanticCustomError("amount_not_numeric", "amount must be a number") from None
-        if not number.is_finite():
-            raise PydanticCustomError("amount_not_numeric", "amount must be a finite number")
-        if number < MIN_AMOUNT:
+            raise not_numeric from None
+        if not number.is_finite():  # NaN, sNaN, Infinity: never compared or quantized
+            raise not_numeric
+        if number < MIN_AMOUNT:  # covers 0, -0 and negatives
             raise PydanticCustomError("amount_not_positive", "amount must be at least 0.01")
-        if number != number.quantize(CENT):
-            raise PydanticCustomError("amount_too_precise", "amount has more than 2 decimals")
         if number > MAX_AMOUNT:
             raise PydanticCustomError("amount_too_large", "amount must be at most 10,000,000")
-        return number
+        try:
+            cents = number.quantize(CENT)  # safe: 0.01 <= number <= 10,000,000
+        except InvalidOperation:
+            raise not_numeric from None
+        if number != cents:
+            raise PydanticCustomError("amount_too_precise", "amount has more than 2 decimals")
+        return cents
 
 
 class JournalEntryIn(BaseModel):

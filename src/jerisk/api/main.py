@@ -11,6 +11,13 @@ Endpoints:
   ``api_request_latency_seconds{endpoint}``, ``api_errors_total`` (responses with status 500 or
   more, unhandled exceptions included) and ``api_model_refresh_failures_total``.
 
+Re-scoring a stored ``posting_id`` with the identical entry adds a prediction; a different
+entry under it answers 409 ``{"errors": [{"code": "posting_id_conflict", "field":
+"posting_id", "message"}]}`` and writes nothing (see ``db.store_scoring``).
+
+Limit: ``/score`` has no authentication. This is a course demo on a private Compose network;
+any client that reaches the port can score and store entries.
+
 Run with ``uvicorn jerisk.api.main:create_app --factory``. Configuration comes from the
 environment: ``JERISK_DATABASE_URL`` (required), ``MODEL_REFRESH_SECONDS`` (default 60) and the
 usual ``MLFLOW_TRACKING_URI``.
@@ -41,6 +48,7 @@ from jerisk.api.schemas import (
     JournalEntryIn,
     ScoreOut,
     band_for,
+    error,
     ledger_error,
     pydantic_error,
 )
@@ -148,6 +156,12 @@ def create_app(
         return JSONResponse(
             status_code=422, content={"errors": [pydantic_error(e) for e in exc.errors()]}
         )
+
+    @app.exception_handler(db.PostingIdConflict)
+    async def on_posting_id_conflict(request: Request, exc: db.PostingIdConflict):
+        # A 409, outside the frontend's 422 contract: posting_id_conflict is not in ERROR_CODES.
+        conflict = error("posting_id_conflict", "posting_id", str(exc))
+        return JSONResponse(status_code=409, content={"errors": [conflict]})
 
     @app.exception_handler(ContractError)
     async def on_contract_error(request: Request, exc: ContractError):

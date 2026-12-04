@@ -6,9 +6,16 @@ API writes, so unit tests can create them on SQLite with ``create_schema``.
 ``scored_entries`` keeps the first raw entry stored under a ``posting_id`` (``header`` holds the
 entry-level fields, ``lines`` the line-level ones: together exactly ``TRAINING_COLUMNS``).
 Every scoring adds a ``predictions`` row; monitoring reads the latest one per ``posting_id``.
-The entry and its prediction are written in one transaction.
+A ``posting_id`` therefore names one entry only: re-scoring it with the identical entry adds a
+prediction, while a different entry under a stored ``posting_id`` raises ``PostingIdConflict``
+and writes nothing (its prediction would describe data that is not the stored entry). The
+comparison, the entry and its prediction all happen in one transaction; on Postgres the stored
+row is locked (``FOR UPDATE``) and a concurrent insert of the same key waits for the first
+transaction, so two concurrent requests cannot both pass.
 """
 
+import hashlib
+import json
 from datetime import UTC, datetime
 
 import sqlalchemy as sa
@@ -46,6 +53,22 @@ predictions = sa.Table(
 )
 
 
+class PostingIdConflict(Exception):
+    """A different entry is already stored under this ``posting_id``."""
+
+    def __init__(self, posting_id: str):
+        super().__init__(f"a different entry is already stored under posting_id {posting_id!r}")
+        self.posting_id = posting_id
+
+
+def entry_digest(header: dict, lines: list[dict]) -> str:
+    """SHA-256 of the canonical JSON of an entry's ``TRAINING_COLUMNS`` header and lines."""
+    canonical = json.dumps(
+        {"header": header, "lines": lines}, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def create_engine(url: str) -> Engine:
     return sa.create_engine(url, pool_pre_ping=True)
 
@@ -75,13 +98,25 @@ def store_scoring(
     score: float,
     latency_ms: float,
 ) -> None:
-    """Store the entry (kept if already present) and add its prediction, in one transaction."""
+    """Store the entry if new and add its prediction, in one transaction.
+
+    Raises ``PostingIdConflict`` (nothing written) when the stored entry under ``posting_id``
+    differs from ``header`` and ``lines``.
+    """
     now = datetime.now(UTC)
     with engine.begin() as conn:
-        conn.execute(
+        inserted = conn.execute(
             _insert_entry_if_new(engine),
             {"posting_id": posting_id, "header": header, "lines": lines, "received_at": now},
-        )
+        ).rowcount
+        if not inserted:
+            stored = conn.execute(
+                sa.select(scored_entries.c.header, scored_entries.c.lines)
+                .where(scored_entries.c.posting_id == posting_id)
+                .with_for_update()
+            ).one()
+            if entry_digest(stored.header, stored.lines) != entry_digest(header, lines):
+                raise PostingIdConflict(posting_id)
         conn.execute(
             predictions.insert(),
             {
