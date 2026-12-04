@@ -17,3 +17,13 @@ jobs:
       - run: pip install -e ".[dev]"
       - run: ruff check .
       - run: pytest -m "not integration"
+      - name: Start the integration stack
+        run: docker compose -f docker-compose.ci.yml up -d --wait
+      - name: Integration tests
+        run: pytest -m integration
+      - name: Integration stack logs
+        if: failure()
+        run: docker compose -f docker-compose.ci.yml logs
+      - name: Stop the integration stack
+        if: always()
+        run: docker compose -f docker-compose.ci.yml down -v

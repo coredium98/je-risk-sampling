@@ -1,0 +1,105 @@
+# CI integration profile (plan Task 6, test 6): the production Postgres schema, an MLflow server
+# on Postgres with proxied artifacts, a one-shot seed that registers the tiny fixture model as
+# je-risk v1 behind alias production, and the production API image.
+#   docker compose -f docker-compose.ci.yml up -d --wait
+#   pytest -m integration
+#   docker compose -f docker-compose.ci.yml down -v
+# Every variable has a dev default; nothing here is a real secret.
+name: jerisk-ci
+
+x-api-image: &api-image
+  build:
+    context: .
+    dockerfile: docker/api.Dockerfile
+  image: jerisk-api:ci
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-jerisk}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-jerisk-dev}
+      POSTGRES_DB: jerisk
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d jerisk"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  mlflow:
+    <<: *api-image
+    # The artifacts volume is created owned by root; the server writes to it.
+    user: root
+    command:
+      - mlflow
+      - server
+      - --backend-store-uri
+      - postgresql+psycopg://${POSTGRES_USER:-jerisk}:${POSTGRES_PASSWORD:-jerisk-dev}@postgres:5432/mlflow
+      - --serve-artifacts
+      - --artifacts-destination
+      - /mlartifacts
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5000"
+      - --allowed-hosts
+      - mlflow,mlflow:5000,localhost,localhost:5000
+    volumes:
+      - mlartifacts:/mlartifacts
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://localhost:5000/health', timeout=5)"
+      interval: 3s
+      timeout: 10s
+      retries: 40
+
+  seed:
+    <<: *api-image
+    command: ["python", "/seed/ci_seed.py"]
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+    volumes:
+      - ./tests:/seed:ro
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    <<: *api-image
+    environment:
+      JERISK_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-jerisk}:${POSTGRES_PASSWORD:-jerisk-dev}@postgres:5432/jerisk
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MODEL_REFRESH_SECONDS: ${MODEL_REFRESH_SECONDS:-60}
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      seed:
+        condition: service_completed_successfully
+    healthcheck:
+      # Healthy only once a model is served (status "ready").
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json, urllib.request; r = urllib.request.urlopen('http://localhost:8000/health', timeout=5); assert json.load(r)['status'] == 'ready'"
+      interval: 3s
+      timeout: 10s
+      retries: 40
+
+volumes:
+  pgdata:
+  mlartifacts:

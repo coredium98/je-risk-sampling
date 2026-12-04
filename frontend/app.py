@@ -4,7 +4,12 @@ import math
 import os
 
 import httpx
-from api_contract import message_for
+from api_contract import (
+    AUDITED_PERIOD,
+    POSTING_ID_CONFLICT_CODE,
+    POSTING_ID_CONFLICT_MESSAGE,
+    message_for,
+)
 from flask import Flask, render_template, request
 
 DEFAULT_API_URL = "http://api:8000"
@@ -59,7 +64,8 @@ def build_payload(header: dict, lines: list[dict]) -> dict:
         if line["gl_account"].strip():
             item["gl_account"] = _number(line["gl_account"].strip(), int)
         if line["amount"].strip():
-            item["amount"] = _number(line["amount"].strip(), float)
+            # Exactly as typed: the API reads amounts as exact decimals; a float would round.
+            item["amount"] = line["amount"].strip()
         if line["cd_flag"].strip():
             item["cd_flag"] = line["cd_flag"].strip()
         item["tax_rate"] = _number(line["tax_rate"].strip() or "0", float)
@@ -107,6 +113,10 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
             body = response.json()
             if response.status_code == 200:
                 return valid_result(body), []
+            if response.status_code == 409:
+                codes = [e.get("code") for e in body["errors"] if isinstance(e, dict)]
+                if POSTING_ID_CONFLICT_CODE in codes:
+                    return None, [(POSTING_ID_CONFLICT_CODE, "posting_id")]
             if response.status_code == 422:
                 found = [
                     (e.get("code"), str(e.get("field", "")))
@@ -125,7 +135,10 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
         by_field: dict[str, list[str]] = {}
         general: list[str] = []
         for code, field in raw:
-            message = message_for(code)
+            if code == POSTING_ID_CONFLICT_CODE:
+                message = POSTING_ID_CONFLICT_MESSAGE
+            else:
+                message = message_for(code)
             target = by_field.setdefault(field, []) if field in known else general
             if message not in target:
                 target.append(message)
@@ -162,7 +175,10 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
             context["disabled"] = True
         except ServiceUnavailable:
             context["banner"] = "unavailable"
-        return render_template("score.html", **context)
+        period_start, period_end = AUDITED_PERIOD
+        return render_template(
+            "score.html", period_start=period_start, period_end=period_end, **context
+        )
 
     return app
 

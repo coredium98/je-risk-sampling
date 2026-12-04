@@ -1,0 +1,12 @@
+# Build context of the root-context images (docker/*.Dockerfile): keep it small and secret-free.
+.git
+.venv
+.env
+.superpowers
+.pytest_cache
+.ruff_cache
+**/__pycache__
+**/*.pyc
+data
+mlruns
+mlartifacts

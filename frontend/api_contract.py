@@ -37,3 +37,17 @@ def message_for(code: object) -> str:
     if isinstance(code, str) and code in ERROR_MESSAGES:
         return ERROR_MESSAGES[code]
     return ERROR_MESSAGES["field_invalid"]
+
+
+# 409, not a 422: a different entry is already stored under this posting_id. It is not a
+# validation failure, so it stays outside ERROR_CODES and the user is asked for another ID.
+POSTING_ID_CONFLICT_CODE = "posting_id_conflict"
+POSTING_ID_CONFLICT_MESSAGE = (
+    "This posting ID already holds a different entry; a changed entry needs a different posting ID"
+)
+
+
+# The audited period: the API refuses a posting date outside it (Task 1b serving rule, fiscal
+# years of ``jerisk.data.schema.FISCAL_YEARS``). The frontend image does not install ``jerisk``,
+# so the bounds are repeated here; tests/test_frontend.py checks that both agree.
+AUDITED_PERIOD = ("2023-01-01", "2024-12-31")
