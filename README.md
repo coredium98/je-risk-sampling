@@ -113,3 +113,21 @@ Solo work was approved by the instructor. Zacharie is the only human on the team
 ## Data attribution
 
 _To be completed._ Dataset: DIB General Ledger Data, Zenodo DOI 10.5281/zenodo.22014653, licensed CC-BY 4.0.
+
+### Traffic simulator
+
+The simulator replays the 2024 ledger once in posting-date order. At the default
+rate it sends two entries per second. Only scoring fields reach the API. After a
+successful score, the simulator records the audit outcome in `ground_truth`.
+Consumers must select rows with `released_at <= now()`; the default delay is
+180 seconds from submission. Replaying an ID preserves its first release time.
+
+Drift is off by default. When enabled, synthetic entries make up approximately
+30% of the scheduled population. The fixed seed keeps injected IDs and contents
+stable across restarts. For rows with `is_injected=1`, markings 1–4 identify
+fabricated amounts, round amounts, duplicates under new IDs, and after-hours
+entries by a new user, respectively. Original entries keep their DIB markings.
+
+When the simulator service is deployed, switch drift during replay with
+`docker compose exec simulator sh -c 'echo on > /control/drift'`. Write `off`
+to the same file to disable injection. The simulator checks it every minute.
