@@ -80,6 +80,24 @@ Once bootstrap has exited, the model API starts and the [frontend](http://localh
 
 Open [Prefect](http://localhost:4200) and select **Deployments → training → Run** to train again. In [MLflow](http://localhost:5001), select **Model training → je-risk-sampling → Runs**. MLflow listens on port 5000 inside Compose. Its host port defaults to 5001. See [.env.example](.env.example) for port and trial-budget overrides.
 
+**Docker memory.** Give Docker at least **6 GiB** and run no other stack alongside. These
+figures come from a clean `docker compose up` on 2026-12-04 on an otherwise idle Docker
+Desktop VM (7.7 GiB), with the full DIB ledger and `docker stats` sampled every 5 s:
+
+- the whole stack peaked at **4.7 GiB**;
+- the MLflow server held about **2.6 GiB** throughout: four uvicorn workers plus MLflow's job
+  runner and eight job consumers, about 250 MiB each;
+- `flows` peaked at **1.2 GiB** during training;
+- the monitoring run that prepared the model's 40,851-row reference table and its calibration
+  windows peaked at **0.5 GiB** (flow-run RSS);
+- the `monitoring` container peaked at **0.4 GiB** while computing the 200 calibration drift
+  shares;
+- `api` and `simulator` stayed at about 0.5 GiB each; `prefect` and `postgres` stayed under
+  0.25 GiB.
+
+A Docker VM shared with other stacks can kill `flows` and `prefect` for lack of memory (exit
+code 137).
+
 LightGBM on macOS needs the OpenMP runtime: `brew install libomp`. Linux and the Docker images do not.
 
 The training flow (`python -m jerisk.training.flow --register`) is a Prefect flow. Without a Prefect server it starts a temporary one whose database lives in `PREFECT_HOME` (default `~/.prefect`, shared by every Prefect project on the machine). Set a per-project home to keep it separate, for example `PREFECT_HOME=$PWD/.prefect-local python -m jerisk.training.flow --register` (`.prefect-local/` is git-ignored). The tests always use a temporary `PREFECT_HOME`.
@@ -150,12 +168,15 @@ The control setting and ground truth persist in named volumes.
 
 Two containers share the work. Every 2 minutes the `flows` container runs the Prefect
 deployment **monitoring_flow/monitoring**. It cuts the scored traffic into closed 5-minute
-windows and counts each entry once, at its latest prediction. For each window it loads the
+windows. A window holds every entry scored in it, at its latest prediction within that window,
+so a prepared window never changes and an entry sent again later also counts in the later
+window. For each window of at least 300 entries it loads the
 model version that scored most of the window's entries and builds the window's features with
 that model. It also runs the first-digit test and, once the audit labels are released
 (`LABEL_DELAY_SEC` + 60 s after the window closes), the top-K hit rate at the 1% budget. All
-of it is written to Postgres. A window with fewer than 300 entries is `insufficient_data`. A
-window that cannot be measured for good (model version missing, code digest mismatch, …) is
+of it is written to Postgres. A window with fewer than 300 entries is `insufficient_data`
+without any model being loaded. A metric that cannot be computed (for example the digit test)
+is `unavailable` on its own, with a reason code. A whole window that cannot be measured for good (model version missing, code digest mismatch, …) is
 written as `unavailable` with a reason code, and monitoring moves on. Training runs one at a
 time and never holds monitoring up.
 
@@ -171,8 +192,9 @@ reads the prepared windows and writes these metrics to `monitoring_metrics`:
 For each model version it also calibrates the drift-share threshold on normal traffic, the
 same way the first-digit threshold is calibrated. It takes 200 windows of 300 label-0 entries
 from the calibration half of the 2023 holdout, computes each window's drift share, and stores
-their 0.99 quantile in `monitoring_thresholds`. On the small test fixture this took about two minutes per new model
-version; on the full 2023 reference (40,851 entries) it takes longer and has not been timed yet.
+their 0.99 quantile in `monitoring_thresholds`. On the full 2023 reference (40,851 entries;
+5,064 label-0 calibration entries) this took 174 s for the first model version (2026-12-04,
+Docker Desktop on Apple silicon) and gave a threshold of 0.0909.
 While a version's threshold is pending, windows still get their drift share, judged once the threshold exists.
 
 Follow it with `docker compose logs -f monitoring`.

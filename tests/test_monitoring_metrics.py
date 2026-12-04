@@ -221,15 +221,60 @@ def test_open_window_is_not_listed(engine, stream):
     assert len(tumbling_windows_at(engine, now=T0 + timedelta(minutes=6))) == 1
 
 
-def test_rescored_entry_counts_once_at_its_latest_scoring(engine, stream):
+def test_rescored_entry_counts_in_each_window_at_its_latest_scoring_there(engine, stream):
     first = score(engine, stream[0], T0 + timedelta(seconds=10))
+    score(engine, stream[0], T0 + timedelta(seconds=40), value=0.5)  # same window: latest wins
     score(engine, stream[1], T0 + timedelta(seconds=20))
-    score(engine, stream[0], T0 + timedelta(minutes=6), value=0.9)
+    score(engine, stream[0], T0 + timedelta(minutes=6), value=0.9)  # re-sent: next window too
     ws = tumbling_windows_at(engine, now=T0 + timedelta(minutes=11))
-    assert [(w.start, w.n_entries) for w in ws] == [(T0, 1), (T0 + timedelta(minutes=5), 1)]
+    assert [(w.start, w.n_entries) for w in ws] == [(T0, 2), (T0 + timedelta(minutes=5), 1)]
+    early = window_data(engine, T0, T0 + timedelta(minutes=11))
+    assert dict(zip(early.entries.posting_id, early.entries.score))[first] == 0.5
     late = window_data(engine, T0 + timedelta(minutes=5), T0 + timedelta(minutes=11))
     assert late.entries.posting_id.tolist() == [first]
     assert late.entries.score.tolist() == [0.9]
+
+
+def _prepared(engine) -> dict:
+    """Every prepared window: its pass statuses and its (posting_id, score) rows."""
+    out = {}
+    for r in _rows(engine, tables.monitoring_passes):
+        out.setdefault(r["window_end"].replace(tzinfo=UTC), {})[r["kind"]] = r["status"]
+    for r in _rows(engine, tables.monitoring_window_rows):
+        rows = out[r["window_end"].replace(tzinfo=UTC)].setdefault("rows", set())
+        rows.add((r["posting_id"], r["score"]))
+    return out
+
+
+def test_scheduled_and_catch_up_runs_prepare_the_same_windows(tmp_path, stream, run_once):
+    """Codex's case: an entry scored at 10:00 and re-scored at 10:06, on identical history."""
+    engines = {}
+    for name in ("scheduled", "catch_up"):
+        engines[name] = sa.create_engine(f"sqlite:///{tmp_path}/{name}.db")
+        tables.create_schema(engines[name])
+
+    def first_window(engine):
+        fill_window(engine, stream[:300], T0, label=0)
+
+    def later_traffic(engine):
+        score(engine, stream[0], T0 + timedelta(minutes=6), value=0.9)
+        fill_window(engine, stream[300:310], T0 + timedelta(minutes=5, seconds=30))
+
+    scheduled, catch_up = engines["scheduled"], engines["catch_up"]
+    first_window(scheduled)  # the scheduled run sees the history as it grows
+    run_once(scheduled, T0 + timedelta(minutes=5, seconds=30))
+    later_traffic(scheduled)
+    run_once(scheduled, T0 + timedelta(minutes=10, seconds=30))
+    first_window(catch_up)  # the catch-up run sees all of it at once
+    later_traffic(catch_up)
+    run_once(catch_up, T0 + timedelta(minutes=10, seconds=30))
+    assert _prepared(scheduled) == _prepared(catch_up)
+    windows = _prepared(catch_up)
+    rescored = stream[0]["posting_id"].iloc[0]
+    assert sorted(windows) == [T0 + timedelta(minutes=5), T0 + timedelta(minutes=10)]
+    assert all(rescored in {pid for pid, _ in w["rows"]} for w in windows.values())
+    for engine in engines.values():
+        engine.dispose()
 
 
 def test_window_entries_never_carry_the_injection_flag(engine, stream):
@@ -452,8 +497,8 @@ def test_performance_pass_uses_the_data_pass_entries(engine, stream, run_once):
 def test_window_scored_by_two_versions_uses_the_majority_reference(
     engine, stream, run_once, bundle
 ):
-    fill_window(engine, stream[:30], T0, version="1")
-    fill_window(engine, stream[30:50], T0 + timedelta(seconds=1), version="2")
+    fill_window(engine, stream[:180], T0, version="1")
+    fill_window(engine, stream[180:300], T0 + timedelta(seconds=1), version="2")
     asked = []
 
     def load_bundle(version):
@@ -465,7 +510,7 @@ def test_window_scored_by_two_versions_uses_the_majority_reference(
     (data_pass,) = _rows(engine, tables.monitoring_passes)
     assert data_pass["model_version"] == "1"
     (n,) = _rows(engine, tables.monitoring_metrics, metric="n_entries")
-    assert n["details"]["versions"] == {"1": 30, "2": 20}
+    assert n["details"]["versions"] == {"1": 180, "2": 120}
 
 
 # --- loading the scoring model --------------------------------------------------------------
@@ -605,16 +650,17 @@ def failing_model(model, failing_version, error):
 def test_unavailable_window_is_recorded_and_the_cursor_moves_on(
     engine, stream, run_once, model, code
 ):
-    fill_window(engine, stream[:30], T0, version="1", label=0)
-    fill_window(engine, stream[30:60], T0 + timedelta(minutes=5), version="2", label=0)
+    # 300 entries each: a smaller window is insufficient_data without loading any model.
+    fill_window(engine, stream[:300], T0, version="1", label=0)
+    fill_window(engine, stream[300:600], T0 + timedelta(minutes=5), version="2", label=0)
     mature = T0 + timedelta(minutes=10, seconds=LABEL_DELAY + 60)
     result = run_once(engine, mature, load_model=failing_model(model, "1", Unavailable(code)))
     first, second = T0 + timedelta(minutes=5), T0 + timedelta(minutes=10)
     assert result.data_passes == [first, second]
     data = _passes(engine)
     assert (data[first]["status"], data[first]["details"]) == ("unavailable", {"reason": code})
-    assert data[first]["model_version"] == "1" and data[first]["n_entries"] == 30
-    assert data[second]["status"] == "insufficient_data"
+    assert data[first]["model_version"] == "1" and data[first]["n_entries"] == 300
+    assert data[second]["status"] == "ok"
     assert _rows(engine, tables.monitoring_window_rows, window_end=first) == []
     metrics = {
         r["metric"]: r
@@ -629,11 +675,11 @@ def test_unavailable_window_is_recorded_and_the_cursor_moves_on(
     assert result.performance_passes == [first, second]
     assert performance[first]["status"] == "unavailable"
     assert performance[first]["details"] == {"reason": "data_pass_unavailable"}
-    assert performance[second]["status"] == "insufficient_data"
+    assert performance[second]["status"] == "single_class"
 
 
 def test_reference_of_other_columns_is_unavailable(engine, stream, run_once, bundle):
-    fill_window(engine, stream[:20], T0)
+    fill_window(engine, stream[:300], T0)
     narrow = dataclasses.replace(
         bundle, reference_features=bundle.reference_features.drop(columns=["amount_log"])
     )
@@ -644,7 +690,7 @@ def test_reference_of_other_columns_is_unavailable(engine, stream, run_once, bun
 
 
 def test_unscorable_stored_entry_makes_its_window_unavailable(engine, stream, run_once):
-    fill_window(engine, stream[:20], T0)
+    fill_window(engine, stream[:300], T0)
     with engine.begin() as conn:
         posting_id = conn.execute(sa.select(api_db.scored_entries.c.posting_id).limit(1)).scalar()
         _header, lines = stored_entry(stream[0])
@@ -664,8 +710,8 @@ def test_transient_failure_retries_later_windows_and_keeps_the_performance_loop(
 ):
     fill_window(engine, stream[:30], T0, version="1", label=0)
     run_once(engine, T0 + timedelta(minutes=6))  # first window prepared
-    fill_window(engine, stream[30:60], T0 + timedelta(minutes=5), version="2", label=0)
-    fill_window(engine, stream[60:90], T0 + timedelta(minutes=10), version="1", label=0)
+    fill_window(engine, stream[30:330], T0 + timedelta(minutes=5), version="2", label=0)
+    fill_window(engine, stream[330:360], T0 + timedelta(minutes=10), version="1", label=0)
     down = sa.exc.OperationalError("SELECT 1", {}, ConnectionError("connection refused"))
     now = T0 + timedelta(minutes=10, seconds=30)  # window 2 closed, window 1's labels mature
     result = run_once(engine, now, load_model=failing_model(model, "2", down))
@@ -674,13 +720,17 @@ def test_transient_failure_retries_later_windows_and_keeps_the_performance_loop(
     assert set(_passes(engine)) == {T0 + timedelta(minutes=5)}
     retry = run_once(engine, T0 + timedelta(minutes=16))
     assert retry.data_passes == [T0 + timedelta(minutes=10), T0 + timedelta(minutes=15)]
-    assert {r["status"] for r in _passes(engine).values()} == {"insufficient_data"}
+    assert [r["status"] for _, r in sorted(_passes(engine).items())] == [
+        "insufficient_data",
+        "ok",
+        "insufficient_data",
+    ]
 
 
 def test_unexpected_error_is_raised_after_both_loops(engine, stream, run_once, model):
     fill_window(engine, stream[:30], T0, version="1", label=0)
     run_once(engine, T0 + timedelta(minutes=6))
-    fill_window(engine, stream[30:60], T0 + timedelta(minutes=5), version="2")
+    fill_window(engine, stream[30:330], T0 + timedelta(minutes=5), version="2")
     now = T0 + timedelta(minutes=10, seconds=30)  # window 2 closed, window 1's labels mature
     with pytest.raises(KeyError):
         run_once(engine, now, load_model=failing_model(model, "2", KeyError("bug")))
@@ -692,8 +742,8 @@ def test_unexpected_error_is_raised_after_both_loops(engine, stream, run_once, m
 
 
 def test_calibration_windows_are_prepared_once_per_version(engine, stream, run_once, parts, model):
-    fill_window(engine, stream[:20], T0)
-    fill_window(engine, stream[20:40], T0 + timedelta(minutes=5))
+    fill_window(engine, stream[:300], T0)
+    fill_window(engine, stream[300:600], T0 + timedelta(minutes=5))
     run_once(engine, T0 + timedelta(minutes=6))
     run_once(engine, T0 + timedelta(minutes=11))
     (calibration,) = _rows(engine, tables.monitoring_calibrations)
@@ -743,7 +793,7 @@ def test_calibration_windows_are_prepared_once_per_version(engine, stream, run_o
 def test_calibration_on_another_holdout_is_unavailable_but_the_window_is_measured(
     engine, stream, run_once
 ):
-    fill_window(engine, stream[:20], T0)
+    fill_window(engine, stream[:300], T0)
 
     def other_population(version):
         raise Unavailable("holdout_mismatch")
@@ -754,7 +804,7 @@ def test_calibration_on_another_holdout_is_unavailable_but_the_window_is_measure
     assert calibration["details"] == {"reason": "holdout_mismatch"}
     assert _rows(engine, tables.monitoring_calibration_windows) == []
     (data,) = _passes(engine).values()
-    assert data["status"] == "insufficient_data"
+    assert data["status"] == "ok"
 
 
 def _mlflow_unreachable() -> Exception:
@@ -772,9 +822,123 @@ def _mlflow_unreachable() -> Exception:
 
 def test_unreachable_mlflow_is_transient_not_a_failed_run(engine, stream, run_once, model):
     """Scoped re-review of 9a: the wrapped connection error must take the transient path."""
-    fill_window(engine, stream[:30], T0, version="2", label=0)
+    fill_window(engine, stream[:300], T0, version="2", label=0)
     now = T0 + timedelta(minutes=6)
     result = run_once(engine, now, load_model=failing_model(model, "2", _mlflow_unreachable()))
     assert result.data_passes == []  # nothing marked unavailable, no exception raised
     retry = run_once(engine, now)
     assert retry.data_passes == [T0 + timedelta(minutes=5)]
+
+
+# --- PR #20 review (Codex) ------------------------------------------------------------------
+
+
+def never_called(version):
+    pytest.fail(f"a window below {MIN_ENTRIES} entries loaded version {version}")
+
+
+def test_window_below_300_is_insufficient_without_loading_any_model(engine, stream):
+    ids = fill_window(engine, stream[: MIN_ENTRIES - 1], T0, label=0)
+    loaders = {"load_model": never_called, "load_bundle": never_called}
+    loaders["load_holdout"] = never_called
+    run_monitoring_once(
+        engine, now=T0 + timedelta(minutes=6), label_delay_sec=LABEL_DELAY, **loaders
+    )
+    (data,) = _passes(engine).values()
+    assert (data["status"], data["n_entries"], data["model_version"]) == (
+        "insufficient_data",
+        MIN_ENTRIES - 1,
+        "1",
+    )
+    rows = _rows(engine, tables.monitoring_window_rows)
+    assert sorted(r["posting_id"] for r in rows) == sorted(ids)
+    assert {r["score"] for r in rows} == {0.1}
+    metrics = {r["metric"]: r for r in _rows(engine, tables.monitoring_metrics, kind="data")}
+    assert (metrics["digit_mad"]["value"], metrics["digit_mad"]["status"]) == (
+        None,
+        "insufficient_data",
+    )
+    assert metrics["n_entries"]["status"] == "insufficient_data"
+    mature = T0 + timedelta(minutes=5, seconds=LABEL_DELAY + 60)
+    run_monitoring_once(engine, now=mature, label_delay_sec=LABEL_DELAY, **loaders)
+    performance = {
+        r["metric"]: r for r in _rows(engine, tables.monitoring_metrics, kind="performance")
+    }
+    assert performance["labelled_entries"]["value"] == MIN_ENTRIES - 1
+    assert performance["label_coverage"]["value"] == 1.0
+
+
+def large_entry(template: pd.DataFrame, posting_id: str) -> pd.DataFrame:
+    """Codex's entry: two debit and two credit lines of 6,000,000 (a 12,000,000 debit total)."""
+    first = template.iloc[[0]]
+    lines = pd.concat([first] * 4, ignore_index=True)
+    return lines.assign(
+        posting_id=posting_id,
+        amount=6_000_000.0,
+        cd_flag=["D", "D", "C", "C"],
+        gl_account=[3400, 4930, 1600, 1600],
+    )
+
+
+def test_an_entry_above_ten_million_keeps_every_detector(engine, stream, run_once, bundle):
+    fill_window(engine, [*stream[: MIN_ENTRIES - 1], large_entry(stream[0], "big-1")], T0, label=0)
+    data = window_data(engine, T0, T0 + timedelta(minutes=6))
+    m = compute_data_metrics(data, bundle)
+    assert m.drift_status == "ok" and m.digit.status in ("pass", "fail") and m.digit.n == 300
+    run_once(engine, T0 + timedelta(minutes=6))
+    (prepared,) = _passes(engine).values()
+    assert prepared["status"] == "ok"
+    (digit,) = _rows(engine, tables.monitoring_metrics, metric="digit_mad")
+    assert digit["status"] in ("pass", "fail") and digit["value"] is not None
+
+
+def test_digit_statistic_failure_keeps_the_window(engine, stream, run_once, monkeypatch):
+    def broken(*args, **kwargs):
+        raise ValueError("digit statistic cannot be computed")
+
+    monkeypatch.setattr("jerisk.monitoring.metrics.digit_profile_test_cents", broken)
+    fill_window(engine, stream[:MIN_ENTRIES], T0, label=0)
+    run_once(engine, T0 + timedelta(minutes=6))
+    (prepared,) = _passes(engine).values()
+    assert prepared["status"] == "ok"
+    assert len(_rows(engine, tables.monitoring_window_rows)) == MIN_ENTRIES
+    metrics = {r["metric"]: r for r in _rows(engine, tables.monitoring_metrics, kind="data")}
+    assert (metrics["digit_mad"]["value"], metrics["digit_mad"]["status"]) == (None, "unavailable")
+    assert metrics["digit_mad"]["details"]["reason"] == "amounts_invalid"
+    assert metrics["n_entries"]["status"] == "ok"
+
+
+def test_malformed_bundle_is_unavailable_and_later_versions_continue(
+    registry, engine, stream, model, parts, bundle, tmp_path
+):
+    from jerisk.registry import BUNDLE_DIR, _write_bundle
+
+    good, _run_id = registry
+    client = mlflow.MlflowClient()
+    bundle_dir = tmp_path / "bad_bundle"
+    bundle_dir.mkdir()
+    _write_bundle(bundle, bundle_dir)
+    (bundle_dir / "digit_profile.json").write_text(json.dumps({"profile": [0.1] * 9}) + "\n")
+    with mlflow.start_run() as run:
+        mlflow.set_tag("code_digest", code_digest(PACKAGE_DIR))
+        mlflow.log_artifacts(str(bundle_dir), artifact_path=BUNDLE_DIR)
+    source = client.get_model_version("je-risk", good).source
+    bad = client.create_model_version("je-risk", source, run_id=run.info.run_id).version
+    with pytest.raises(Unavailable) as invalid:
+        load_version_bundle(bad)
+    assert invalid.value.code == "bundle_invalid"
+
+    fill_window(engine, stream[:MIN_ENTRIES], T0, version=str(bad))
+    fill_window(
+        engine, stream[MIN_ENTRIES : 2 * MIN_ENTRIES], T0 + timedelta(minutes=5), version=good
+    )
+    result = run_monitoring_once(
+        engine,
+        now=T0 + timedelta(minutes=10, seconds=30),
+        load_holdout=lambda version: parts[1],
+        label_delay_sec=LABEL_DELAY,
+    )
+    assert result.data_passes == [T0 + timedelta(minutes=5), T0 + timedelta(minutes=10)]
+    data = _passes(engine)
+    assert data[T0 + timedelta(minutes=5)]["details"] == {"reason": "bundle_invalid"}
+    assert data[T0 + timedelta(minutes=10)]["status"] == "ok"

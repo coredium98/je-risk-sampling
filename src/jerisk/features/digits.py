@@ -55,16 +55,34 @@ def _reference(reference):
     return profile
 
 
-def digit_profile_test(
-    amounts, reference, mad_threshold: float, min_n: int = 300
-) -> DigitTestResult:
+def _test(digits, reference, mad_threshold: float, min_n: int) -> DigitTestResult:
     if min_n < 1 or not np.isfinite(mad_threshold) or mad_threshold < 0:
         raise ValueError("expected a positive minimum count and a finite nonnegative threshold")
-    digits = _digits(amounts)
     if len(digits) < min_n:
         return DigitTestResult("insufficient_data", None, len(digits))
     mad = float(np.abs(_profile(digits) - _reference(reference)).mean())
     return DigitTestResult("fail" if mad > mad_threshold else "pass", mad, len(digits))
+
+
+def digit_profile_test(
+    amounts, reference, mad_threshold: float, min_n: int = 300
+) -> DigitTestResult:
+    return _test(_digits(amounts), reference, mad_threshold, min_n)
+
+
+def digit_profile_test_cents(
+    cents, reference, mad_threshold: float, min_n: int = 300
+) -> DigitTestResult:
+    """``digit_profile_test`` on entry totals in integer cents (``entry_cents``).
+
+    An entry total is a sum of lines, each at most 10,000,000, so the total itself has no
+    upper bound: only a positive whole number of cents is required.
+    """
+    values = np.asarray(cents)
+    if values.ndim != 1 or not np.issubdtype(values.dtype, np.integer) or (values < 1).any():
+        raise ValueError("expected entry totals as positive integer cents")
+    digits = np.fromiter(map(leading_digit, values.tolist()), dtype=int, count=len(values))
+    return _test(digits, reference, mad_threshold, min_n)
 
 
 CALIBRATION_WINDOW = 300

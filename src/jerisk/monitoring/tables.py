@@ -13,8 +13,9 @@ Prepared data, read by the ``monitoring`` container (Evidently, pandas 2, no ``j
 - ``monitoring_calibrations`` / ``_calibration_rows`` / ``_calibration_windows``: per version,
   the normal windows the drift-share threshold is calibrated on; ``monitoring_thresholds``
   holds that threshold, written by the monitoring container.
-- ``monitoring_window_rows``: the window's entries (latest prediction per ``posting_id``),
-  their score and their features as the scoring model sees them, written with the data pass;
+- ``monitoring_window_rows``: the window's entries (latest prediction per ``posting_id`` within
+  the window), their score and their features as the scoring model sees them (an empty object
+  for an ``insufficient_data`` window), written with the data pass;
   ``monitoring_window_labels``: the labels released by the performance pass.
 
 Features are stored as one JSON object per entry: the feature columns depend on the model

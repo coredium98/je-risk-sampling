@@ -380,3 +380,89 @@ def test_unavailable_calibration_gets_no_threshold(engine, frames, kinds):
     (row,) = thresholds(engine)
     assert (row["value"], row["status"]) == (None, "unavailable")
     assert row["details"]["reason"] == "holdout_mismatch"
+
+
+# --- PR #20 review: permanent input failures are written once, transient ones retried --------
+
+
+def pending_drift(engine):
+    with engine.connect() as conn:
+        return app._pending(conn, app.DATA_PASS, app.DRIFT)
+
+
+def test_window_missing_a_numerical_feature_is_unavailable_after_one_run(engine, frames, kinds):
+    """Codex's probe: an ``ok`` window whose rows lack one numerical feature."""
+    prepare(engine, kinds, frames["reference"], frames["clean"].drop(columns=kinds["numerical"][0]))
+    assert app.run_once(engine) == (1, 0, 0)
+    rows = metrics(engine, "drift")
+    assert {m: (r["value"], r["status"]) for m, r in rows.items()} == {
+        "drift_share": (None, "unavailable"),
+        "drifted_columns": (None, "unavailable"),
+    }
+    assert rows["drift_share"]["details"]["reason"] == "features_missing"
+    assert pending_drift(engine) == []
+    assert app.run_once(engine) == (0, 0, 0)
+
+
+def test_window_without_its_reference_is_unavailable(engine, frames, kinds):
+    prepare(engine, kinds, frames["reference"], frames["clean"])
+    with engine.begin() as conn:
+        conn.execute(app.monitoring_reference_rows.delete())
+    app.run_once(engine)
+    assert metrics(engine, "drift")["drift_share"]["details"]["reason"] == "reference_missing"
+
+
+def test_window_with_non_numeric_features_is_unavailable(engine, frames, kinds):
+    broken = frames["clean"].astype(object)
+    broken.loc[0, kinds["numerical"][0]] = "n/a"
+    prepare(engine, kinds, frames["reference"], broken)
+    app.run_once(engine)
+    assert metrics(engine, "drift")["drift_share"]["details"]["reason"] == "features_invalid"
+
+
+def test_ok_performance_pass_without_labels_is_unavailable(engine):
+    with engine.begin() as conn:
+        conn.execute(
+            app.monitoring_passes.insert(),
+            {"window_end": WINDOW_END, "kind": "performance", "model_version": "1", "status": "ok"},
+        )
+    assert app.run_once(engine) == (0, 1, 0)
+    rows = metrics(engine, "classification")
+    assert {m: (r["value"], r["status"]) for m, r in rows.items()} == {
+        "precision": (None, "unavailable"),
+        "recall": (None, "unavailable"),
+    }
+    assert rows["recall"]["details"]["reason"] == "labels_missing"
+
+
+def test_calibration_window_of_unknown_entries_is_unavailable(engine, frames, kinds):
+    windows = [["not-an-entry"] * 300] * 200
+    prepare_calibration(engine, kinds, frames, windows)
+    assert app.run_once(engine) == (1, 0, 1)
+    (row,) = thresholds(engine)
+    assert (row["value"], row["status"]) == (None, "unavailable")
+    assert row["details"]["reason"] == "calibration_ids_missing"
+
+
+def test_incomplete_calibration_is_unavailable(engine, frames, kinds, calibration_windows):
+    prepare_calibration(engine, kinds, frames, calibration_windows[:10])
+    with engine.begin() as conn:
+        conn.execute(app.monitoring_calibrations.update().values(n_windows=200))
+    app.run_once(engine)
+    (row,) = thresholds(engine)
+    assert row["status"] == "unavailable" and row["details"]["reason"] == "calibration_incomplete"
+
+
+def test_database_failure_is_retried_and_writes_nothing(engine, frames, kinds, monkeypatch):
+    prepare(engine, kinds, frames["reference"], frames["clean"])
+    real = app.drift_result
+
+    def down(*args, **kwargs):
+        raise sa.exc.OperationalError("SELECT 1", {}, ConnectionError("connection refused"))
+
+    monkeypatch.setattr(app, "drift_result", down)
+    assert app.run_once(engine) == (0, 0, 0)
+    assert metrics(engine, "drift") == {} and len(pending_drift(engine)) == 1
+    monkeypatch.setattr(app, "drift_result", real)
+    assert app.run_once(engine) == (1, 0, 0)
+    assert metrics(engine, "drift")["drift_share"]["status"] == "ok"

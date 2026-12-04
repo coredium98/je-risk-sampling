@@ -1,8 +1,10 @@
 """Monitoring metrics computed on the jerisk side (Task 9a).
 
 Traffic is cut into tumbling windows of ``size_minutes`` on a fixed grid (window ``k`` covers
-``[k * size, (k + 1) * size)`` since the Unix epoch, UTC). Each entry counts once, in the window
-of its latest prediction (``predictions_latest``: latest ``scored_at``, then highest ``id``).
+``[k * size, (k + 1) * size)`` since the Unix epoch, UTC). A window's population is every
+``posting_id`` scored in it, each at its latest prediction **within that window** (latest
+``scored_at``, then highest ``id``). A window is therefore immutable once prepared and the same
+for scheduled and catch-up runs; an entry re-sent later also appears in the later window.
 A window is listed only once it is closed: ``now >= end + CLOSE_GRACE_SEC``, a margin for
 scoring transactions that commit a little after their ``scored_at``.
 
@@ -30,7 +32,6 @@ performance pass with status ``ok`` can still carry a null precision: when no en
 ``ground_truth.is_injected``: the scored population is measured blind.
 """
 
-from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal
@@ -43,8 +44,8 @@ from sqlalchemy.engine import Connection
 from jerisk.api import db as api_db
 from jerisk.data.schema import TRAINING_COLUMNS
 from jerisk.evaluation.topk import production_k, topk_hit_rate
-from jerisk.features.build import entry_amounts
-from jerisk.features.digits import DigitTestResult, digit_profile_test
+from jerisk.features.build import entry_cents
+from jerisk.features.digits import DigitTestResult, digit_profile_test_cents
 from jerisk.monitoring.tables import ground_truth
 from jerisk.registry import ReferenceBundle
 from jerisk.training.risk_model import RiskModel
@@ -94,7 +95,8 @@ class WindowData:
 class DataMetrics:
     n_entries: int
     drift_status: DriftStatus
-    digit: DigitTestResult
+    digit: DigitTestResult | None  # None when the digit statistic cannot be computed
+    digit_reason: str | None = None  # literal code when ``digit`` is None
 
 
 @dataclass(frozen=True)
@@ -111,28 +113,30 @@ def to_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
-def _latest_predictions(since: datetime | None):
-    """Latest prediction per ``posting_id`` (all of its predictions ranked), from ``since``."""
+def _latest_in_window(start: datetime, end: datetime):
+    """Latest prediction per ``posting_id`` among the predictions scored in ``[start, end)``.
+
+    Ranked within the window only, so a window's population depends on its own predictions and
+    never on predictions scored after it: scheduled and catch-up runs over the same history
+    prepare the same window.
+    """
     p = api_db.predictions
-    ranked = sa.select(
-        p.c.posting_id,
-        p.c.scored_at,
-        p.c.model_version,
-        p.c.score,
-        sa.func.row_number()
-        .over(partition_by=p.c.posting_id, order_by=(p.c.scored_at.desc(), p.c.id.desc()))
-        .label("rank"),
+    ranked = (
+        sa.select(
+            p.c.posting_id,
+            p.c.scored_at,
+            p.c.model_version,
+            p.c.score,
+            sa.func.row_number()
+            .over(partition_by=p.c.posting_id, order_by=(p.c.scored_at.desc(), p.c.id.desc()))
+            .label("rank"),
+        )
+        .where(p.c.scored_at >= start, p.c.scored_at < end)
+        .subquery()
     )
-    if since is not None:
-        recent = sa.select(p.c.posting_id).where(p.c.scored_at >= since)
-        ranked = ranked.where(p.c.posting_id.in_(recent))
-    ranked = ranked.subquery()
-    query = sa.select(
+    return sa.select(
         ranked.c.posting_id, ranked.c.scored_at, ranked.c.model_version, ranked.c.score
     ).where(ranked.c.rank == 1)
-    if since is not None:
-        query = query.where(ranked.c.scored_at >= since)
-    return query, ranked
 
 
 def _window_start(scored_at: datetime, size: timedelta) -> datetime:
@@ -147,28 +151,31 @@ def tumbling_windows(
 ) -> list[Window]:
     """Closed windows holding at least one entry, oldest first, keyed by ``end``.
 
-    ``since`` (a window boundary) skips windows that start before it.
+    ``n_entries`` counts distinct ``posting_id`` scored in the window. ``since`` (a window
+    boundary) skips windows that start before it.
     """
     size = timedelta(minutes=size_minutes)
     now = datetime.now(UTC) if now is None else to_utc(now)
-    query, _ = _latest_predictions(since)
-    counts: Counter[datetime] = Counter(
-        _window_start(row.scored_at, size) for row in conn.execute(query)
-    )
+    p = api_db.predictions
+    query = sa.select(p.c.posting_id, p.c.scored_at)
+    if since is not None:
+        query = query.where(p.c.scored_at >= since)
+    members: dict[datetime, set[str]] = {}
+    for row in conn.execute(query):
+        members.setdefault(_window_start(row.scored_at, size), set()).add(row.posting_id)
     grace = timedelta(seconds=CLOSE_GRACE_SEC)
     return [
-        Window(start, start + size, n)
-        for start, n in sorted(counts.items())
+        Window(start, start + size, len(ids))
+        for start, ids in sorted(members.items())
         if now >= start + size + grace
     ]
 
 
 def load_window(conn: Connection, window: Window, now: datetime) -> WindowData:
-    """Entries of ``window`` (latest prediction per ``posting_id``) with their stored entry and
-    their label when it is released (``released_at <= now``)."""
+    """Entries of ``window`` (their latest prediction within the window) with their stored entry
+    and their label when it is released (``released_at <= now``)."""
     now = to_utc(now)
-    query, ranked = _latest_predictions(window.start)
-    query = query.where(ranked.c.scored_at < window.end).subquery()
+    query = _latest_in_window(window.start, window.end).subquery()
     e, g = api_db.scored_entries, ground_truth
     released = sa.select(g.c.posting_id, g.c.label).where(g.c.released_at <= now).subquery()
     rows = conn.execute(
@@ -236,14 +243,24 @@ def feature_kinds(reference: pd.DataFrame) -> tuple[list[str], list[str]]:
     return numerical, categorical
 
 
-def compute_data_metrics(window: WindowData, bundle: ReferenceBundle) -> DataMetrics:
-    """Status and first-digit test of a window, against the scoring version's bundle."""
+def compute_data_metrics(window: WindowData, bundle: ReferenceBundle | None) -> DataMetrics:
+    """Status and first-digit test of a window, against the scoring version's bundle.
+
+    First digits come from each entry's debit total in integer cents. When they cannot be
+    computed, only the digit statistic is unavailable (``amounts_invalid``); the window keeps
+    its status. Below ``MIN_ENTRIES`` the bundle is not needed (and may be None).
+    """
     n = len(window.entries)
     status: DriftStatus = "insufficient_data" if n < MIN_ENTRIES else "ok"
-    if n == 0:
-        return DataMetrics(0, status, DigitTestResult("insufficient_data", None, 0))
-    amounts = entry_amounts(entry_lines(window.entries))
-    digit = digit_profile_test(amounts, bundle.digit_profile, bundle.mad_threshold, MIN_ENTRIES)
+    if n < MIN_ENTRIES:
+        return DataMetrics(n, status, DigitTestResult("insufficient_data", None, n))
+    try:
+        cents = entry_cents(entry_lines(window.entries))
+        digit = digit_profile_test_cents(
+            cents.to_numpy(), bundle.digit_profile, bundle.mad_threshold, MIN_ENTRIES
+        )
+    except ValueError:
+        return DataMetrics(n, status, None, "amounts_invalid")
     return DataMetrics(n, status, digit)
 
 

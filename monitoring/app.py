@@ -26,7 +26,16 @@ entry is predicted positive, precision is undefined: an ``ok`` performance pass 
 precision with ``details.reason = "no_predicted_positive"`` (scikit-learn would otherwise report
 0 with a warning); dashboards and alerts must handle a null value under status ``ok``.
 
-Docs read for this version: https://docs.evidentlyai.com/metrics/preset_data_drift,
+Pinned release: Evidently 0.7.23, https://github.com/evidentlyai/evidently/releases/tag/v0.7.23.
+Tagged implementation of what this module calls:
+https://github.com/evidentlyai/evidently/blob/v0.7.23/src/evidently/presets/drift.py#L24
+(``DataDriftPreset``),
+https://github.com/evidentlyai/evidently/blob/v0.7.23/src/evidently/metrics/column_statistics.py#L530
+(``ValueDrift``) and #L748 (``DriftedColumnsCount``),
+https://github.com/evidentlyai/evidently/blob/v0.7.23/src/evidently/metrics/classification.py#L392
+(``Precision``) and #L433 (``Recall``).
+Metric documentation (the site is not versioned per release; read for 0.7.x):
+https://docs.evidentlyai.com/metrics/preset_data_drift,
 https://docs.evidentlyai.com/metrics/customize_data_drift,
 https://docs.evidentlyai.com/docs/library/data_definition,
 https://docs.evidentlyai.com/docs/library/output_formats,
@@ -50,6 +59,7 @@ from sqlalchemy.dialects import postgresql, sqlite
 logger = logging.getLogger("monitoring")
 
 DRIFT, CLASSIFICATION = "drift", "classification"
+UNAVAILABLE = "unavailable"
 DATA_PASS, PERFORMANCE_PASS = "data", "performance"
 PREDICTION_THRESHOLD = 0.5
 DEFAULT_INTERVAL_SEC = 120
@@ -254,24 +264,49 @@ def _pending(conn, pass_kind: str, metric_kind: str) -> list:
     ).all()
 
 
-def _features(rows, columns: list[str]) -> pd.DataFrame:
-    return pd.DataFrame([row.features for row in rows], columns=columns)
+class InputUnavailable(Exception):
+    """Prepared inputs that can never give a metric; ``code`` is written literally at each raise
+    site and stored as ``details.reason`` with status ``unavailable`` (never derived from a
+    message). Anything else that fails (the database, Evidently) is left pending and retried."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
 
 
-def _write(engine, prepared, kind: str, values: dict) -> None:
+def _features(rows, columns: list[str], empty_code: str, index=None) -> pd.DataFrame:
+    """Feature rows as a numeric frame of ``columns``, validated."""
+    if not rows:
+        raise InputUnavailable(empty_code)
+    expected = set(columns)
+    if any(expected - set(row.features) for row in rows):
+        raise InputUnavailable("features_missing")
+    frame = pd.DataFrame([row.features for row in rows], columns=columns, index=index)
+    numeric = frame.apply(pd.to_numeric, errors="coerce")
+    values = numeric.to_numpy(dtype=float)
+    if not np.isfinite(values).all():
+        raise InputUnavailable("features_invalid")
+    return numeric
+
+
+def _write(engine, prepared, kind: str, values: dict, status: str | None = None) -> None:
     rows = [
         {
             "window_end": prepared.window_end,
             "kind": kind,
             "metric": metric,
             "value": value,
-            "status": prepared.status,
+            "status": prepared.status if status is None else status,
             "details": metric_details,
         }
         for metric, (value, metric_details) in values.items()
     ]
     with engine.begin() as conn:
         conn.execute(_insert_ignoring_conflicts(conn), rows)
+
+
+def _write_nulls(engine, prepared, kind: str, metrics: tuple[str, ...], details, status=None):
+    _write(engine, prepared, kind, {m: (None, details) for m in metrics}, status)
 
 
 def _reason(row) -> dict:
@@ -288,15 +323,28 @@ def _reference(engine, version: str, references: dict):
                 sa.select(monitoring_references).where(
                     monitoring_references.c.model_version == version
                 )
-            ).one()
-            numerical, categorical = list(ref.numerical_columns), list(ref.categorical_columns)
+            ).first()
             rows = conn.execute(
                 sa.select(monitoring_reference_rows.c.features).where(
                     monitoring_reference_rows.c.model_version == version
                 )
             ).all()
-        references[version] = (numerical, categorical, _features(rows, numerical + categorical))
-    return references[version]
+        try:
+            if ref is None:
+                raise InputUnavailable("reference_missing")
+            numerical, categorical = list(ref.numerical_columns), list(ref.categorical_columns)
+            frame = _features(rows, numerical + categorical, "reference_missing")
+            references[version] = (numerical, categorical, frame)
+        except InputUnavailable as exc:
+            references[version] = exc
+    cached = references[version]
+    if isinstance(cached, InputUnavailable):
+        raise cached
+    return cached
+
+
+DRIFT_METRICS = ("drift_share", "drifted_columns")
+CLASSIFICATION_METRICS = ("precision", "recall")
 
 
 def drift_pass(engine, prepared, references: dict) -> None:
@@ -307,22 +355,22 @@ def drift_pass(engine, prepared, references: dict) -> None:
         **_reason(prepared),
     }
     if prepared.status != "ok":
-        _write(
-            engine,
-            prepared,
-            DRIFT,
-            {"drift_share": (None, details), "drifted_columns": (None, details)},
-        )
+        _write_nulls(engine, prepared, DRIFT, DRIFT_METRICS, details)
         return
-    version = prepared.model_version
-    numerical, categorical, reference = _reference(engine, version, references)
-    with engine.connect() as conn:
-        rows = conn.execute(
-            sa.select(monitoring_window_rows.c.features).where(
-                monitoring_window_rows.c.window_end == prepared.window_end
-            )
-        ).all()
-    current = _features(rows, numerical + categorical)
+    try:
+        numerical, categorical, reference = _reference(engine, prepared.model_version, references)
+        with engine.connect() as conn:
+            rows = conn.execute(
+                sa.select(monitoring_window_rows.c.features).where(
+                    monitoring_window_rows.c.window_end == prepared.window_end
+                )
+            ).all()
+        current = _features(rows, numerical + categorical, "window_empty")
+    except InputUnavailable as exc:
+        logger.warning("window %s: drift unavailable (%s)", prepared.window_end, exc.code)
+        unavailable = {**details, "reason": exc.code}
+        _write_nulls(engine, prepared, DRIFT, DRIFT_METRICS, unavailable, UNAVAILABLE)
+        return
     result = drift_result(current, reference, numerical, categorical)
     full = {**details, "n_current": len(current), "n_reference": len(reference)}
     _write(
@@ -336,6 +384,21 @@ def drift_pass(engine, prepared, references: dict) -> None:
     )
 
 
+def _labelled(rows) -> pd.DataFrame:
+    """Scores and released labels of an ``ok`` performance pass, validated."""
+    if not rows:
+        raise InputUnavailable("labels_missing")
+    frame = pd.DataFrame(rows, columns=["score", "label"])
+    if not frame["label"].isin([0, 1]).all():
+        raise InputUnavailable("labels_invalid")
+    if frame["label"].nunique() < 2:
+        raise InputUnavailable("labels_single_class")
+    scores = pd.to_numeric(frame["score"], errors="coerce")
+    if not (np.isfinite(scores) & scores.between(0, 1)).all():
+        raise InputUnavailable("scores_invalid")
+    return frame
+
+
 def classification_pass(engine, prepared) -> None:
     """Write the ``classification`` rows of one performance pass."""
     details = {
@@ -345,12 +408,7 @@ def classification_pass(engine, prepared) -> None:
         **_reason(prepared),
     }
     if prepared.status != "ok":
-        _write(
-            engine,
-            prepared,
-            CLASSIFICATION,
-            {"precision": (None, details), "recall": (None, details)},
-        )
+        _write_nulls(engine, prepared, CLASSIFICATION, CLASSIFICATION_METRICS, details)
         return
     r, lab = monitoring_window_rows, monitoring_window_labels
     with engine.connect() as conn:
@@ -359,7 +417,16 @@ def classification_pass(engine, prepared) -> None:
             .join(lab, (lab.c.window_end == r.c.window_end) & (lab.c.posting_id == r.c.posting_id))
             .where(r.c.window_end == prepared.window_end)
         ).all()
-    result = classification_result(pd.DataFrame(rows, columns=["score", "label"]))
+    try:
+        labelled = _labelled(rows)
+    except InputUnavailable as exc:
+        logger.warning("window %s: classification unavailable (%s)", prepared.window_end, exc.code)
+        unavailable = {**details, "reason": exc.code}
+        _write_nulls(
+            engine, prepared, CLASSIFICATION, CLASSIFICATION_METRICS, unavailable, UNAVAILABLE
+        )
+        return
+    result = classification_result(labelled)
     full = {**details, "n": result["n"], "predicted_positive": result["predicted_positive"]}
     precision_details = (
         full if result["precision"] is not None else {**full, "reason": "no_predicted_positive"}
@@ -378,11 +445,41 @@ def calibrated_threshold(shares: list[float], q: float) -> float:
     return float(np.quantile(np.asarray(shares, dtype=float), q))
 
 
+def _calibration_inputs(engine, calibration, references: dict):
+    """Reference, population features and windows of a calibration, validated."""
+    version = calibration.model_version
+    numerical, categorical, reference = _reference(engine, version, references)
+    with engine.connect() as conn:
+        population = conn.execute(
+            sa.select(monitoring_calibration_rows).where(
+                monitoring_calibration_rows.c.model_version == version
+            )
+        ).all()
+        windows = conn.execute(
+            sa.select(monitoring_calibration_windows)
+            .where(monitoring_calibration_windows.c.model_version == version)
+            .order_by(monitoring_calibration_windows.c.window_index)
+        ).all()
+    features = _features(
+        population,
+        numerical + categorical,
+        "calibration_missing",
+        index=[r.posting_id for r in population],
+    )
+    if len(windows) != calibration.n_windows or any(
+        len(w.posting_ids) != calibration.window_size for w in windows
+    ):
+        raise InputUnavailable("calibration_incomplete")
+    known = set(features.index)
+    if any(not set(w.posting_ids) <= known for w in windows):
+        raise InputUnavailable("calibration_ids_missing")
+    return numerical, categorical, reference, features, windows
+
+
 def threshold_pass(engine, calibration, references: dict) -> None:
     """Write the drift-share threshold of one version, once, from its calibration windows."""
-    version = calibration.model_version
     row = {
-        "model_version": version,
+        "model_version": calibration.model_version,
         "metric": "drift_share",
         "q": calibration.q,
         "n_windows": calibration.n_windows,
@@ -391,29 +488,17 @@ def threshold_pass(engine, calibration, references: dict) -> None:
         "created_at": datetime.now(UTC),
     }
     details = {"evidently_version": EVIDENTLY_VERSION, **_reason(calibration)}
-    if calibration.status != "ok":
-        row |= {"value": None, "status": "unavailable", "details": details}
+    inputs = None
+    if calibration.status == "ok":
+        try:
+            inputs = _calibration_inputs(engine, calibration, references)
+        except InputUnavailable as exc:
+            logger.warning("version %s: threshold unavailable (%s)", row["model_version"], exc.code)
+            details |= {"reason": exc.code}
+    if inputs is None:
+        row |= {"value": None, "status": UNAVAILABLE, "details": details}
     else:
-        numerical, categorical, reference = _reference(engine, version, references)
-        with engine.connect() as conn:
-            population = conn.execute(
-                sa.select(monitoring_calibration_rows).where(
-                    monitoring_calibration_rows.c.model_version == version
-                )
-            ).all()
-            windows = conn.execute(
-                sa.select(monitoring_calibration_windows)
-                .where(monitoring_calibration_windows.c.model_version == version)
-                .order_by(monitoring_calibration_windows.c.window_index)
-            ).all()
-        if len(windows) != calibration.n_windows:
-            raise RuntimeError(f"version {version}: {len(windows)} calibration windows prepared")
-        columns = numerical + categorical
-        features = pd.DataFrame(
-            [r.features for r in population],
-            columns=columns,
-            index=[r.posting_id for r in population],
-        )
+        numerical, categorical, reference, features, windows = inputs
         started = time.monotonic()
         shares = [
             drift_result(features.loc[list(w.posting_ids)], reference, numerical, categorical)[
@@ -442,8 +527,10 @@ def _pending_thresholds(conn) -> list:
 def run_once(engine) -> tuple[int, int, int]:
     """Process every pending pass, then every pending calibration.
 
-    Returns ``(drift passes, classification passes, thresholds)`` written. A window or a
-    calibration whose computation fails is logged and left pending; the next run retries it.
+    Returns ``(drift passes, classification passes, thresholds)`` written, ``unavailable`` rows
+    included. Permanent input failures are written as ``unavailable`` by the passes themselves
+    (``InputUnavailable``); any other failure (database unreachable, an Evidently error) is
+    logged and left pending, and the next run retries it.
     """
     references: dict = {}
     done = [0, 0, 0]

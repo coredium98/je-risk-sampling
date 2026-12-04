@@ -14,8 +14,10 @@
 
 Every pass is written once: the pass row is inserted first with ``ON CONFLICT DO NOTHING`` and
 the rest of its transaction is skipped when it already existed. A pass that is not ready writes
-nothing. The performance pass measures the entries of its data pass, so an entry re-scored after
-its window was prepared stays in that window.
+nothing. The performance pass measures the entries of its data pass. A window holds the latest
+prediction per ``posting_id`` within the window, so it never changes once prepared; an entry
+re-scored later also appears in the later window. Below ``MIN_ENTRIES`` entries no model or
+bundle is loaded: the window is ``insufficient_data`` and keeps its entry ids and scores.
 
 The ``monitoring`` container (Evidently) reads the passes and writes the ``drift`` and
 ``classification`` metrics; see ``monitoring/app.py``.
@@ -27,6 +29,7 @@ Model code: like the API (``jerisk.api.model_holder``), this process has already
 
 import logging
 import os
+import resource
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -56,6 +59,7 @@ from jerisk.features.digits import (
 from jerisk.monitoring import tables as t
 from jerisk.monitoring.metrics import (
     DEFAULT_LABEL_DELAY_SEC,
+    MIN_ENTRIES,
     WINDOW_MINUTES,
     Window,
     WindowData,
@@ -157,7 +161,9 @@ def load_scoring_model(version: str) -> RiskModel:
 
 
 def load_version_bundle(version: str) -> ReferenceBundle:
-    """``load_reference_bundle``, with a missing version or bundle reported as unavailable."""
+    """``load_reference_bundle``, with a missing (``bundle_missing``) or malformed
+    (``bundle_invalid``) bundle, or a missing version (``model_missing``), reported as
+    unavailable; connection failures propagate and are retried."""
     _model_version(mlflow.MlflowClient(), version)
     try:
         return load_reference_bundle(version)
@@ -165,6 +171,11 @@ def load_version_bundle(version: str) -> ReferenceBundle:
         if isinstance(exc, FileNotFoundError) or _is_missing(exc):
             raise Unavailable("bundle_missing") from exc
         raise
+    except (ValueError, KeyError, TypeError) as exc:
+        # Decoding or layout of files already downloaded: invalid JSON, a missing key, a
+        # wrong digit-profile layout, an unreadable parquet (pyarrow's errors are ValueErrors).
+        # Connection failures surface as MlflowException or OSError above, never here.
+        raise Unavailable("bundle_invalid") from exc
 
 
 def check_holdout_identity(version: str, holdout_lines: pd.DataFrame) -> None:
@@ -189,6 +200,24 @@ def load_calibration_holdout(version: str, data_path: Path | None = None) -> pd.
 
 def _label_delay_sec() -> int:
     return int(os.environ.get("LABEL_DELAY_SEC", str(DEFAULT_LABEL_DELAY_SEC)))
+
+
+FEATURE_CHUNK_ROWS = 2_000
+
+
+def _insert_features(conn, table, features: pd.DataFrame, fixed: Callable[[str], dict]) -> None:
+    """Insert one row per entry of ``features`` (JSON ``features`` column), ``FEATURE_CHUNK_ROWS``
+    at a time, so a large table (the 40,851-entry reference) is never held as one list of
+    Python dicts."""
+    for start in range(0, len(features), FEATURE_CHUNK_ROWS):
+        chunk = features.iloc[start : start + FEATURE_CHUNK_ROWS]
+        conn.execute(
+            table.insert(),
+            [
+                {**fixed(str(pid)), "posting_id": str(pid), "features": record}
+                for pid, record in zip(chunk.index, as_json_records(chunk))
+            ],
+        )
 
 
 def _reference_exists(conn, version: str) -> bool:
@@ -216,11 +245,9 @@ def _insert_reference(conn, version: str, bundle: ReferenceBundle, now: datetime
     ).first()
     if inserted is None:
         return False
-    rows = [
-        {"model_version": version, "posting_id": str(posting_id), "features": features}
-        for posting_id, features in zip(reference.index, as_json_records(reference))
-    ]
-    conn.execute(t.monitoring_reference_rows.insert(), rows)
+    _insert_features(
+        conn, t.monitoring_reference_rows, reference, lambda pid: {"model_version": version}
+    )
     return True
 
 
@@ -265,13 +292,11 @@ def _insert_calibration(conn, version: str, calibration: Calibration, now: datet
     )
     if calibration.reason is not None:
         return
-    features = calibration.features
-    conn.execute(
-        t.monitoring_calibration_rows.insert(),
-        [
-            {"model_version": version, "posting_id": str(pid), "features": record}
-            for pid, record in zip(features.index, as_json_records(features))
-        ],
+    _insert_features(
+        conn,
+        t.monitoring_calibration_rows,
+        calibration.features,
+        lambda pid: {"model_version": version},
     )
     conn.execute(
         t.monitoring_calibration_windows.insert(),
@@ -329,6 +354,17 @@ def _unavailable_data_pass(engine, window, version, n, details, reason, now) -> 
     return True
 
 
+def _digit_metric(window: Window, metrics, bundle, details: dict) -> dict:
+    digit = metrics.digit
+    if digit is None:
+        reason = {"reason": metrics.digit_reason}
+        return _metric(window, DATA, "digit_mad", None, UNAVAILABLE, {**details, **reason})
+    threshold = {} if bundle is None else {"mad_threshold": bundle.mad_threshold}
+    return _metric(
+        window, DATA, "digit_mad", digit.mad, digit.status, {**details, "n": digit.n, **threshold}
+    )
+
+
 def data_pass(
     engine: Engine,
     window: Window,
@@ -339,7 +375,9 @@ def data_pass(
 ) -> bool:
     """Prepare ``window`` for Evidently and write its ``data`` metrics, once.
 
-    A permanent failure (``Unavailable``) writes the pass as ``unavailable`` with its reason;
+    A window below ``MIN_ENTRIES`` is ``insufficient_data`` without any model or bundle access:
+    its entries and scores are stored (for label coverage later) with empty features. A
+    permanent failure (``Unavailable``) writes the pass as ``unavailable`` with its reason;
     any other exception propagates and nothing is written.
     """
     with engine.connect() as conn:
@@ -349,62 +387,64 @@ def data_pass(
     n = len(data.entries)
     versions = {str(k): int(v) for k, v in data.entries["model_version"].value_counts().items()}
     details = {"model_version": version, "versions": versions}
-    try:
-        bundle, model = load_bundle(version), load_model(version)
-        if list(bundle.reference_features.columns) != model.feature_columns:
-            raise Unavailable("reference_mismatch")
-        try:
-            features = window_features(data.entries, model)
-        except ValueError as exc:
-            raise Unavailable("features_unavailable") from exc
-        try:
-            metrics = compute_data_metrics(data, bundle)
-        except ValueError as exc:
-            raise Unavailable("amounts_invalid") from exc
-    except Unavailable as exc:
-        logger.warning("window %s unavailable: %s", window.end, exc.code)
-        return _unavailable_data_pass(engine, window, version, n, details, exc.code, now)
-
-    calibration = None
-    if not reference_exists:
-        try:
-            calibration = prepare_calibration(model, load_holdout(version))
-        except Unavailable as exc:
-            calibration = Calibration(None, [], exc.code)
     scores = data.entries.set_index("posting_id")["score"]
 
+    if n < MIN_ENTRIES:
+        metrics = compute_data_metrics(data, None)
+        bundle, features, calibration = None, None, None
+    else:
+        try:
+            bundle, model = load_bundle(version), load_model(version)
+            if list(bundle.reference_features.columns) != model.feature_columns:
+                raise Unavailable("reference_mismatch")
+            try:
+                features = window_features(data.entries, model)
+            except ValueError as exc:
+                raise Unavailable("features_unavailable") from exc
+        except Unavailable as exc:
+            logger.warning("window %s unavailable: %s", window.end, exc.code)
+            return _unavailable_data_pass(engine, window, version, n, details, exc.code, now)
+        metrics = compute_data_metrics(data, bundle)
+        calibration = None
+        if not reference_exists:
+            try:
+                calibration = prepare_calibration(model, load_holdout(version))
+            except Unavailable as exc:
+                calibration = Calibration(None, [], exc.code)
+
     with engine.begin() as conn:
-        if _insert_reference(conn, version, bundle, now) and calibration is not None:
+        reference_written = bundle is not None and _insert_reference(conn, version, bundle, now)
+        if reference_written and calibration is not None:
             _insert_calibration(conn, version, calibration, now)
         if not _insert_pass(
             conn, window, DATA, version, metrics.drift_status, metrics.n_entries, now
         ):
             return False
-        rows = [
-            {
-                "window_end": window.end,
-                "posting_id": str(posting_id),
-                "score": float(scores.loc[posting_id]),
-                "features": record,
-            }
-            for posting_id, record in zip(features.index, as_json_records(features))
-        ]
-        conn.execute(t.monitoring_window_rows.insert(), rows)
-        digit = metrics.digit
+        if features is None:
+            rows = [
+                {
+                    "window_end": window.end,
+                    "posting_id": str(pid),
+                    "score": float(score),
+                    "features": {},
+                }
+                for pid, score in scores.items()
+            ]
+            conn.execute(t.monitoring_window_rows.insert(), rows)
+        else:
+            _insert_features(
+                conn,
+                t.monitoring_window_rows,
+                features,
+                lambda pid: {"window_end": window.end, "score": float(scores.loc[pid])},
+            )
         conn.execute(
             t.monitoring_metrics.insert(),
             [
                 _metric(
                     window, DATA, "n_entries", metrics.n_entries, metrics.drift_status, details
                 ),
-                _metric(
-                    window,
-                    DATA,
-                    "digit_mad",
-                    digit.mad,
-                    digit.status,
-                    {**details, "n": digit.n, "mad_threshold": bundle.mad_threshold},
-                ),
+                _digit_metric(window, metrics, bundle, details),
             ],
         )
     return True
@@ -606,3 +646,6 @@ def monitoring_flow() -> MonitoringRun:
         return run_monitoring_once(engine)
     finally:
         engine.dispose()
+        # Peak resident memory of this flow-run process (Linux reports kibibytes).
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        print(f"monitoring_flow peak RSS {peak / 1024:.0f} MiB", flush=True)
