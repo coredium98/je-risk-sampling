@@ -908,8 +908,13 @@ def test_digit_statistic_failure_keeps_the_window(engine, stream, run_once, monk
     assert metrics["n_entries"]["status"] == "ok"
 
 
+@pytest.mark.parametrize(
+    "digit_profile",
+    [{"profile": [0.1] * 9}, []],  # a missing key; a JSON root that is not an object
+    ids=["missing_digits", "list_root"],
+)
 def test_malformed_bundle_is_unavailable_and_later_versions_continue(
-    registry, engine, stream, model, parts, bundle, tmp_path
+    registry, engine, stream, model, parts, bundle, tmp_path, digit_profile
 ):
     from jerisk.registry import BUNDLE_DIR, _write_bundle
 
@@ -918,7 +923,7 @@ def test_malformed_bundle_is_unavailable_and_later_versions_continue(
     bundle_dir = tmp_path / "bad_bundle"
     bundle_dir.mkdir()
     _write_bundle(bundle, bundle_dir)
-    (bundle_dir / "digit_profile.json").write_text(json.dumps({"profile": [0.1] * 9}) + "\n")
+    (bundle_dir / "digit_profile.json").write_text(json.dumps(digit_profile) + "\n")
     with mlflow.start_run() as run:
         mlflow.set_tag("code_digest", code_digest(PACKAGE_DIR))
         mlflow.log_artifacts(str(bundle_dir), artifact_path=BUNDLE_DIR)

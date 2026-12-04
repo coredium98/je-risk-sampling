@@ -283,6 +283,9 @@ def _features(rows, columns: list[str], empty_code: str, index=None) -> pd.DataF
     """Feature rows as a numeric frame of ``columns``, validated."""
     if not rows:
         raise InputUnavailable(empty_code)
+    if any(not isinstance(row.features, dict) for row in rows):
+        # A stored JSON null, list or scalar can never be a feature row: permanent, not retried.
+        raise InputUnavailable("features_invalid")
     expected = set(columns)
     if any(expected - set(row.features) for row in rows):
         raise InputUnavailable("features_missing")

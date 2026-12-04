@@ -369,6 +369,8 @@ def test_a_run_is_registered_at_most_once(mlflow_tmp, tiny_parts):
         {"digits": list(range(9)), "profile": [1 / 9] * 9},
         {"digits": list(range(1, 10)), "profile": [1 / 8] * 8},
         {"profile": [1 / 9] * 9},
+        [],  # PR #20 review: a JSON root that is not an object is a layout error too
+        None,
     ],
 )
 def test_digit_profile_layout_is_checked(payload):
