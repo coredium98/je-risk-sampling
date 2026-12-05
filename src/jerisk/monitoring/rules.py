@@ -11,11 +11,12 @@ and the drift share is strictly above it. The first-digit test never triggers: a
 the triggering window is recorded as ``digit_fail``, as context only.
 
 Claim: ``claim_window`` records a ``claimed`` event per window (``UNIQUE(window_end)``), under
-a Postgres advisory lock, unless a recent event blocks it (the cooldown): a ``trained`` event
-finished within the cooldown or a ``claimed`` event younger than ``CLAIM_EXPIRY``, both counted
-back from the claim's own clock (the database clock, read under the lock), not from the
-monitoring run's start time. ``failed``
-events never block, and neither do stale claims (a training run that died without reporting).
+a Postgres advisory lock, unless a recent event blocks it (the cooldown): a ``trained`` or
+``failed`` event finished within the cooldown (owner decision 2026-12-05: a failure waits the
+same 15 minutes as a success, so a deterministic failure is not retried every window), or a
+``claimed`` event younger than ``CLAIM_EXPIRY``, all counted back from the claim's own clock
+(the database clock, read under the lock), not from the monitoring run's start time. Stale
+claims never block (a training run that died without reporting).
 
 Training data: ``released_training_lines`` rebuilds the stored entries whose ground truth was
 released by the event's ``claimed_at``, one row per stored line, with the entry's label and
@@ -173,9 +174,9 @@ def claim_window(
     event committed by a concurrent run or a training run that finished while this monitoring
     run was busy is always counted.
 
-    None when the window already has an event, or when a ``trained`` event finished less than
-    ``cooldown`` ago or a ``claimed`` event is younger than ``CLAIM_EXPIRY`` (strictly: an
-    event exactly that old no longer blocks). Events dated after the reference time block too.
+    None when the window already has an event, or when a ``trained`` or ``failed`` event
+    finished less than ``cooldown`` ago or a ``claimed`` event is younger than
+    ``CLAIM_EXPIRY`` (strictly: an event exactly that old no longer blocks). Events dated after the reference time block too.
 
     Isolation: the advisory lock orders concurrent claims only under READ COMMITTED (the
     Postgres default, used by every engine here). Each statement then sees the rows committed
@@ -202,7 +203,7 @@ def claim_window(
         blocking = conn.execute(
             sa.select(e.c.id).where(
                 sa.or_(
-                    sa.and_(e.c.state == TRAINED, e.c.finished_at > at - cooldown),
+                    sa.and_(e.c.state.in_([TRAINED, FAILED]), e.c.finished_at > at - cooldown),
                     sa.and_(e.c.state == CLAIMED, e.c.claimed_at > at - CLAIM_EXPIRY),
                 )
             )

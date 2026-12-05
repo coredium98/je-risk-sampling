@@ -349,15 +349,21 @@ deployment without waiting (`run_deployment(..., timeout=0)`), so training never
 monitoring slot. If the submission fails, the event becomes `failed` with `submit_failed` and the
 monitoring run carries on.
 
-Cooldown: no window is claimed while a `trained` event finished less than 15 minutes ago or a
-`claimed` event is less than 60 minutes old. `failed` events never block, and neither does an
-older claim, so a training run that died without reporting does not stop retraining for good.
+Cooldown: no window is claimed while a `trained` or `failed` event finished less than 15
+minutes ago, or a `claimed` event is less than 60 minutes old. These ages are measured from the
+claim's own time, read from the database clock under the lock. A failure (`submit_failed`,
+`training_failed`, `no_released_labels`) waits the same 15 minutes as a success, so a failure
+that would repeat is not retried on every window. An older claim never blocks, so a training
+run that died without reporting does not stop retraining for good. A claimed window keeps its
+event and is never claimed again.
 
 Released labels only: the training run reads the stored entries whose ground truth was released
 by the event's `claimed_at`, one row per stored line with the entry's label and marking
 (injected entries included). They join the training part of the R and RT tier sets, as in
 `training_flow`; the frozen 2023 holdout does not change. The event then becomes `trained`, with
-the MLflow run, the new version and `promoted`, or `failed` with `training_failed`.
+the MLflow run, the new version and `promoted`, or `failed` with `training_failed`. When no
+label was released by the claim, nothing is trained and the event is `failed` with
+`no_released_labels`.
 
 Retrained is not promoted: every retraining registers a new version of `je-risk`, and the
 promotion gate moves the `production` alias only when the candidate's holdout top-K hit rate is
