@@ -1,6 +1,11 @@
 {% extends "base.html" %}
 {% block title %}Score feedback{% endblock %}
+{% block styles %}
+    .feedback { max-width: 40rem; }
+    .feedback > p[role="status"] { font-family: "Iowan Old Style", Georgia, serif; font-size: 1.2rem; font-weight: 700; margin: 0 0 .6rem; }
+{% endblock %}
 {% block content %}
+<div class="paper feedback">
 {% if saved %}
   <p role="status">Feedback recorded.</p>
   <a href="{{ url_for('index') }}">Return to the score form</a>
@@ -8,4 +13,5 @@
   {% for message in messages %}<p class="error" role="alert">{{ message }}</p>{% endfor %}
   {% include "feedback_form.html" %}
 {% endif %}
+</div>
 {% endblock %}

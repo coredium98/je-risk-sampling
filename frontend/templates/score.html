@@ -29,21 +29,60 @@
     </td>
   </tr>
 {% endmacro %}
+{% block styles %}
+    .workspace { display: grid; grid-template-columns: 1.15fr .85fr; gap: 0 2rem; align-items: start; }
+    .workspace > .entry { grid-column: 1; grid-row: 1; }
+    .workspace > .result, .workspace > .placeholder { grid-column: 2; grid-row: 1; position: sticky; top: 1rem; }
+    .placeholder p { margin: 0; color: #635e51; font-family: "Iowan Old Style", Georgia, serif; font-style: italic; }
+
+    .verdict { display: flex; flex-direction: column-reverse; align-items: flex-start; gap: .45rem; margin: 0 0 .4rem; }
+    .score { font-family: "Iowan Old Style", Georgia, serif; font-size: 3rem; line-height: 1.1; font-variant-numeric: tabular-nums; }
+    .stamp { display: inline-block; border: 2px solid currentColor; font-weight: 700; padding: .15rem .6rem; transform: rotate(-2deg); letter-spacing: .08em; font-size: .8rem; text-transform: uppercase; }
+    .stamp.band-low { color: #2f6b3a; }
+    .stamp.band-review { color: #8a6200; border-color: #b8860b; }
+    .stamp.band-high { color: #8a1c1c; }
+    .verdict .sep { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+    #contributions { margin: 0; padding: 0; list-style-position: inside; font-size: .9rem; }
+    #contributions li { padding: .4rem 0; border-bottom: 1px dotted #bdb7a8; overflow: hidden; }
+    #contributions .factor-value { float: right; margin-left: 1rem; font-variant-numeric: tabular-nums; }
+
+    .result form { margin-top: 1.4rem; }
+    .result p { margin: .5rem 0 0; }
+    .result p:not(.small) { font-size: .9rem; }
+    .result p.small { margin-top: .5rem; }
+
+    .lines-table, .lines-table tbody { display: block; }
+    #lines tr { display: grid; grid-template-columns: 1.1fr 1.2fr 1fr .8fr; gap: .5rem .75rem; margin-bottom: .5rem; }
+    #lines td { display: block; padding: 0; border: 0; min-width: 0; }
+    #lines tr + tr label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+    @media (max-width: 900px) {
+      .workspace { grid-template-columns: 1fr; }
+      .workspace > .entry, .workspace > .result { grid-column: 1; grid-row: auto; position: static; }
+      .workspace > .placeholder { display: none; }
+    }
+    @media (max-width: 600px) {
+      #lines tr { grid-template-columns: 1fr 1fr; padding-bottom: .6rem; border-bottom: 1px dotted #bdb7a8; margin-bottom: .6rem; }
+      #lines tr + tr label { position: static; width: auto; height: auto; overflow: visible; clip: auto; white-space: normal; }
+    }
+{% endblock %}
 {% block content %}
 {% if banner == "warming" %}
   <div class="banner warming" role="status">Model warming up. Please try again in a moment.</div>
 {% elif banner == "unavailable" %}
   <div class="banner unavailable" role="alert">The scoring service is unavailable, please retry.</div>
 {% endif %}
+<div class="workspace">
 {% if result %}
   <section class="result" aria-labelledby="result-title">
     <h2 id="result-title">Risk score</h2>
-    <p><strong>{{ result.percent }}</strong> &mdash; {{ result.label }}</p>
+    <p class="verdict"><span class="score">{{ result.percent }}</span><span class="sep"> &mdash; </span><span class="stamp band-{{ result.band }}">{{ result.label }}</span></p>
     {% if result.contributions is not none %}
       <h3>Selected upward factors</h3>
       {% if result.contributions %}
         <ol id="contributions">
-          {% for item in result.contributions %}<li>{{ item.label|visible }}{% if item.value is not none %}: {{ item.value }}{% endif %}</li>{% endfor %}
+          {% for item in result.contributions %}<li><span class="factor-label">{{ item.label|visible }}{% if item.value is not none %}:{% endif %}</span>{% if item.value is not none %} <span class="factor-value">{{ item.value }}</span>{% endif %}</li>{% endfor %}
         </ol>
         <p class="small">These factors increased the model’s score relative to its baseline. Other factors can offset them.</p>
       {% else %}
@@ -56,28 +95,39 @@
     {% if result.model_version %}<p class="small">Model version {{ result.model_version }}</p>{% endif %}
     {% with posting_id=result.posting_id, reason="" %}{% include "feedback_form.html" %}{% endwith %}
   </section>
+{% else %}
+  <aside class="paper placeholder" aria-label="Result">
+    <p>Score an entry to see its risk and the factors behind it.</p>
+  </aside>
 {% endif %}
+<div class="paper entry">
 {% for message in general_errors %}<p class="error" role="alert">{{ message }}</p>{% endfor %}
 <form method="post" action="/">
   <fieldset{% if disabled %} disabled{% endif %}>
     <legend>Entry</legend>
+    <div class="field-grid">
     {% for name, label, kind in [("posting_id", "Posting ID (optional)", "text"), ("posting_date", "Posting date", "date"), ("document_date", "Document date", "date"), ("entered_date", "Entered at", "datetime-local"), ("user", "User", "text"), ("text", "Description", "text")] %}
+      <div class="field">
       <label for="{{ name }}">{{ label }}</label>
       <input id="{{ name }}" name="{{ name }}" type="{{ kind }}" value="{{ header[name] }}"{% if name == "posting_date" %} min="{{ period_start }}" max="{{ period_end }}" aria-describedby="posting_date_hint"{% endif %}>
       {% if name == "posting_date" %}<p class="small" id="posting_date_hint">Audited period: {{ period_start[:4] }}&ndash;{{ period_end[:4] }}</p>{% endif %}
       {{ field_errors(name) }}
+      </div>
     {% endfor %}
+    </div>
     <h2>Lines</h2>
     {{ field_errors("lines") }}
-    <table>
+    <table class="lines-table">
       <tbody id="lines">
         {% for line in lines %}{{ line_row(loop.index0, line) }}{% endfor %}
       </tbody>
     </table>
-    <p><button type="button" id="add-line">Add line</button></p>
-    <button type="submit">Score entry</button>
+    <p class="actions"><button type="button" id="add-line" class="ghost">Add line</button>
+    <button type="submit">Score entry</button></p>
   </fieldset>
 </form>
+</div>
+</div>
 <script>
   document.getElementById("add-line").addEventListener("click", function () {
     var body = document.getElementById("lines");
