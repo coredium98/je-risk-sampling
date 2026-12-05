@@ -221,6 +221,32 @@ def test_incapable_package_keeps_previous_version(registry, rt_model, monkeypatc
     assert holder.version == previous
 
 
+def test_incapable_package_is_downloaded_and_counted_once(registry, rt_model, monkeypatch):
+    from prometheus_client import CollectorRegistry
+
+    from jerisk.api.model_holder import ModelHolder
+
+    previous = register(rt_model)
+    holder = ModelHolder(60, registry=CollectorRegistry())
+    assert holder.refresh()
+    register(ConstantModel(0.5))
+    monkeypatch.setattr(ConstantModel, "explain_features", None)
+    original_load = mlflow.pyfunc.load_model
+    loads = 0
+
+    def counted_load(*args, **kwargs):
+        nonlocal loads
+        loads += 1
+        return original_load(*args, **kwargs)
+
+    monkeypatch.setattr(mlflow.pyfunc, "load_model", counted_load)
+    assert not holder.refresh()
+    assert not holder.refresh()
+    assert loads == 1
+    assert holder.refresh_failures._value.get() == 1
+    assert holder.version == previous
+
+
 def test_score_form_uses_reloaded_model(client):
     import httpx
     from test_frontend import VALID_FORM, make_app, post_form

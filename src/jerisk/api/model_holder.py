@@ -5,7 +5,9 @@ then every ``refresh_seconds``. When the version changed, it loads the immutable
 ``models:/je-risk/<version>`` and swaps ``(model, version, run_id)`` together under a lock, so a
 request never sees a model with another version's number. When resolving, checking or loading
 fails, it keeps serving the previous model (or stays not ready when there is none), increments
-``api_model_refresh_failures_total`` and logs the reason; the next tick tries again.
+``api_model_refresh_failures_total`` and logs the reason. Transient failures are retried. A code
+identity or interface refusal is permanent for that version and tag, so it is counted and logged
+once while the alias stays there.
 
 Code identity (serving note from Task 4b): each registered version bundles the ``jerisk``
 source it was trained with (``code_paths``) and its run carries a ``code_digest`` tag, the
@@ -43,6 +45,10 @@ class ServedModel(NamedTuple):
 
 class CodeMismatchError(RuntimeError):
     """A registered version was built from other ``jerisk`` code than the running one."""
+
+
+class ModelInterfaceError(RuntimeError):
+    """A registered version permanently lacks the interactive scoring interface."""
 
 
 class ModelHolder:
@@ -112,9 +118,9 @@ class ModelHolder:
             return True
         run_id = client.get_model_version(REGISTERED_MODEL, version).run_id
         tag = client.get_run(run_id).data.tags.get("code_digest") if run_id else None
+        if self._refused == (version, tag):
+            return False  # same permanent refusal as last tick: already counted and logged
         if tag != self.running_digest:
-            if self._refused == (version, tag):
-                return False  # same refusal as last tick: already counted and logged
             self._refused = (version, tag)
             raise CodeMismatchError(
                 f"version {version} was built from jerisk code with digest {tag!r}, "
@@ -126,7 +132,8 @@ class ModelHolder:
             callable(getattr(package, name, None))
             for name in ("score_with_features", "explain_features")
         ):
-            raise TypeError(f"version {version} lacks the interactive scoring interface")
+            self._refused = (version, tag)
+            raise ModelInterfaceError(f"version {version} lacks the interactive scoring interface")
         now = str(client.get_model_version_by_alias(REGISTERED_MODEL, PRODUCTION_ALIAS).version)
         if now != version:  # production moved while the files downloaded (e.g. a rollback)
             logger.info(
