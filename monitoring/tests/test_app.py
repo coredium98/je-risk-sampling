@@ -80,6 +80,7 @@ def prepare(
             {
                 "window_end": end,
                 "kind": "data",
+                "n_entries": 0 if window is None else len(window),
                 "model_version": version,
                 "status": status,
                 "details": details or {},
@@ -99,7 +100,13 @@ def prepare_performance(engine, scores, labels, status="ok", end=WINDOW_END):
     with engine.begin() as conn:
         conn.execute(
             app.monitoring_passes.insert(),
-            {"window_end": end, "kind": "performance", "model_version": "1", "status": status},
+            {
+                "window_end": end,
+                "kind": "performance",
+                "n_entries": len(scores),
+                "model_version": "1",
+                "status": status,
+            },
         )
         conn.execute(
             app.monitoring_window_rows.insert(),
@@ -504,7 +511,13 @@ def test_ok_performance_pass_without_labels_is_unavailable(engine):
     with engine.begin() as conn:
         conn.execute(
             app.monitoring_passes.insert(),
-            {"window_end": WINDOW_END, "kind": "performance", "model_version": "1", "status": "ok"},
+            {
+                "window_end": WINDOW_END,
+                "kind": "performance",
+                "n_entries": 0,
+                "model_version": "1",
+                "status": "ok",
+            },
         )
     assert app.run_once(engine) == (0, 1, 0)
     rows = metrics(engine, "classification")
@@ -949,6 +962,7 @@ def test_window_under_the_reserved_unknown_version_is_unavailable_without_a_refe
                     "window_end": WINDOW_END,
                     "kind": kind,
                     "model_version": "unknown",
+                    "n_entries": 0,
                     "status": "unavailable",
                     "details": reason if kind == "data" else {"reason": "data_pass_unavailable"},
                 }
@@ -990,3 +1004,68 @@ def test_processing_failures_of_a_run_are_summarised_as_one_error(
     with caplog.at_level("ERROR", logger="monitoring"):
         assert app.run_once(engine) == (0, 0, 0)
     assert not [r for r in caplog.records if r.getMessage().startswith("run summary:")]
+
+
+# A performance pass prepared after row loss can already carry the reduced count.
+@pytest.mark.parametrize(
+    ("remaining", "performance_count"), [(449, 449), (449, 450), (40, 450), (0, 450)]
+)
+def test_missing_window_rows_publish_no_evidently_measure(
+    engine, frames, kinds, monkeypatch, remaining, performance_count
+):
+    window = frames["clean"].head(450)
+    assert remaining < len(window)
+    prepare(engine, kinds, frames["reference"], window)
+    with engine.begin() as conn:
+        # Label every entry before removing rows, as if a prepared handoff were damaged.
+        conn.execute(
+            app.monitoring_passes.insert(),
+            {
+                "kind": "performance",
+                "window_end": WINDOW_END,
+                "model_version": "1",
+                "n_entries": performance_count,
+                "status": "ok",
+                "details": {},
+            },
+        )
+        conn.execute(
+            app.monitoring_window_labels.insert(),
+            [
+                {"window_end": WINDOW_END, "posting_id": f"w{i}", "label": i % 2}
+                for i in range(len(window))
+            ],
+        )
+        conn.execute(
+            app.monitoring_window_rows.delete().where(
+                app.monitoring_window_rows.c.posting_id.not_in([f"w{i}" for i in range(remaining)])
+            )
+        )
+
+    def unexpected(*args):
+        pytest.fail("Evidently was called with incomplete window rows")
+
+    monkeypatch.setattr(app, "drift_result", unexpected)
+    monkeypatch.setattr(app, "classification_result", unexpected)
+    assert app.run_once(engine) == (1, 1, 0)
+    for kind, names in (
+        ("drift", app.DRIFT_METRICS),
+        ("classification", app.CLASSIFICATION_METRICS),
+    ):
+        rows = metrics(engine, kind)
+        assert set(rows) == set(names)
+        for row in rows.values():
+            assert (row["value"], row["status"], row["details"]["reason"]) == (
+                None,
+                "unavailable",
+                "window_rows_incomplete",
+            )
+    assert app.run_once(engine) == (0, 0, 0)
+
+
+def test_unreleased_labels_do_not_count_as_missing_window_rows(engine):
+    scores = [0.9, 0.1] * 200
+    prepare_performance(engine, scores, [1, 0] * 150)
+    assert app.run_once(engine) == (0, 1, 0)
+    for row in metrics(engine, "classification").values():
+        assert (row["status"], row["value"], row["details"]["n"]) == ("ok", 1.0, 300)
