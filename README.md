@@ -618,7 +618,7 @@ event counts per process. Repeat decisions increment these counters.
 
 **FastAPI** serves the model (`src/jerisk/api/`): `POST /score`, `POST /sample`, `GET /sample/{id}` and its `.md` form, `POST /feedback`, `GET /health` and `GET /metrics`. It holds one immutable model version in memory and refreshes it from the registry.
 
-**Flask frontend** (`frontend/app.py`, [localhost:8080](http://localhost:8080)) is the auditor's interface: score an entry, review it with Accept or Overrule and a reason, and [build a sample](#build-a-sample).
+**Flask frontend** (`frontend/app.py`, [localhost:8080](http://localhost:8080)) is the auditor's interface: score an entry and see up to three selected upward factors for LightGBM, review it with Accept or Overrule and a reason, and [build a sample](#build-a-sample).
 
 **Traffic simulator** (`simulator/`) replays the 2024 ledger through the API at three entries per second, stores each entry's ground truth right after scoring with a delayed release time (`released_at`), and can inject manipulated entries on demand. See [Traffic simulator](#traffic-simulator).
 
