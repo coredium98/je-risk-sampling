@@ -337,32 +337,94 @@ Follow it with `docker compose logs -f monitoring`.
 
 At the end of each monitoring run, the `flows` container applies the retraining rule
 (`jerisk.monitoring.rules`). It fires exactly when the "Possible manipulation — investigate"
-population alert would. The latest window with an `ok` data pass and an `ok` drift share must be
-at most 15 minutes old, have at least 600 entries and a known model version, and follow a data
-pass of the same version 5 minutes earlier. Its drift share must be strictly above that
-version's `drift_share` threshold (status `ok`, `alerts = true`). The first-digit test never
-triggers retraining: a digit `fail` on the triggering window is only recorded, as the reason
-`digit_fail`.
+population alert would at the moment of the claim, judged by the database clock once the claim
+lock is held. The latest window with an `ok` data pass and an `ok` drift share must be at most
+15 minutes old at that moment, have at least 600 entries and a known model version, and follow a
+data pass of the same version 5 minutes earlier. Its drift share must be strictly above that
+version's `drift_share` threshold (status `ok`, `alerts = true`). A measurement that expires,
+or a newer normal measurement that lands, while the run waits for the lock prevents the claim.
+The first-digit test never triggers retraining: a digit `fail` on the triggering window is only
+recorded, as the reason `digit_fail`.
 
-Claim: the monitoring run writes a `claimed` row in `retraining_events` (one per window,
-`UNIQUE(window_end)`, under a Postgres advisory lock). It then submits the `training`
-deployment without waiting (`run_deployment(..., timeout=0)`), so training never holds the
-monitoring slot. If the submission fails, the event becomes `failed` with `submit_failed` and the
-monitoring run carries on.
+Claim: in one transaction under a Postgres advisory lock, the monitoring run reads the database
+clock (`clock_timestamp()`, after the lock wait), decides, and writes a `claimed` row in
+`retraining_events` (one per window, `UNIQUE(window_end)`).
+
+States: `claimed` → `submitted` → `training` → `trained` | `failed`.
+
+- `claimed`: decided, not yet accepted by Prefect.
+- `submitted`: Prefect returned the flow run (`flow_run_id`, `submitted_at`) of this `attempt`.
+- `training`: a worker owns the event (`started_at`, its own `flow_run_id`, then the MLflow
+  `run_id`).
+- `trained`: the version is registered (`new_version`, `promoted`).
+- `failed`: a literal code is appended to `reasons`.
+
+Submission: the monitoring run starts the `training` deployment without waiting
+(`run_deployment(..., timeout=0)`), so training never holds the monitoring slot. Its parameters
+are the event id, `claimed_at` and `attempt`, and its idempotency key is
+`retraining-event-{id}-{claimed_at}-{attempt}`, so Prefect returns the existing run when the
+same attempt is submitted again. A definitive refusal (the deployment is missing, or a 4xx other
+than 408 or 429) marks the event `failed` with `submit_failed`. A connection error, a timeout, a
+5xx, 408 or 429 leaves it `claimed`.
+
+Reconciliation: every monitoring run first settles the events in progress, then decides, then
+submits.
+
+- Every `claimed` event whose claim has not expired is submitted with its current key. That
+  covers a new claim, a claim whose reply was lost, a submission that failed or whose reply was
+  lost, and a resubmitted attempt.
+- A `submitted` or `training` event whose flow run has ended, or whose claim has expired, is
+  looked up in MLflow by its tags (`retraining_event_id`, `retraining_claimed_at`). If a
+  version is found, the event becomes `trained` from it, even when the worker's own final write
+  was lost. Otherwise:
+  - an expired claim gives `claim_expired`;
+  - a run that ended with the event still `submitted` is resubmitted with the next attempt;
+  - a run that ended while `training` gives `training_lost`.
+
+A `submitted` event is left behind when the worker gave it back after a transient failure, or
+when the run ended before it started.
+
+Attempts: one event is submitted at most 3 times (`MAX_ATTEMPTS`), always with the same
+`claimed_at`, which is the training cutoff. After the third, it is `failed` with
+`retries_exhausted`.
+
+Ownership: before reading any data, the worker takes the event in one conditional update. The
+event must be `claimed` or `submitted`, with the worker's `claimed_at` and `attempt`, and its
+claim must not have expired by the database clock. Otherwise the worker trains nothing and fails
+with one of these codes:
+
+- `claim_expired`: the claim expired; the event is marked failed if it was still waiting;
+- `retraining_event_already_started`: another run owns or trained it, which covers a rerun
+  after a lost final write;
+- `retraining_event_superseded`: another `claimed_at` (a database reset) or attempt;
+- `retraining_event_invalid`: anything else.
+
+The worker checks ownership again once the experiments have selected a run and again just
+before registration. If the check fails, nothing is registered.
 
 Cooldown: no window is claimed while a `trained` or `failed` event finished less than 15
-minutes ago, or a `claimed` event is less than 60 minutes old. These ages are measured from the
-claim's own time, read from the database clock under the lock. A failure (`submit_failed`,
-`training_failed`, `no_released_labels`) waits the same 15 minutes as a success, so a failure
-that would repeat is not retried on every window. An older claim never blocks, so a training
-run that died without reporting does not stop retraining for good. A claimed window keeps its
-event and is never claimed again.
+minutes ago, or a `claimed`, `submitted` or `training` event is less than 60 minutes old
+(`CLAIM_EXPIRY`). These ages are measured from the claim's own time, read from the database
+clock under the lock. A failure waits the same 15 minutes as a success, so a failure that would
+repeat is not retried on every window. Failures include `submit_failed`, `training_failed`,
+`no_released_labels`, `claim_expired`, `training_lost` and `retries_exhausted`. An expired event
+never blocks, so a training run that died without reporting does not stop retraining for good.
+A claimed window keeps its event and is never claimed again. Training must finish within 60
+minutes of the claim; a run that is still training after that registers nothing.
+
+Decision errors: a permanent error while judging a window is recorded once in
+`retraining_decision_errors` as `(window_end, 'decision_failed')`, with a unique index on
+`(window_end, code)`, and the run ends Failed. Later runs skip that window and judge the
+previous measured one, or a newer one. A permanent error before any window is identified is
+recorded with `window_end` null, at most once per hour, and every such run ends Failed. A
+transient error records nothing and is decided again next run.
 
 Released labels only: the training run reads the stored entries whose ground truth was released
 by the event's `claimed_at`, one row per stored line with the entry's label and marking
-(injected entries included). They join the training part of the R and RT tier sets, as in
-`training_flow`; the frozen 2023 holdout does not change. The event then becomes `trained`, with
-the MLflow run, the new version and `promoted`, or `failed` with `training_failed`. When no
+(injected entries included). A transient read error is retried 3 times. If the error persists,
+the event goes back to `submitted` and the next attempt reads with the same cutoff. The lines
+join the training part of the R and RT tier sets, as in `training_flow`; the frozen 2023 holdout
+does not change. The event then becomes `trained` or `failed` with `training_failed`. When no
 label was released by the claim, nothing is trained and the event is `failed` with
 `no_released_labels`.
 
@@ -395,6 +457,40 @@ ALTER TABLE monitoring_thresholds ALTER COLUMN alerts DROP DEFAULT;
 ```
 
 A volume with the earlier schema (no `indicator_columns`) still needs `docker compose down -v`.
+
+A volume created from `main` before the retraining reconciliation (PR #31) has
+`retraining_events` with only the states `claimed`, `trained` and `failed`, and no
+`retraining_decision_errors` table. The new code reads that table in every retraining decision
+and writes the new columns, so on such a volume the retraining step is expected to fail on every
+monitoring run (not reproduced). Bring the volume up to date once before starting the new
+images, in
+`docker compose exec postgres psql -U jerisk -d jerisk` (checked on 2026-12-05: the result
+matches a fresh `db/init.sql` on Postgres 16):
+
+```sql
+BEGIN;
+ALTER TABLE retraining_events DROP CONSTRAINT retraining_events_state_check;
+ALTER TABLE retraining_events ADD CONSTRAINT retraining_events_state_check
+    CHECK (state IN ('claimed', 'submitted', 'training', 'trained', 'failed'));
+ALTER TABLE retraining_events
+    ADD COLUMN attempt smallint NOT NULL DEFAULT 1,
+    ADD COLUMN flow_run_id text,
+    ADD COLUMN submitted_at timestamptz,
+    ADD COLUMN started_at timestamptz;
+CREATE TABLE retraining_decision_errors (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    occurred_at timestamptz NOT NULL,
+    window_end timestamptz,
+    code text NOT NULL,
+    details jsonb NOT NULL DEFAULT '{}'
+);
+CREATE UNIQUE INDEX retraining_decision_errors_window_code
+    ON retraining_decision_errors (window_end, code);
+COMMIT;
+```
+
+Alternatively, `docker compose down -v` recreates the volumes from `db/init.sql`; this deletes
+the stack's data.
 
 #### See the drift alert
 
