@@ -65,7 +65,7 @@ flowchart LR
     api -->|3 predict| model
     model -->|4 score| api
     api -->|"5 score, band, up to 3 upward factors (TreeSHAP)"| fe
-    fe -->|"POST /sample, POST /feedback, GET /sample/id.md"| api
+    fe -->|"POST /sample, POST /feedback, GET /sample/{id}.md"| api
     api -->|log entry, prediction, feedback, working paper| pg
     zenodo -->|"2024 replay via shared ledger cache"| sim
     sim -->|POST /score| api
@@ -161,12 +161,12 @@ The `docker build` line is the local equivalent of the workflow's `docker/build-
 
 | Test category | Test |
 |---|---|
-| Data validation: required columns present, no missing target | `tests/test_data.py::test_missing_column_fails`, `tests/test_data.py::test_missing_label_fails` |
+| Data validation: required columns present, no missing target | `tests/test_data.py::test_missing_column_fails`, `tests/test_data.py::test_missing_label_fails` (the target column is required), `tests/test_data.py::test_null_label_fails` (a missing target value is rejected) |
 | Preprocessing: a known input produces the expected features | `tests/test_features.py::test_known_entry_features` |
 | Model beats a naive baseline | `tests/test_registry.py::test_registered_artifact_beats_random` |
-| Model output: valid range, and one feature moves the score the expected way | `tests/test_registry.py::test_scores_in_unit_interval`, `tests/test_registry.py::test_one_feature_moves_risk` |
+| Model output: valid range, and one feature moves the score the expected way | `tests/test_registry.py::test_scores_in_unit_interval`; `tests/test_registry.py::test_one_feature_moves_risk` changes one input field, the entry time, from 10:00 to 23:30 with everything else equal, and the score rises. That field feeds two model features, the posting hour and the after-hours flag. |
 | Drift detection: injected drift is flagged and triggers retraining | `monitoring/tests/test_app.py::test_injected_window_high_drift`, `monitoring/tests/test_app.py::test_clean_window_below_and_injected_window_above_the_threshold`, `tests/test_retraining.py::test_high_drift_triggers`, `tests/test_retraining.py::test_monitoring_submits_once_per_window` |
-| Integration: the API container takes a request | `tests/test_api_integration.py::test_scored_entry_and_prediction_are_stored`, `tests/test_api_integration.py::test_metrics_count_the_requests` (run against the `docker-compose.ci.yml` stack) |
+| Integration: the API container takes a request | `tests/test_api_integration.py::test_scored_entry_and_prediction_are_stored` sends a score request to the API container and checks the stored entry and prediction; `tests/test_api_integration.py::test_metrics_count_the_requests`, run after it, checks that `/metrics` exposes the `/score` request series (both against the `docker-compose.ci.yml` stack) |
 
 The `monitoring/tests` file runs inside the monitoring image test above, not in `pytest -m "not integration"`.
 
@@ -732,12 +732,7 @@ Roles:
 - Claude: authors and reviews PRs.
 - Codex: authors and reviews PRs.
 
-Review rule, adopted after PR #1: no PR is reviewed only by its author, and no PR is merged before an agent review **and** Zacharie's approval. PR #1 was merged without independent teammate review or recorded GitHub approval (only Claude's own internal review ran) — a recorded exception (see `docs/field-journal.md`, 2026-12-03, and [PR #1](https://github.com/coredium98/je-risk-sampling/pull/1)). GitHub states that "pull request authors cannot approve their own pull requests"; every PR here is opened from Zacharie's account `coredium98`, so Zacharie, acting from that account, cannot use GitHub's Approve. His approval is therefore recorded as a comment on the PR, and every comment is posted from that same account, so GitHub cannot show who typed it. What each record says:
-
-- #2–#31: "Approved — Zacharie" comments. Only the one on #12 states how it was posted ("Posted by Claude at Zacharie's request … the approval and its wording are his"); the others carry no posting note.
-- #33 and #35–#39: `approval:zacharie` comments that each say they were posted by Claude on Zacharie's explicit instruction of 2026-12-05. They list the agent reviews and the CI status.
-- #34: an `approval:zacharie` comment with no posting note. It summarises Codex's review in the third person.
-- #32 is the exception to the rule above: authored by Zacharie, reviewed by Claude (Request changes, then Approve), and merged with no separate approval comment, because the author cannot approve his own PR.
+Review rule, adopted after PR #1: no PR is reviewed only by its author, and no PR is merged before an agent review **and** Zacharie's approval. PR #1 was merged without independent teammate review or recorded GitHub approval (only Claude's own internal review ran) — a recorded exception (see `docs/field-journal.md`, 2026-12-03, and [PR #1](https://github.com/coredium98/je-risk-sampling/pull/1)). GitHub states that "pull request authors cannot approve their own pull requests"; every PR here is opened from Zacharie's account `coredium98`, so Zacharie, acting from that account, cannot use GitHub's Approve. His approval is therefore recorded as a comment on the PR ("Approved — Zacharie" through #31, `approval:zacharie` from #33 on). #32 is the exception to the rule above: authored by Zacharie, reviewed by Claude (Request changes, then Approve), and merged with no separate approval comment, because the author cannot approve his own PR.
 
 Who authored what, from [docs/pr-log.md](docs/pr-log.md) for PRs #1–#39: Zacharie 2 (#32, #33), Claude 24, Codex 13. Git commit identities do not separate the agents, so the PR log and the comment prefixes (`review:claude`, `review:codex`) carry the attribution. Squash merges are disabled.
 

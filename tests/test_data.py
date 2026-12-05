@@ -424,6 +424,12 @@ def test_missing_label_fails(sample_ledger):
         validate_ledger(sample_ledger.drop(columns=["label"]))
 
 
+def test_null_label_fails():
+    ledger = _balanced("nl_1", 10.0).astype({"label": "object"})
+    ledger.loc[0, "label"] = None
+    _fails(ledger, "value_missing", "label")
+
+
 def test_error_is_a_value_error_with_a_code(small):
     err = _fails(small.drop(columns=["gl_account"]), "column_missing", "gl_account")
     assert isinstance(err, ValueError)
