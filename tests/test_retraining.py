@@ -308,14 +308,35 @@ def test_cooldown_blocks_second_claim(engine):
     assert later is not None and later != first
 
 
-def test_failed_claim_frees_cooldown(engine):
+def test_failed_event_within_cooldown_blocks(engine):
+    """Owner decision 2026-12-05: a failed event blocks for the cooldown, like a trained one."""
     first = claim(engine, W, NOW)
     with engine.begin() as conn:
         assert mark_failed(conn, first, NOW, "submit_failed")
     failed = event(engine, first)
-    assert failed["state"] == "failed"
+    assert failed["state"] == "failed" and failed["finished_at"] is not None
     assert failed["reasons"] == ["drift_above_threshold", "submit_failed"]
-    assert claim(engine, W + timedelta(minutes=5), NOW + timedelta(minutes=1)) is not None
+    assert claim(engine, W + timedelta(minutes=5), NOW + timedelta(minutes=1)) is None
+    assert claim(engine, W + timedelta(minutes=10), NOW + COOLDOWN - timedelta(seconds=1)) is None
+    # A failure dated after the claim's clock blocks too (no upper bound).
+    with engine.begin() as conn:
+        conn.execute(
+            tables.retraining_events.update().values(finished_at=NOW + timedelta(seconds=30))
+        )
+    assert claim(engine, W + timedelta(minutes=15), NOW) is None
+
+
+def test_failed_event_at_or_beyond_cooldown_does_not_block(engine):
+    first = claim(engine, W, NOW)
+    with engine.begin() as conn:
+        mark_failed(conn, first, NOW, "training_failed")
+    assert claim(engine, W + timedelta(minutes=5), NOW + COOLDOWN) is not None  # strict >
+    with engine.begin() as conn:
+        conn.execute(tables.retraining_events.delete())
+    first = claim(engine, W, NOW)
+    with engine.begin() as conn:
+        mark_failed(conn, first, NOW, "no_released_labels")
+    assert claim(engine, W + timedelta(minutes=5), NOW + COOLDOWN + timedelta(minutes=1))
 
 
 def test_stale_claim_does_not_block(engine):
