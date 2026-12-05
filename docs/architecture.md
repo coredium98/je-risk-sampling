@@ -19,8 +19,10 @@ cannot drift.
 - **Monitoring and drift:** the simulator replays 2024 entries (optionally with injected manipulation)
   and releases their ground truth after a fieldwork delay. The Prefect `monitoring_flow` computes
   Evidently data drift, model performance on released labels, and the first-digit profile test against
-  the 2023 reference bundle, writes them to PostgreSQL, and — when the retraining rule fires — claims
-  the window and starts `training_flow` on audited data only.
+  the 2023 reference bundle, and writes them to PostgreSQL. When the retraining rule fires (the
+  population drift alert's criteria), it claims the window in `retraining_events` and submits the
+  `training` deployment without waiting; that run trains on released (audited) labels only and records
+  its outcome on the event. A retrained version is promoted only if it passes the promotion gate.
 - **Alerts:** Grafana reads Prometheus and PostgreSQL, fires the alerts defined as code, and delivers
   notifications to `alert-sink`, which logs them as proof of delivery.
 - **CI/CD:** GitHub Actions runs lint, unit and integration tests in the single required `ci` check and,

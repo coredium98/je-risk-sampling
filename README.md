@@ -332,6 +332,37 @@ While a version's threshold is pending, windows still get their drift share, jud
 
 Follow it with `docker compose logs -f monitoring`.
 
+#### Retraining
+
+At the end of each monitoring run, the `flows` container applies the retraining rule
+(`jerisk.monitoring.rules`). It fires exactly when the "Possible manipulation — investigate"
+population alert would. The latest window with an `ok` data pass and an `ok` drift share must be
+at most 15 minutes old, have at least 600 entries and a known model version, and follow a data
+pass of the same version 5 minutes earlier. Its drift share must be strictly above that
+version's `drift_share` threshold (status `ok`, `alerts = true`). The first-digit test never
+triggers retraining: a digit `fail` on the triggering window is only recorded, as the reason
+`digit_fail`.
+
+Claim: the monitoring run writes a `claimed` row in `retraining_events` (one per window,
+`UNIQUE(window_end)`, under a Postgres advisory lock). It then submits the `training`
+deployment without waiting (`run_deployment(..., timeout=0)`), so training never holds the
+monitoring slot. If the submission fails, the event becomes `failed` with `submit_failed` and the
+monitoring run carries on.
+
+Cooldown: no window is claimed while a `trained` event finished less than 15 minutes ago or a
+`claimed` event is less than 60 minutes old. `failed` events never block, and neither does an
+older claim, so a training run that died without reporting does not stop retraining for good.
+
+Released labels only: the training run reads the stored entries whose ground truth was released
+by the event's `claimed_at`, one row per stored line with the entry's label and marking
+(injected entries included). They join the training part of the R and RT tier sets, as in
+`training_flow`; the frozen 2023 holdout does not change. The event then becomes `trained`, with
+the MLflow run, the new version and `promoted`, or `failed` with `training_failed`.
+
+Retrained is not promoted: every retraining registers a new version of `je-risk`, and the
+promotion gate moves the `production` alias only when the candidate's holdout top-K hit rate is
+at least production's. Until then the API keeps serving the current production version.
+
 The monitoring tables are created by `db/init.sql`, and Postgres runs that script only when
 its volume is created. On a stack started before monitoring was added, or with an earlier
 version of this monitoring schema (its tables exist but `monitoring_references` has no
