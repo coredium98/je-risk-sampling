@@ -295,8 +295,39 @@ On the full 2024 replay cut into 600-entry windows, this threshold was measured 
 windows from late April to December. No clean window was above it, and every window with the
 simulator's 30% injection was above it. Clean windows often sit exactly at 0.0909, so the
 comparison must stay strict. With 300-entry windows (a slower simulator), 8.6% of clean
-windows were above the threshold. On the same clean 600-entry windows, the first-digit test
-failed 12.7% of the time.
+windows were above the threshold.
+
+The first-digit test is recorded for each window and available for the Task 10 dashboard,
+but it does not raise alerts. For each model version the `flows` container stores its
+threshold in `monitoring_thresholds` (metric `digit_mad`, `alerts = false`), with the same
+calibration as the model's registry record: 200 random windows of 300 label-0 entries from
+the 2023 holdout's calibration half, 0.99 quantile. The record in the registry bundle is left
+as it is. Each window's digit status (pass or fail) is compared against the stored row. The
+row is written once per version, by its first window of at least 300 entries. When it cannot
+be calibrated, the row is written once as `unavailable` with its reason: the holdout's code
+(for example `holdout_mismatch`), `threshold_unavailable` when the calibration refuses the
+holdout's amounts, or `processing_failed` for an unexpected error (the run then ends
+**Failed**, as above). Only a transient failure is retried. Every later window of that version
+with at least 300 entries has an `unavailable` digit status (`threshold_unavailable`) and keeps
+its drift and performance passes (a smaller window stays `insufficient_data`, as above); other
+versions are not affected. A digit profile in the bundle that is not nine finite
+non-negative shares summing to one is refused when the bundle is loaded (`bundle_invalid`).
+
+The study behind this decision (2026-12-04, full DIB data) observed a year-over-year shift in
+the first-digit profile: the mean absolute deviation from the training profile is 0.0126 over
+all 2024 entries, against 0.0030 for the label-0 entries of the 2023 holdout (0.00257 for the
+whole holdout). On the 2024 replay in 600-entry windows, every calibration tried (random or
+consecutive 2023 windows, longer windows, the first quarter of 2024) alarmed on more than 5% of
+unmodified evaluation windows. These windows are the replayed 2024 traffic without injection,
+not label-0-only traffic: 60 of the 63 contain native DIB label-1 entries. The best
+calibration, the current one, alarmed on 12.7% (8 of 63) of them. Missing the 5% bound set
+before the study is the reason the alert is withheld. In the study's fixed-mixture blocks
+with 30% injected traffic, every window was above the threshold, and the lowest injected
+window (0.0286) was above the highest unmodified one (0.0259). That separation is specific to
+those blocks: with the simulator's default seed and whole-stream injection, the lowest injected
+window at 30% (0.02328) was below the highest unmodified one (0.02590), although all 91
+injected evaluation windows still exceeded the threshold.
+
 While a version's threshold is pending, windows still get their drift share, judged once the threshold exists.
 
 Follow it with `docker compose logs -f monitoring`.
@@ -312,6 +343,20 @@ to write the version's reference (SQLSTATE 42703, undefined column, a permanent 
 window of 300 entries or more is written `unavailable` with `processing_failed`, the run ends
 Failed, and the next runs do not retry those windows (checked on 2026-12-04 against a
 throwaway Postgres 16 with the earlier `db/init.sql`).
+
+A volume created with the monitoring schema of #20 as merged (`monitoring_references` has
+`indicator_columns`) lacks only the `alerts` column of `monitoring_thresholds`, added by the
+first-digit threshold. Until it is added, every write to that table fails with SQLSTATE 42703
+(undefined column), a permanent error. To keep the volume's audit history instead of
+recreating it, add the column once before starting the new images; every existing row is a
+drift-share threshold, which alerts. In `docker compose exec postgres psql -U jerisk -d jerisk`:
+
+```sql
+ALTER TABLE monitoring_thresholds ADD COLUMN alerts boolean NOT NULL DEFAULT true;
+ALTER TABLE monitoring_thresholds ALTER COLUMN alerts DROP DEFAULT;
+```
+
+A volume with the earlier schema (no `indicator_columns`) still needs `docker compose down -v`.
 
 ### Review a score
 

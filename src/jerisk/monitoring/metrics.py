@@ -243,21 +243,30 @@ def feature_kinds(reference: pd.DataFrame) -> tuple[list[str], list[str]]:
     return numerical, categorical
 
 
-def compute_data_metrics(window: WindowData, bundle: ReferenceBundle | None) -> DataMetrics:
+def compute_data_metrics(
+    window: WindowData, bundle: ReferenceBundle | None, mad_threshold: float | None = None
+) -> DataMetrics:
     """Status and first-digit test of a window, against the scoring version's bundle.
 
     First digits come from each entry's debit total in integer cents. When they cannot be
     computed, only the digit statistic is unavailable (``amounts_invalid``); the window keeps
     its status. Below ``MIN_ENTRIES`` the bundle is not needed (and may be None).
+
+    The digit status compares the MAD with ``mad_threshold``, the version's calibrated row in
+    ``monitoring_thresholds`` (metric ``digit_mad``), not the bundle's ``mad_threshold`` (the
+    registry's Task 4b record, kept as is). Without it the digit statistic is unavailable
+    (``threshold_unavailable``).
     """
     n = len(window.entries)
     status: DriftStatus = "insufficient_data" if n < MIN_ENTRIES else "ok"
     if n < MIN_ENTRIES:
         return DataMetrics(n, status, DigitTestResult("insufficient_data", None, n))
+    if mad_threshold is None:
+        return DataMetrics(n, status, None, "threshold_unavailable")
     try:
         cents = entry_cents(entry_lines(window.entries))
         digit = digit_profile_test_cents(
-            cents.to_numpy(), bundle.digit_profile, bundle.mad_threshold, MIN_ENTRIES
+            cents.to_numpy(), bundle.digit_profile, mad_threshold, MIN_ENTRIES
         )
     except ValueError:
         return DataMetrics(n, status, None, "amounts_invalid")

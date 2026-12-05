@@ -152,6 +152,7 @@ monitoring_thresholds = sa.Table(
     sa.Column("metric", sa.Text, primary_key=True),
     sa.Column("value", sa.Float),
     sa.Column("status", sa.Text, nullable=False),
+    sa.Column("alerts", sa.Boolean, nullable=False),
     sa.Column("q", sa.Float, nullable=False),
     sa.Column("n_windows", sa.Integer, nullable=False),
     sa.Column("window_size", sa.Integer, nullable=False),
@@ -711,6 +712,7 @@ def _write_threshold(engine, calibration, value, status: str, details: dict) -> 
         "metric": "drift_share",
         "value": value,
         "status": status,
+        "alerts": True,  # drift-share study of 2026-12-04: alert strictly above the value
         "q": calibration.q,
         "n_windows": calibration.n_windows,
         "window_size": calibration.window_size,
