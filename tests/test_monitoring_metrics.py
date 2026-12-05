@@ -1214,14 +1214,24 @@ class _FakeClient:
         self.run_refusal = run_refusal
         self.artifact_uri = artifact_uri
 
+    @staticmethod
+    def _refuse(refusal, endpoint):
+        """Raise ``refusal``; a ``requests.Response`` goes through MLflow's own
+        ``verify_rest_response``, as a real answer from the tracking server would."""
+        from mlflow.utils import rest_utils
+
+        if isinstance(refusal, requests.Response):
+            rest_utils.verify_rest_response(refusal, endpoint)
+        raise refusal
+
     def get_model_version(self, name, version):
         if self.refusal is not None:
-            raise self.refusal
+            self._refuse(self.refusal, "/api/2.0/mlflow/model-versions/get")
         return SimpleNamespace(run_id="run-1")
 
     def get_run(self, run_id):
         if self.run_refusal is not None:
-            raise self.run_refusal
+            self._refuse(self.run_refusal, "/api/2.0/mlflow/runs/get")
         return SimpleNamespace(
             info=SimpleNamespace(artifact_uri=self.artifact_uri),
             data=SimpleNamespace(tags={"code_digest": code_digest(PACKAGE_DIR)}),
@@ -1236,6 +1246,11 @@ def _response(status: int, body: bytes = b"") -> requests.Response:
     response.encoding = "utf-8"
     response.url = _ARTIFACT_URI
     return response
+
+
+def _json_answer(status: int, error_code: str) -> requests.Response:
+    """A JSON error answer of the tracking server."""
+    return _response(status, json.dumps({"error_code": error_code, "message": "x"}).encode())
 
 
 def _http_artifact_store(monkeypatch, files: list[str], answer) -> list[str]:
@@ -1382,16 +1397,6 @@ def test_retry_error_codes_follow_mlflows_own_retry_statuses():
     assert expected == flow_module.MLFLOW_RETRY_ERROR_CODES
 
 
-def test_registry_server_error_codes_are_mlflows_codes_for_5xx_statuses():
-    """Round 7b: the codes MLflow gives a plain-text 5xx answer (``get_error_code`` over
-    ``HTTP_STATUS_TO_ERROR_CODE``, ``INTERNAL_ERROR`` for any status it does not list) are
-    exactly the codes the registry call sites treat as a server error."""
-    from mlflow.exceptions import HTTP_STATUS_TO_ERROR_CODE
-
-    expected = {HTTP_STATUS_TO_ERROR_CODE.get(s, "INTERNAL_ERROR") for s in range(500, 600)}
-    assert expected == flow_module.REGISTRY_SERVER_ERROR_CODES
-
-
 def _database_error(sqlstate: str, error=sa.exc.OperationalError, **kwargs) -> Exception:
     import psycopg
 
@@ -1488,10 +1493,10 @@ def test_reference_stores_the_indicator_columns_declared_by_the_feature_code(
 @pytest.mark.parametrize(
     ("refusal", "code"),
     [
-        (RestException({"error_code": "PERMISSION_DENIED", "message": "no"}), "registry_denied"),
-        (RestException({"error_code": "UNAUTHENTICATED", "message": "no"}), "registry_denied"),
-        (RestException({"error_code": "RESOURCE_DOES_NOT_EXIST", "message": "?"}), "model_missing"),
-        (RestException({"error_code": "ENDPOINT_NOT_FOUND", "message": "404"}), "model_missing"),
+        (_json_answer(403, "PERMISSION_DENIED"), "registry_denied"),
+        (_json_answer(401, "UNAUTHENTICATED"), "registry_denied"),
+        (_json_answer(404, "RESOURCE_DOES_NOT_EXIST"), "model_missing"),
+        (_response(404, b"Not Found"), "model_missing"),
     ],
     ids=["403", "401", "404", "plain_404"],
 )
@@ -1729,8 +1734,8 @@ def test_database_blip_while_writing_a_tls_untrusted_window_retries_it(
 
 
 _RUN_DENIED = [
-    RestException({"error_code": "PERMISSION_DENIED", "message": "no"}),
-    RestException({"error_code": "UNAUTHENTICATED", "message": "no"}),
+    _json_answer(403, "PERMISSION_DENIED"),
+    _json_answer(401, "UNAUTHENTICATED"),
 ]
 
 
@@ -2038,26 +2043,18 @@ def test_registry_502_inside_a_loader_is_transient(monkeypatch, loader):
     assert _is_transient(raised.value)
 
 
-def test_mlflow_marks_a_plain_5xx_apart_from_a_client_side_internal_error():
-    """Round 7c, R1 guard: the registry call sites retry ``INTERNAL_ERROR`` only with MLflow's
-    ``error_class`` ``CP_INTERNAL_ERROR``. Both exceptions are built by MLflow's own
-    ``verify_rest_response``, so an MLflow upgrade that changes the field fails here."""
-    from mlflow.utils.rest_utils import verify_rest_response
+def test_registry_status_is_read_through_mlflows_verify_rest_response():
+    """Round 8 guard: the registry rule reads the real HTTP status through a wrapper of
+    ``mlflow.utils.rest_utils.verify_rest_response``, which ``call_endpoint`` looks up at call
+    time. Outside a registry read the wrapper changes nothing. Exceptions raised without an
+    HTTP answer keep MLflow's default ``error_class`` ``CLIENT_INTERNAL_ERROR``."""
+    from mlflow.utils import rest_utils
 
-    endpoint = "/api/2.0/mlflow/model-versions/get"
-
-    def raised(status: int, body: bytes) -> MlflowException:
-        response = _response(status, body)
-        with pytest.raises(MlflowException) as caught:
-            verify_rest_response(response, endpoint)
-        return caught.value
-
-    server = raised(502, b"Bad Gateway")
-    client = raised(200, b"<html><body>Sign in</body></html>")
-    assert (server.error_code, server.error_class) == ("INTERNAL_ERROR", "CP_INTERNAL_ERROR")
-    assert (client.error_code, client.error_class) == ("INTERNAL_ERROR", "CLIENT_INTERNAL_ERROR")
-    # The transport-exception wrapper and the artifact repository registry use the default
-    # constructor too.
+    assert rest_utils.verify_rest_response is flow_module._verify_rest_response_keeping_status
+    with pytest.raises(MlflowException) as raised:
+        rest_utils.verify_rest_response(_response(405, b"Method Not Allowed"), "/api/2.0/x")
+    assert raised.value.error_code == "INTERNAL_ERROR"  # what MLflow alone makes of a 405
+    assert flow_module._REGISTRY_ANSWERS.get() is None
     assert MlflowException("API request failed").error_class == "CLIENT_INTERNAL_ERROR"
 
 
@@ -2153,3 +2150,169 @@ def test_tls_failure_in_one_bundle_file_is_permanent_despite_a_timeout_in_anothe
     with pytest.raises(Unavailable) as raised:
         load_version_bundle("1")
     assert raised.value.code == "tls_failed"
+
+
+# --- PR #20 round 8 (Codex re-review 6): the registry rule reads the real HTTP status ---------
+
+
+@pytest.fixture(scope="module")
+def scripted_registry():
+    """One local registry and one real ``MlflowClient`` (no retry) for a whole parametrization.
+    ``answer["next"]`` is the (status, body, content type) of the next request; ``calls``
+    counts requests."""
+    state = {"next": (200, _VERSION_JSON, "application/json"), "calls": 0}
+
+    def handle(handler):
+        state["calls"] += 1
+        _answer(handler, *state["next"])
+
+    with pytest.MonkeyPatch.context() as patch, _http_server(handle) as url:
+        patch.setenv("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
+        yield mlflow.MlflowClient(tracking_uri=url, registry_uri=url), state
+
+
+def _status_body(status: int, form: str) -> tuple[int, bytes, str]:
+    """An answer of ``status`` in ``form``: plain text, or JSON with the error code an MLflow
+    server would give that status."""
+    from mlflow.exceptions import HTTP_STATUS_TO_ERROR_CODE
+
+    if form == "plain":
+        return status, b"Some proxy or server message", "text/plain"
+    code = HTTP_STATUS_TO_ERROR_CODE.get(status, "INTERNAL_ERROR")
+    return status, json.dumps({"error_code": code, "message": "x"}).encode(), "application/json"
+
+
+_EXHAUSTIVE = [(s, form) for s in range(400, 600) for form in ("plain", "json")] + [(200, "html")]
+
+
+@pytest.mark.parametrize(("status", "form"), _EXHAUSTIVE, ids=[f"{s}-{f}" for s, f in _EXHAUSTIVE])
+def test_every_registry_status_follows_the_status_table(scripted_registry, status, form):
+    """Round 8: every HTTP status 400-599, in plain text and JSON, plus a 200 that is not JSON,
+    through a real ``MlflowClient`` version lookup, gives exactly what
+    ``REGISTRY_STATUS_TABLE`` says: transient (and the next lookup succeeds),
+    ``registry_denied``, ``model_missing`` for 404, or ``registry_unusable``."""
+    from jerisk.monitoring.flow import _model_version, registry_status_outcome
+
+    client, state = scripted_registry
+    state["next"] = (
+        (200, b"<html><body>Sign in</body></html>", "text/html")
+        if form == "html"
+        else _status_body(status, form)
+    )
+    expected = registry_status_outcome(status)
+    with pytest.raises(Exception) as raised:
+        _model_version(client, "1")
+    if expected == "transient":
+        assert _is_transient(raised.value), (status, form, raised.value)
+        state["next"] = (200, _VERSION_JSON, "application/json")
+        assert _model_version(client, "1").run_id == "run-1"
+    else:
+        code = "model_missing" if expected == "not_found" else expected
+        assert isinstance(raised.value, Unavailable), (status, form, raised.value)
+        assert raised.value.code == code
+        assert not _is_transient(raised.value)
+
+
+def test_registry_status_table_matches_the_rule():
+    """Round 8: the table's rows, as the README states them."""
+    from jerisk.monitoring.flow import registry_status_outcome
+
+    outcomes = {s: registry_status_outcome(s) for s in range(200, 600)}
+    assert {s for s, o in outcomes.items() if o == "transient"} == {408, 429} | set(range(500, 600))
+    assert {s for s, o in outcomes.items() if o == "registry_denied"} == {401, 403}
+    assert {s for s, o in outcomes.items() if o == "not_found"} == {404}
+    assert {s for s, o in outcomes.items() if o == "registry_unusable"} == (
+        set(range(200, 400)) | (set(range(400, 500)) - {401, 403, 404, 408, 429})
+    )
+
+
+def _registry_backed_bundle(bundle):
+    """A bundle loader that makes the real registry version lookup, then returns ``bundle``."""
+    from jerisk.monitoring.flow import _model_version
+
+    def load(version):
+        _model_version(mlflow.MlflowClient(), version)
+        return bundle
+
+    return load
+
+
+@pytest.mark.parametrize("status", [405, 410])
+def test_registry_405_or_410_is_written_once_and_never_asked_again(
+    engine, stream, run_once, monkeypatch, bundle, status
+):
+    """Round 8, Codex re-review 6 finding 1: two runs over the same 300-entry window. The
+    first writes ``registry_unusable``; the second makes no registry call at all."""
+    calls = []
+
+    def handle(handler):
+        calls.append(handler.path)
+        _answer(handler, status, b"No", "text/plain")
+
+    with _http_server(handle) as url:
+        monkeypatch.setenv("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
+        monkeypatch.setenv("MLFLOW_TRACKING_URI", url)
+        monkeypatch.setenv("MLFLOW_REGISTRY_URI", url)
+        fill_window(engine, stream[:MIN_ENTRIES], T0, version="1")
+        now = T0 + timedelta(minutes=6)
+        load_bundle = _registry_backed_bundle(bundle)
+        first = run_once(engine, now, load_bundle=load_bundle)
+        assert first.data_passes == [T0 + timedelta(minutes=5)] and len(calls) == 1
+        second = run_once(engine, now, load_bundle=load_bundle)
+        assert second.data_passes == [] and len(calls) == 1
+    (data,) = _passes(engine).values()
+    assert (data["status"], data["details"]) == ("unavailable", {"reason": "registry_unusable"})
+
+
+def test_registry_json_500_is_retried_then_measured(engine, stream, run_once, monkeypatch, bundle):
+    """Round 8, Codex re-review 6 finding 2: a JSON 500 whose ``error_class`` is
+    ``CLIENT_INTERNAL_ERROR`` is what an MLflow server sends for its own unexpected failure;
+    by its status it is transient. The window stays pending, then is measured."""
+    server_error = json.dumps(
+        {"error_code": "INTERNAL_ERROR", "message": "db", "error_class": "CLIENT_INTERNAL_ERROR"}
+    ).encode()
+    answers = [(500, server_error, "application/json"), (200, _VERSION_JSON, "application/json")]
+
+    def handle(handler):
+        _answer(handler, *answers.pop(0))
+
+    with _http_server(handle) as url:
+        monkeypatch.setenv("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
+        monkeypatch.setenv("MLFLOW_TRACKING_URI", url)
+        monkeypatch.setenv("MLFLOW_REGISTRY_URI", url)
+        fill_window(engine, stream[:MIN_ENTRIES], T0, version="1", label=0)
+        now = T0 + timedelta(minutes=6)
+        load_bundle = _registry_backed_bundle(bundle)
+        assert run_once(engine, now, load_bundle=load_bundle).data_passes == []
+        assert _passes(engine) == {}
+        assert run_once(engine, now, load_bundle=load_bundle).data_passes == [
+            T0 + timedelta(minutes=5)
+        ]
+    (data,) = _passes(engine).values()
+    assert data["status"] != "unavailable"
+
+
+@pytest.mark.parametrize(
+    ("error_class", "outcome"),
+    [("CLIENT_INTERNAL_ERROR", "registry_unusable"), ("SOMETHING_ELSE", "propagates")],
+)
+def test_error_without_an_http_answer_follows_the_class_rule(error_class, outcome):
+    """Round 8: an ``MlflowException`` raised without any HTTP answer (no status recorded):
+    ``CLIENT_INTERNAL_ERROR`` is ``registry_unusable``; any other class propagates and is
+    written ``processing_failed``. A wrapped transport failure stays transient."""
+    from jerisk.monitoring.flow import _registry_read
+
+    def read():
+        raise MlflowException("no answer", error_class=error_class)
+
+    if outcome == "registry_unusable":
+        with pytest.raises(Unavailable) as raised:
+            _registry_read(read)
+        assert raised.value.code == "registry_unusable"
+    else:
+        with pytest.raises(MlflowException) as raised:
+            _registry_read(read)
+        assert not _is_transient(raised.value)
+    with pytest.raises(MlflowException) as wrapped:
+        _registry_read(lambda: (_ for _ in ()).throw(_mlflow_unreachable()))
+    assert _is_transient(wrapped.value)

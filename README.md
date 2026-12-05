@@ -221,11 +221,17 @@ always retried, because nothing can be written without it, not even an `unavaila
 wrong password or a missing database also arrives this way: psycopg reports it without a
 SQLSTATE, like an unreachable server, and does not tell these cases apart. It needs an
 operator to fix the configuration; until then no window can be recorded in that database, and
-the same error is logged on every run. Every other failure is permanent, other database errors
+the same error is logged on every run. An answer of the MLflow server to a registry or run
+lookup, in plain text or JSON, is judged by its HTTP status alone (`REGISTRY_STATUS_TABLE` in
+`src/jerisk/monitoring/flow.py`): 408, 429 and every 5xx are transient; 401 and 403 are
+`registry_denied`; 404 is `model_missing` for the version lookup and `processing_failed` for
+any other lookup; any other 4xx, and a 2xx or 3xx answer the client cannot use, is
+`registry_unusable`. Every other failure is permanent, other database errors
 and HTTP 4xx answers included, and so is every TLS failure that is not a disconnect, and an
 answer at the registry's address that the MLflow client cannot use: the window is written once
 as `unavailable` with a reason code (`model_missing`, `registry_denied` for a refused version
-or run lookup, `registry_unusable` for a 200 that is not JSON such as a proxy's login page, a
+or run lookup, `registry_unusable` when the configured registry address does not serve this
+client's request: an HTTP 405 or 410, a 200 that is not JSON such as a proxy's login page, a
 redirect loop or a download URI no artifact store can read, `tls_untrusted` for a certificate
 the client does not trust, `tls_failed` for any other TLS failure such as an `https://` URL on
 a plain HTTP port, `code_digest_mismatch`, `bundle_missing`, `bundle_invalid`, `model_invalid`,
