@@ -316,9 +316,11 @@ def _is_transient_database_error(exc: BaseException) -> bool:
     ``InterfaceError`` without any SQLSTATE: psycopg sets none when no session was established,
     whether the server was unreachable or refused the connection (a wrong password or a missing
     database also arrive this way). Such a failure is retried because, without a connection,
-    nothing can be written, not even an ``unavailable`` row; a configuration error therefore
-    shows as the same error logged on every run, not as a recorded window. Decided on the
-    error's type, flag and ``orig.sqlstate`` only, never on a message."""
+    nothing can be written, not even an ``unavailable`` row. psycopg does not tell these cases
+    apart. A wrong password or a missing database needs an operator to fix the configuration;
+    until then no window can be recorded in that database, and the same error is logged on
+    every run. Decided on the error's type, flag and ``orig.sqlstate`` only, never on a
+    message."""
     if not isinstance(exc, sa.exc.DBAPIError):
         return False
     if exc.connection_invalidated:

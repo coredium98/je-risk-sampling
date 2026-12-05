@@ -209,16 +209,23 @@ without any model being loaded. A metric that cannot be computed (for example th
 is `unavailable` on its own, with a reason code. Only a transient failure is retried:
 Postgres unreachable or refusing the connection, a lost connection or a transient SQLSTATE
 (class 08 or 53, 57P01, 57P02, 57P03, 40001, 40P01); the MLflow server, the artifact store or the ledger host
-unreachable; an HTTP 408, 429 or 5xx answer, or a temporary MLflow error code
+unreachable, or the connection lost while a response body is received (a chunked or
+fixed-length body cut short, a reset); an HTTP 408, 429 or 5xx answer, from the registry too
+(a plain-text 501 included), or a temporary MLflow error code
 (`TEMPORARILY_UNAVAILABLE`, `DEADLINE_EXCEEDED`, `REQUEST_LIMIT_EXCEEDED`,
-`RESOURCE_EXHAUSTED`). A failed artifact file transfer is judged by its own error, which
+`RESOURCE_EXHAUSTED`, `NOT_IMPLEMENTED`). A failed artifact file transfer is judged by its own error, which
 MLflow's download would otherwise hide. Nothing is written and the next run starts again
 from the same window. A connection that fails before any session exists is always retried,
 because nothing can be written without it: a wrong password or a missing database (which
 psycopg reports without a SQLSTATE, like an unreachable server) therefore shows as the same
-error logged on every run, never as a recorded window. Every other failure is permanent, other database errors and HTTP 4xx
-answers included: the window is written once as `unavailable` with a reason code
-(`model_missing`, `registry_denied`, `code_digest_mismatch`, `bundle_missing`,
+error logged on every run, never as a recorded window. psycopg does not tell these cases
+apart. A wrong password or a missing database needs an operator to fix the configuration;
+until then no window can be recorded in that database, and the same error is logged on every
+run. Every other failure is permanent, other database errors and HTTP 4xx
+answers included, and so is a TLS certificate the client does not trust (a TLS disconnect
+stays transient): the window is written once as `unavailable` with a reason code
+(`model_missing`, `registry_denied` for a refused version or run lookup, `tls_untrusted`,
+`code_digest_mismatch`, `bundle_missing`,
 `bundle_invalid`, `model_invalid`, …, or `processing_failed` for an unexpected error, logged
 with its traceback), and monitoring moves on to the next window. A window that fails while
 it is read or while its scoring version is chosen is written the same way, as
@@ -244,7 +251,9 @@ reads the prepared windows and writes these metrics to `monitoring_metrics`:
 
 The same rule holds here: only a database that cannot be reached or refuses the connection, a lost connection or
 one of the transient SQLSTATEs listed above leaves a window pending for the next run; any other
-database error is permanent. Prepared data that can never give a metric (for example `features_invalid`,
+database error is permanent. A wrong password or a missing database is retried the same way:
+it needs an operator to fix the configuration; until then no window can be recorded in that
+database, and the same error is logged on every run. Prepared data that can never give a metric (for example `features_invalid`,
 `columns_invalid`, `calibration_invalid`) and any other error, Evidently's included
 (`processing_failed`), are written once as `unavailable` with that reason code and never
 retried, so they hold up neither the next window nor a later run. A run that wrote any
@@ -271,10 +280,12 @@ While a version's threshold is pending, windows still get their drift share, jud
 Follow it with `docker compose logs -f monitoring`.
 
 The monitoring tables are created by `db/init.sql`, and Postgres runs that script only when
-its volume is created. On a stack started before monitoring was added, run
-`docker compose down -v` once to recreate the volumes. This deletes the databases and the
-downloaded ledger, and the next start trains again. Until then the `monitoring` service keeps
-restarting.
+its volume is created. On a stack started before monitoring was added, or with an earlier
+version of this monitoring schema (its tables exist but `monitoring_references` has no
+`indicator_columns` column), run `docker compose down -v` once to recreate the volumes. No
+migration is provided. This deletes the databases and the downloaded ledger, and the next
+start trains again. On a stack started before monitoring was added, the `monitoring` service
+keeps restarting until then.
 
 ### Review a score
 
