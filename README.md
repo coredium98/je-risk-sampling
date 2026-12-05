@@ -1,6 +1,6 @@
 # Journal Entry Risk Sampling
 
-The goal: an MLOps system that will score journal entries for audit risk, build reproducible risk-based samples, and monitor the population, because in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates. **Status: in progress** — the Compose stack trains, registers and smoke-tests a model, and serves it through the scoring API and the frontend, which also builds reproducible risk-based samples (working papers). The traffic simulator replays the 2024 ledger through the API. Monitoring computes drift, first-digit and performance metrics per window; the dashboards and alerts are planned.
+The goal: an MLOps system that will score journal entries for audit risk, build reproducible risk-based samples, and monitor the population, because in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates. **Status: in progress** — the Compose stack trains, registers and smoke-tests a model, and serves it through the scoring API and the frontend, which also builds reproducible risk-based samples (working papers). The traffic simulator replays the 2024 ledger through the API. Prometheus scrapes the API, and Grafana ships with a provisioned API dashboard and alerts. Monitoring computes Evidently data drift, model performance and first-digit metrics per window (see Monitoring). Task 10 part 2 will add the drift panels and alert.
 
 ## Problem
 
@@ -76,7 +76,7 @@ Run `docker compose up -d` from a clean clone. An `.env` file is optional. The f
 
 Allow **15–30 minutes for the first start** because it trains the full matrix with `TRAINING_TRIALS=20` (20 trials per model family and feature tier). On macOS Docker Desktop, the clean-clone run at `fc94c10` took **29 min 43 s** from starting Compose with empty volumes through the image build, 20 trials per family/tier, promotion and bootstrap exit. Later starts reuse a production model with a matching code digest. If the digest differs, bootstrap runs the training deployment once and checks the resulting production version before scoring.
 
-Once bootstrap has exited, the model API starts and the [frontend](http://localhost:8080) scores an entry typed in its form (posting dates in the audited period 2023–2024). The [API](http://localhost:8000/docs) serves `POST /score`, `POST /sample`, `GET /sample/{id}`, `GET /sample/{id}.md`, `GET /health` and `GET /metrics`; it picks up a newly promoted model within 60 seconds.
+Once bootstrap has exited, the model API starts and the [frontend](http://localhost:8080) scores an entry typed in its form (posting dates in the audited period 2023–2024). The [API](http://localhost:8000/docs) serves `POST /score`, `POST /sample`, `GET /sample/{id}`, `GET /sample/{id}.md`, `POST /feedback`, `GET /health` and `GET /metrics`. It polls the MLflow production alias, waiting `MODEL_REFRESH_SECONDS` (default 60 seconds) between checks. It switches to a compatible version after loading it successfully and confirming that the alias still points to it.
 
 ### Build a sample
 
@@ -106,7 +106,7 @@ Open [Prefect](http://localhost:4200) and select **Deployments → training → 
 A Docker VM shared with other stacks can kill `flows` and `prefect` for lack of memory (exit
 code 137).
 
-LightGBM on macOS needs the OpenMP runtime: `brew install libomp`. Linux and the Docker images do not.
+To run LightGBM directly on macOS, install the OpenMP runtime with `brew install libomp`. When running in Docker, the API and flows images install `libgomp1` themselves.
 
 The training flow (`python -m jerisk.training.flow --register`) is a Prefect flow. Without a Prefect server it starts a temporary one whose database lives in `PREFECT_HOME` (default `~/.prefect`, shared by every Prefect project on the machine). Set a per-project home to keep it separate, for example `PREFECT_HOME=$PWD/.prefect-local python -m jerisk.training.flow --register` (`.prefect-local/` is git-ignored). The tests always use a temporary `PREFECT_HOME`.
 
@@ -152,7 +152,7 @@ Solo work was approved by the instructor. Zacharie is the only human on the team
 
 ## Data attribution
 
-_To be completed._ Dataset: DIB General Ledger Data, Zenodo DOI 10.5281/zenodo.22014653, licensed CC-BY 4.0.
+Dataset: DIB General Ledger Data, Zenodo DOI 10.5281/zenodo.22014653, licensed CC-BY 4.0.
 
 ### Traffic simulator
 
@@ -285,8 +285,8 @@ decision is **Overrule**, across all stored feedback. The greatest feedback ID d
 the latest decision for each entry. Later decisions can change the rate while preserving the
 audit trail. With no reviewed entries, the rate is undefined (SQL `NULL`).
 
-For the Grafana Stat panel, use the PostgreSQL datasource and the
-[windowed disagreement rate query](db/disagreement_rate_window.sql) in Table format with the 0–1 percent unit.
+The Grafana Stat panel for disagreement rate is planned. The
+[windowed disagreement rate query](db/disagreement_rate_window.sql) is ready to use with the PostgreSQL datasource in Table format with the 0–1 percent unit.
 It counts the latest decision per entry among decisions made inside the selected time range.
 An empty range returns SQL `NULL`. The [lifetime query](db/disagreement_rate.sql) uses the full history.
 The API also exports `api_feedback_total` with the decision label `accept` or `overrule` as two cumulative
