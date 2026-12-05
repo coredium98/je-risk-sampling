@@ -421,7 +421,8 @@ def _is_transient(exc: BaseException) -> bool:
     error as ``__cause__`` for a timeout, as the implicit ``__context__`` otherwise), so the
     chain is followed rather than the outer type alone. A permanent TLS failure
     (``_tls_failure``) is never transient, checked first because requests reports it as a
-    ``ConnectionError``. An ``Unavailable`` ends the walk: it is a decision already made, and
+    ``ConnectionError``. An ``Unavailable`` or a ``RegistryRunMissing`` ends the walk: it is a
+    decision already made, and
     a registry refusal is raised from MLflow's exception, whose code can look temporary (a JSON
     405 whose ``error_code`` is ``INTERNAL_ERROR``). Types, codes and statuses decide, never a
     message.
@@ -483,8 +484,8 @@ def _registry_read(read: Callable[[], object], missing: str | None = None):
     - a permanent TLS failure is ``tls_untrusted`` or ``tls_failed`` (``_raise_if_tls_failed``);
     - an HTTP answer, plain text or JSON, is classified by its real status alone
       (``REGISTRY_STATUS_TABLE``): transient raises ``RegistryTransientAnswer``; 401 and 403
-      are ``registry_denied``; 404 is ``missing`` when the caller names one, and propagates
-      otherwise (``processing_failed``); any other 4xx, and a 2xx or 3xx answer the client
+      are ``registry_denied``; 404 is ``missing`` when the caller names one, and otherwise raises
+      ``RegistryRunMissing`` from the original exception (``processing_failed``); any other 4xx, and a 2xx or 3xx answer the client
       cannot use, is ``registry_unusable``. A JSON 500 is a server failure even though its
       ``error_class`` is ``CLIENT_INTERNAL_ERROR``: the MLflow server wraps any unexpected
       exception as ``INTERNAL_ERROR`` (``mlflow/store/db/utils.py:189-191``) and serializes it

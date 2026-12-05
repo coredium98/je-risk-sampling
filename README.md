@@ -275,7 +275,10 @@ be recorded in that database, and the same error is logged on every run. Prepare
 can never give a metric (for example `features_invalid`,
 `columns_invalid`, `calibration_invalid`) and any other error, Evidently's included
 (`processing_failed`), are written once as `unavailable` with that reason code and never
-retried, so they hold up neither the next window nor a later run. A run that wrote any
+retried, so they hold up neither the next window nor a later run. Before running Evidently,
+the worker checks that it read as many window rows as the pass recorded (`n_entries`, and the
+data pass's count for a performance pass); if any are missing, it writes the metrics once as
+`unavailable` with `window_rows_incomplete` instead of measuring a smaller window. A run that wrote any
 `processing_failed` row ends with one ERROR log line counting them; the container keeps
 running. If writing the `unavailable` rows itself fails, that item stays pending and is
 retried by the next run, and the other items carry on.
