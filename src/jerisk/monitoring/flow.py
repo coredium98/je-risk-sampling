@@ -27,10 +27,12 @@ Model code: like the API (``jerisk.api.model_holder``), this process has already
 ``code_digest`` tag differs from the running code is refused.
 """
 
+import http.client
 import logging
 import os
 import resource
 import socket
+import ssl
 import tempfile
 import urllib.error
 from collections.abc import Callable
@@ -43,6 +45,7 @@ import numpy as np
 import pandas as pd
 import requests
 import sqlalchemy as sa
+import urllib3
 from mlflow.exceptions import MlflowException, RestException
 from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST, ErrorCode
 from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
@@ -135,12 +138,21 @@ class FailureWritten(Exception):
 # ``RetryError``: MLflow retries HTTP 408/429/5xx answers itself and raises it once its retries
 # are spent. SQLAlchemy's database errors are classified by ``_is_transient_database_error``,
 # not listed here: an ``OperationalError`` can also be a permanent statement failure.
+# A body cut short after the server answered is a transport interruption: requests raises
+# ``ChunkedEncodingError`` (over urllib3's ``ProtocolError`` / ``IncompleteRead``, for a chunked
+# or a Content-Length body alike) or ``ContentDecodingError`` (a compressed body cut short); the
+# ledger download raises ``DownloadInterrupted``, a ``ConnectionError``. A certificate the
+# client does not trust is never transient, whatever wraps it (``_is_untrusted_certificate``).
 TRANSIENT_ERRORS = (
     sa.exc.DisconnectionError,
     sa.exc.TimeoutError,
     requests.exceptions.ConnectionError,
     requests.exceptions.Timeout,
     requests.exceptions.RetryError,
+    requests.exceptions.ChunkedEncodingError,
+    requests.exceptions.ContentDecodingError,
+    urllib3.exceptions.ProtocolError,
+    http.client.IncompleteRead,
     ConnectionError,
     TimeoutError,
 )
@@ -159,8 +171,16 @@ TRANSIENT_SQLSTATES = ("57P01", "57P02", "57P03", "40001", "40P01")
 # MLflow's own retry set (mlflow.utils.request_utils._TRANSIENT_FAILURE_RESPONSE_CODES: 408,
 # 429, 500, 502, 503, 504), except those of status 500. ``INTERNAL_ERROR`` is the default code
 # of every ``MlflowException``, and ``INVALID_STATE`` and ``DATA_LOSS`` are not temporary.
+# Plus ``NOT_IMPLEMENTED`` (HTTP 501), which MLflow does not retry but this project's 5xx rule
+# does: MLflow gives that code to a plain-text 501 answer of the registry.
 MLFLOW_RETRY_ERROR_CODES = frozenset(
-    {"TEMPORARILY_UNAVAILABLE", "DEADLINE_EXCEEDED", "REQUEST_LIMIT_EXCEEDED", "RESOURCE_EXHAUSTED"}
+    {
+        "TEMPORARILY_UNAVAILABLE",
+        "DEADLINE_EXCEEDED",
+        "REQUEST_LIMIT_EXCEEDED",
+        "RESOURCE_EXHAUSTED",
+        "NOT_IMPLEMENTED",
+    }
 )
 HTTP_RETRY_STATUSES = (408, 429)  # with every status >= 500, as MLflow retries them
 
@@ -173,10 +193,11 @@ def _is_transient_database_error(exc: BaseException) -> bool:
     ``InterfaceError`` that carries no SQLSTATE at all: psycopg sets none when no session was
     established, whether the server never answered (refused, reset, timed out) or refused the
     connection (a wrong password or a missing database also arrive this way). It is retried
-    because, without a connection, nothing can be written, not even an ``unavailable`` row; a
-    configuration error therefore shows as the same error on every run, not as a recorded
-    window. The SQLSTATE is
-    read from the driver error (``orig.sqlstate``, psycopg 3), never from a message.
+    because, without a connection, nothing can be written, not even an ``unavailable`` row.
+    psycopg does not tell these cases apart. A wrong password or a missing database needs an
+    operator to fix the configuration; until then no window can be recorded in that database,
+    and the same error is logged on every run. The SQLSTATE is read from the driver error
+    (``orig.sqlstate``, psycopg 3), never from a message.
     """
     if not isinstance(exc, sa.exc.DBAPIError):
         return False
@@ -221,6 +242,37 @@ def _is_server_error(exc: BaseException) -> bool:
     return False
 
 
+def _linked_errors(exc: BaseException):
+    """``exc`` and every exception reachable from it: ``__cause__``, ``__context__``, the
+    exceptions among its ``args``, a ``reason`` that is an exception (``URLError``, urllib3's
+    ``MaxRetryError``) and the ``errors`` of an ``ArtifactTransferError``."""
+    seen: set[int] = set()
+    pending: list[BaseException | None] = [exc]
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        yield current
+        pending += [current.__cause__, current.__context__]
+        pending += [arg for arg in current.args if isinstance(arg, BaseException)]
+        reason = getattr(current, "reason", None)
+        if isinstance(reason, BaseException):
+            pending.append(reason)
+        if isinstance(current, ArtifactTransferError):
+            pending += current.errors
+
+
+def _is_untrusted_certificate(exc: BaseException) -> bool:
+    """A TLS certificate the client refused (``ssl.SSLCertVerificationError``), wherever it sits
+    under ``exc``: requests' ``SSLError``, MLflow's ``MlflowException``, a ``URLError``, a
+    failed artifact transfer. Verification refuses the same certificate on every attempt, so it
+    is permanent (``tls_untrusted``) even though requests reports it as a ``ConnectionError``.
+    Any other TLS failure (an EOF or a reset during the handshake) is not this, and stays a
+    transient connection error."""
+    return any(isinstance(e, ssl.SSLCertVerificationError) for e in _linked_errors(exc))
+
+
 def _is_transient(exc: BaseException) -> bool:
     """True when ``exc`` or an exception it was raised from may clear on its own.
 
@@ -228,9 +280,12 @@ def _is_transient(exc: BaseException) -> bool:
     (``_is_server_error``), or an ``ArtifactTransferError`` with at least one transient
     transfer. MLflow wraps an unreachable server in ``MlflowException`` (with the ``requests``
     error as ``__cause__`` for a timeout, as the implicit ``__context__`` otherwise), so the
-    chain is followed rather than the outer type alone. Types, codes and statuses decide, never
-    a message.
+    chain is followed rather than the outer type alone. An untrusted certificate
+    (``_is_untrusted_certificate``) is never transient, checked first because requests reports
+    it as a ``ConnectionError``. Types, codes and statuses decide, never a message.
     """
+    if _is_untrusted_certificate(exc):
+        return False
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
@@ -263,23 +318,47 @@ def _is_missing_artifact(exc: BaseException) -> bool:
     return isinstance(exc, FileNotFoundError) or _is_missing(exc)
 
 
+def _is_denied(exc: BaseException) -> bool:
+    """HTTP 401 or 403 from the MLflow tracking server (``UNAUTHENTICATED``,
+    ``PERMISSION_DENIED``, ...)."""
+    return isinstance(exc, MlflowException) and exc.get_http_status_code() in (401, 403)
+
+
+def _raise_if_refused(exc: BaseException) -> None:
+    """Raise ``Unavailable`` when ``exc``, from a tracking-server read, is a permanent refusal:
+    an untrusted certificate is ``tls_untrusted``; HTTP 401 or 403 is ``registry_denied``.
+    These are dependency refusals, not errors in this code, so they do not fail the run.
+    Return otherwise (a transient failure included)."""
+    if _is_untrusted_certificate(exc):
+        raise Unavailable("tls_untrusted") from exc
+    if _is_denied(exc):
+        raise Unavailable("registry_denied") from exc
+
+
 def _model_version(client: mlflow.MlflowClient, version: str):
-    """The registered version, with a permanent refusal of the lookup reported at this boundary:
-    HTTP 404 (``RESOURCE_DOES_NOT_EXIST``, or ``ENDPOINT_NOT_FOUND`` for a plain-text 404) is
-    ``model_missing``; HTTP 401 or 403 (``UNAUTHENTICATED``, ``PERMISSION_DENIED``, ...) is
-    ``registry_denied``. These are dependency refusals, not errors in this code, so they do not
-    fail the run. A transient failure propagates; anything else propagates too and is written
-    ``processing_failed`` by the pass."""
+    """The registered version, with a permanent refusal of the lookup reported at this boundary
+    (``_raise_if_refused``), and HTTP 404 (``RESOURCE_DOES_NOT_EXIST``, or
+    ``ENDPOINT_NOT_FOUND`` for a plain-text 404) as ``model_missing``. A transient failure
+    propagates; anything else propagates too and is written ``processing_failed`` by the
+    pass."""
     try:
         return client.get_model_version(REGISTERED_MODEL, version)
-    except MlflowException as exc:
-        if _is_transient(exc):
+    except Exception as exc:
+        _raise_if_refused(exc)
+        if _is_transient(exc) or not isinstance(exc, MlflowException):
             raise
-        status = exc.get_http_status_code()
-        if status == 404:
+        if exc.get_http_status_code() == 404:
             raise Unavailable("model_missing") from exc
-        if status in (401, 403):
-            raise Unavailable("registry_denied") from exc
+        raise
+
+
+def _tracking_run(client: mlflow.MlflowClient, run_id: str):
+    """``client.get_run(run_id)``, with a permanent refusal reported as for
+    ``_model_version`` (``_raise_if_refused``); anything else propagates."""
+    try:
+        return client.get_run(run_id)
+    except Exception as exc:
+        _raise_if_refused(exc)
         raise
 
 
@@ -287,7 +366,7 @@ def load_scoring_model(version: str) -> RiskModel:
     """The packaged ``RiskModel`` of ``je-risk`` version ``version``, built from this code."""
     client = mlflow.MlflowClient()
     run_id = _model_version(client, version).run_id
-    tag = client.get_run(run_id).data.tags.get("code_digest")
+    tag = _tracking_run(client, run_id).data.tags.get("code_digest")
     if tag != code_digest(PACKAGE_DIR):
         raise Unavailable("code_digest_mismatch")
     try:
@@ -299,6 +378,8 @@ def load_scoring_model(version: str) -> RiskModel:
             local = download_keeping_transfer_errors(repo, "", tmp)
             return mlflow.pyfunc.load_model(local).unwrap_python_model()
     except Exception as exc:
+        if _is_untrusted_certificate(exc):
+            raise Unavailable("tls_untrusted") from exc
         if _is_transient(exc):
             raise
         # Anything else is permanent: a malformed or missing MLmodel, an unpickling or import
@@ -308,14 +389,19 @@ def load_scoring_model(version: str) -> RiskModel:
 
 def load_version_bundle(version: str) -> ReferenceBundle:
     """``load_reference_bundle``, with a missing (``bundle_missing``) or malformed
-    (``bundle_invalid``) bundle, or a missing version (``model_missing``), reported as
+    (``bundle_invalid``) bundle, a missing version (``model_missing``), a refused tracking read
+    (``registry_denied``) or an untrusted certificate (``tls_untrusted``) reported as
     unavailable; transient failures (``_is_transient``) propagate and are retried."""
     _model_version(mlflow.MlflowClient(), version)
     try:
         return load_reference_bundle(version)
     except Exception as exc:
+        if _is_untrusted_certificate(exc):
+            raise Unavailable("tls_untrusted") from exc
         if _is_transient(exc):
             raise
+        if _is_denied(exc):  # the run lookup of load_reference_bundle (get_run)
+            raise Unavailable("registry_denied") from exc
         if _is_missing_artifact(exc):
             raise Unavailable("bundle_missing") from exc
         # Anything else is permanent: invalid JSON (nested too deep included), a missing key, a
@@ -327,7 +413,7 @@ def load_version_bundle(version: str) -> ReferenceBundle:
 def check_holdout_identity(version: str, holdout_lines: pd.DataFrame) -> None:
     """Refuse a holdout that is not the one the version's run was evaluated on."""
     client = mlflow.MlflowClient()
-    run = client.get_run(_model_version(client, version).run_id)
+    run = _tracking_run(client, _model_version(client, version).run_id)
     expected = run.data.tags.get("holdout_hash", "")
     if not expected:
         raise Unavailable("holdout_unverified")
@@ -338,7 +424,12 @@ def check_holdout_identity(version: str, holdout_lines: pd.DataFrame) -> None:
 def load_calibration_holdout(version: str, data_path: Path | None = None) -> pd.DataFrame:
     """The frozen 2023 holdout (training's split of the DIB ledger), checked against the
     version's ``holdout_hash`` tag. ``data_path`` defaults to the checksum-verified download."""
-    path = data_path if data_path is not None else fetch_dib(DEFAULT_CACHE_DIR)
+    try:
+        path = data_path if data_path is not None else fetch_dib(DEFAULT_CACHE_DIR)
+    except Exception as exc:
+        if _is_untrusted_certificate(exc):  # the ledger host's certificate
+            raise Unavailable("tls_untrusted") from exc
+        raise
     _train, holdout, _ = holdout_split(split_by_year(load_ledger(path))[0])
     check_holdout_identity(version, holdout)
     return holdout
@@ -823,11 +914,12 @@ def run_monitoring_once(
 
     Failures are told apart by type, code and status, never by message. Only a transient
     failure (``_is_transient``: the database unreachable or a transient SQLSTATE, the MLflow
-    server, the artifact store or the ledger host unreachable, an HTTP 408/429/5xx answer or a
-    temporary MLflow error code) stops that loop, writes nothing and returns, so the next run
-    retries the same window. Every other failure is permanent: the pass writes it as
-    ``unavailable``, with the literal code of an ``Unavailable`` (a registry refusal included:
-    ``model_missing``, ``registry_denied``) or as ``processing_failed`` (logged with its
+    server, the artifact store or the ledger host unreachable or cut off mid-body, an HTTP
+    408/429/5xx answer or a temporary MLflow error code) stops that loop, writes nothing and
+    returns, so the next run retries the same window. Every other failure is permanent: the
+    pass writes it as ``unavailable``, with the literal code of an ``Unavailable`` (a dependency
+    refusal included: ``model_missing``, ``registry_denied``, ``tls_untrusted``) or as
+    ``processing_failed`` (logged with its
     traceback), and the cursor moves on. A permanent error raised before the window's scoring version is known is written
     the same way under ``UNKNOWN_MODEL_VERSION`` (``window_load_failed``). Bad-input codes leave
     the run Completed. A ``processing_failed`` or ``window_load_failed`` pass points at an

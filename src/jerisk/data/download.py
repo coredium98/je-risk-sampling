@@ -4,9 +4,11 @@ Source: Zenodo record 22014653 (DOI 10.5281/zenodo.22014653), CC-BY 4.0.
 """
 
 import hashlib
+import http.client
 import multiprocessing
 import os
 import pickle
+import ssl
 import tempfile
 import urllib.error
 import urllib.request
@@ -33,14 +35,51 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+class DownloadInterrupted(ConnectionError):
+    """The connection was lost while the response body was being received.
+
+    The server had answered (status and headers), so the request itself was valid; only the
+    transport failed, which may clear on its own. Raised for a chunked body left unfinished
+    (``http.client.IncompleteRead``), a body shorter than its ``Content-Length`` (which
+    ``http.client`` returns without an error), or a connection reset or a TLS EOF mid-body.
+    A ``ConnectionError``, so it is transient wherever ``ConnectionError`` is, and picklable,
+    so it crosses the process boundary with its type. ``received``/``expected`` are byte
+    counts; ``expected`` is None when the server did not announce one.
+    """
+
+    def __init__(self, received: int, expected: int | None):
+        super().__init__(f"connection lost after {received} of {expected} body bytes")
+        self.received = received
+        self.expected = expected
+
+    def __reduce__(self):
+        return (type(self), (self.received, self.expected))
+
+
 def _download(url: str, dest: Path) -> None:
-    """Stream ``url`` to ``dest``; each socket operation times out after ``DOWNLOAD_TIMEOUT_S``."""
+    """Stream ``url`` to ``dest``; each socket operation times out after ``DOWNLOAD_TIMEOUT_S``.
+
+    A body cut short raises ``DownloadInterrupted`` here, before any checksum is computed.
+    """
     with (
         urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT_S) as response,
         open(dest, "wb") as out,
     ):
-        while chunk := response.read(_CHUNK):
-            out.write(chunk)
+        received = 0
+        try:
+            while chunk := response.read(_CHUNK):
+                out.write(chunk)
+                received += len(chunk)
+        except (http.client.IncompleteRead, ConnectionError, ssl.SSLEOFError) as exc:
+            raise DownloadInterrupted(received, _expected_length(response, received)) from exc
+        # ``http.client`` ends a Content-Length body at EOF without an error; ``length`` is the
+        # count of announced bytes still missing (None for a chunked or unannounced body).
+        if response.length:
+            raise DownloadInterrupted(received, received + response.length)
+
+
+def _expected_length(response, received: int) -> int | None:
+    return None if response.length is None else received + response.length
 
 
 class DownloadHTTPError(OSError):
@@ -97,7 +136,10 @@ def _download_bounded(url: str, dest: Path, deadline_s: float | None = None) -> 
         proc.kill()
         proc.join()
         raise TimeoutError(f"download exceeded deadline of {deadline_s}s")
-    error = receiver.recv() if receiver.poll() else None
+    try:
+        error = receiver.recv() if receiver.poll() else None
+    except EOFError:  # the child died without reporting (an uncaught error): see its exit code
+        error = None
     if error is None and proc.exitcode != 0:
         error = RuntimeError(f"download process exited with code {proc.exitcode}")
     if error is not None:

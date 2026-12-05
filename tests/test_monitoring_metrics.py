@@ -7,8 +7,10 @@ fixture; no MLflow server, no Prefect server.
 
 import dataclasses
 import json
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
+from pathlib import Path
 from types import SimpleNamespace
 
 import mlflow
@@ -1199,10 +1201,18 @@ _BUNDLE_FILES = (
 
 
 class _FakeClient:
-    """The registry calls the loaders make, answered without a server."""
+    """The registry calls the loaders make, answered without a server. ``refusal`` is raised by
+    ``get_model_version``, ``run_refusal`` by ``get_run``."""
 
-    def __init__(self, refusal: Exception | None = None):
+    def __init__(
+        self,
+        refusal: Exception | None = None,
+        run_refusal: Exception | None = None,
+        artifact_uri: str = _ARTIFACT_URI,
+    ):
         self.refusal = refusal
+        self.run_refusal = run_refusal
+        self.artifact_uri = artifact_uri
 
     def get_model_version(self, name, version):
         if self.refusal is not None:
@@ -1210,8 +1220,10 @@ class _FakeClient:
         return SimpleNamespace(run_id="run-1")
 
     def get_run(self, run_id):
+        if self.run_refusal is not None:
+            raise self.run_refusal
         return SimpleNamespace(
-            info=SimpleNamespace(artifact_uri=_ARTIFACT_URI),
+            info=SimpleNamespace(artifact_uri=self.artifact_uri),
             data=SimpleNamespace(tags={"code_digest": code_digest(PACKAGE_DIR)}),
         )
 
@@ -1366,7 +1378,9 @@ def test_retry_error_codes_follow_mlflows_own_retry_statuses():
         for code, status in ERROR_CODE_TO_HTTP_STATUS.items()
         if status in _TRANSIENT_FAILURE_RESPONSE_CODES and status != 500
     }
-    assert expected == flow_module.MLFLOW_RETRY_ERROR_CODES
+    # Round 7, finding 9: plus NOT_IMPLEMENTED (501), which the project's 5xx rule retries.
+    assert ERROR_CODE_TO_HTTP_STATUS["NOT_IMPLEMENTED"] == 501
+    assert expected | {"NOT_IMPLEMENTED"} == flow_module.MLFLOW_RETRY_ERROR_CODES
 
 
 def _database_error(sqlstate: str, error=sa.exc.OperationalError, **kwargs) -> Exception:
@@ -1495,3 +1509,322 @@ def test_registry_refusal_is_a_literal_code_and_does_not_fail_the_run(
         "unavailable",
         {"reason": code},
     )
+
+
+# --- PR #20 round 7 (Codex re-review 5) -----------------------------------------------------
+
+
+def _untrusted_certificate_error(url: str) -> requests.exceptions.SSLError:
+    """What requests raises, unchanged, for a server whose certificate it does not trust."""
+    with pytest.raises(requests.exceptions.SSLError) as raised:
+        requests.get(url, timeout=10)
+    return raised.value
+
+
+def _ssl_eof_error() -> requests.exceptions.SSLError:
+    """requests' SSLError for a TLS connection closed mid-handshake, chained as requests and
+    urllib3 chain it (see ``_untrusted_certificate_error``), over ``ssl.SSLEOFError``."""
+    import ssl
+
+    import urllib3
+
+    inner = _raised_while_handling(
+        urllib3.exceptions.SSLError("EOF occurred in violation of protocol"),
+        ssl.SSLEOFError(8, "EOF occurred in violation of protocol"),
+    )
+    retries = urllib3.exceptions.MaxRetryError(None, "/", reason=inner)
+    retries.__cause__ = inner
+    return _raised_while_handling(requests.exceptions.SSLError(retries), retries)
+
+
+def test_untrusted_certificate_is_permanent_however_it_is_wrapped(untrusted_https_url):
+    """Round 7, finding 2: requests reports a refused certificate as a ConnectionError; it is
+    permanent directly, wrapped by MLflow's REST client, and inside a transfer error."""
+    from jerisk.monitoring.flow import _is_untrusted_certificate
+    from jerisk.registry import ArtifactTransferError
+
+    direct = _untrusted_certificate_error(untrusted_https_url)
+    assert isinstance(direct, requests.exceptions.ConnectionError)
+    wrapped = _raised_while_handling(MlflowException("API request failed"), direct)
+    transfer = ArtifactTransferError([direct, requests.exceptions.ConnectionError("refused")])
+    for exc in (direct, wrapped, transfer):
+        assert _is_untrusted_certificate(exc)
+        assert not _is_transient(exc)
+
+
+def test_tls_disconnect_that_is_not_a_certificate_refusal_stays_transient():
+    """Round 7, finding 2 control: an SSL EOF is an ordinary disconnect."""
+    from jerisk.monitoring.flow import _is_untrusted_certificate
+
+    exc = _ssl_eof_error()
+    assert not _is_untrusted_certificate(exc)
+    assert _is_transient(exc)
+
+
+@pytest.mark.parametrize("loader", ["bundle", "model"])
+def test_untrusted_certificate_of_the_artifact_store_is_tls_untrusted(
+    monkeypatch, untrusted_https_url, loader
+):
+    """Round 7, finding 2: the same refusal raised by every file transfer of both loaders."""
+    error = _untrusted_certificate_error(untrusted_https_url)
+    load, files = _LOADERS[loader]
+    requested = _http_artifact_store(monkeypatch, files, lambda: error)
+    with pytest.raises(Unavailable) as raised:
+        load("1")
+    assert requested and raised.value.code == "tls_untrusted"
+
+
+def test_untrusted_certificate_of_the_registry_is_tls_untrusted_and_the_run_completes(
+    engine, stream, run_once, monkeypatch, untrusted_https_url
+):
+    """Round 7, finding 2: the registry lookup refused by certificate, as MLflow's REST client
+    raises it (an MlflowException raised while handling requests' SSLError)."""
+    refusal = _raised_while_handling(
+        MlflowException("API request failed"), _untrusted_certificate_error(untrusted_https_url)
+    )
+    monkeypatch.setattr(mlflow, "MlflowClient", lambda *args, **kwargs: _FakeClient(refusal))
+    for load in (load_scoring_model, load_version_bundle):
+        with pytest.raises(Unavailable) as raised:
+            load("1")
+        assert raised.value.code == "tls_untrusted"
+    fill_window(engine, stream[:MIN_ENTRIES], T0, version="1")
+    result = run_once(  # no exception: the run ends Completed
+        engine,
+        T0 + timedelta(minutes=6),
+        load_model=load_scoring_model,
+        load_bundle=load_version_bundle,
+    )
+    assert result.data_passes == [T0 + timedelta(minutes=5)]
+    (data,) = _passes(engine).values()
+    assert (data["status"], data["details"]) == ("unavailable", {"reason": "tls_untrusted"})
+
+
+def test_untrusted_certificate_of_the_ledger_host_makes_calibration_tls_untrusted(
+    tmp_path, monkeypatch, untrusted_https_url
+):
+    """Round 7, finding 2: the calibration holdout download refused by certificate."""
+    from jerisk.data import download
+
+    monkeypatch.setattr(download, "DIB_URL", untrusted_https_url)
+    monkeypatch.setattr(flow_module, "DEFAULT_CACHE_DIR", tmp_path / "cache")
+    with pytest.raises(Unavailable) as raised:
+        load_calibration_holdout("1")
+    assert raised.value.code == "tls_untrusted"
+
+
+_RUN_DENIED = [
+    RestException({"error_code": "PERMISSION_DENIED", "message": "no"}),
+    RestException({"error_code": "UNAUTHENTICATED", "message": "no"}),
+]
+
+
+@pytest.mark.parametrize("refusal", _RUN_DENIED, ids=["403", "401"])
+def test_denied_tracking_run_lookup_is_registry_denied(
+    engine, stream, run_once, monkeypatch, parts, refusal
+):
+    """Round 7, finding 3: the version lookup is allowed, the run lookup that follows is not.
+    Every loader reports it as ``registry_denied`` and the run completes."""
+    monkeypatch.setattr(
+        mlflow, "MlflowClient", lambda *args, **kwargs: _FakeClient(run_refusal=refusal)
+    )
+    for load in (
+        load_scoring_model,
+        load_version_bundle,
+        lambda version: check_holdout_identity(version, parts[1]),
+    ):
+        with pytest.raises(Unavailable) as raised:
+            load("1")
+        assert raised.value.code == "registry_denied"
+    fill_window(engine, stream[:MIN_ENTRIES], T0, version="1")
+    result = run_once(
+        engine,
+        T0 + timedelta(minutes=6),
+        load_model=load_scoring_model,
+        load_bundle=load_version_bundle,
+    )
+    assert result.data_passes == [T0 + timedelta(minutes=5)]
+    (data,) = _passes(engine).values()
+    assert (data["status"], data["details"]) == ("unavailable", {"reason": "registry_denied"})
+
+
+@contextmanager
+def _http_server(handle):
+    """A local HTTP server answering every request with ``handle(request_handler)``."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            handle(self)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=15)
+
+
+def _answer(handler, status: int, body: bytes, content_type: str, sent: int | None = None):
+    """Answer ``status`` with ``body``, announcing its full length; send only ``sent`` bytes of
+    it (then close) when given."""
+    handler.send_response(status)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body if sent is None else body[:sent])
+    handler.close_connection = True
+
+
+@pytest.fixture
+def served_artifacts(registry, tmp_path, monkeypatch):
+    """The registered version's model and reference bundle served by a local HTTP artifact
+    store, through the real ``HttpArtifactRepository`` executor and transport; only the listing
+    is stubbed. While ``state["cut"]`` is set, every file body is cut short after half of its
+    announced length."""
+    from mlflow.entities import FileInfo
+    from mlflow.store.artifact.http_artifact_repo import HttpArtifactRepository
+
+    from jerisk.registry import BUNDLE_DIR
+
+    version, run_id = registry
+    model_dir = mlflow.artifacts.download_artifacts(
+        f"models:/je-risk/{version}", dst_path=str(tmp_path / "served-model")
+    )
+    bundle_dir = mlflow.artifacts.download_artifacts(
+        run_id=run_id, artifact_path=BUNDLE_DIR, dst_path=str(tmp_path / "served-run")
+    )
+    files = {
+        f"model/{p.relative_to(model_dir).as_posix()}": p.read_bytes()
+        for p in Path(model_dir).rglob("*")
+        if p.is_file()
+    } | {
+        f"run/{BUNDLE_DIR}/{p.relative_to(bundle_dir).as_posix()}": p.read_bytes()
+        for p in Path(bundle_dir).rglob("*")
+        if p.is_file()
+    }
+    state = {"cut": True, "requests": 0}
+
+    def handle(handler):
+        state["requests"] += 1
+        body = files.get(handler.path.removeprefix("/store/"))
+        if body is None:
+            _answer(handler, 404, b"", "text/plain")
+        else:
+            sent = len(body) // 2 if state["cut"] else None
+            _answer(handler, 200, body, "application/octet-stream", sent)
+
+    with _http_server(handle) as base:
+        store = f"{base}/store"
+
+        def list_artifacts(self, path=None):
+            root = self.artifact_uri.removeprefix(f"{store}/")
+            prefix = f"{root}/{path}/" if path else f"{root}/"
+            entries = {}
+            for key, body in files.items():
+                if key.startswith(prefix):
+                    head, _, tail = key[len(prefix) :].partition("/")
+                    rel = f"{path}/{head}" if path else head
+                    entries[rel] = FileInfo(rel, bool(tail), None if tail else len(body))
+            return list(entries.values())
+
+        monkeypatch.setenv("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
+        monkeypatch.setattr(
+            mlflow,
+            "MlflowClient",
+            lambda *args, **kwargs: _FakeClient(artifact_uri=f"{store}/run"),
+        )
+        monkeypatch.setattr(HttpArtifactRepository, "list_artifacts", list_artifacts)
+        monkeypatch.setattr(
+            flow_module,
+            "get_artifact_repository",
+            lambda uri: HttpArtifactRepository(f"{store}/model"),
+        )
+        yield version, state
+
+
+@pytest.mark.parametrize("loader", ["bundle", "model"])
+def test_artifact_cut_short_is_transient_and_loads_on_the_next_attempt(served_artifacts, loader):
+    """Round 7, finding 8: an artifact body cut short arrives as requests' ChunkedEncodingError
+    inside the transfer error; it is transient, and the loader succeeds once the store
+    answers in full."""
+    from jerisk.registry import ArtifactTransferError
+
+    version, state = served_artifacts
+    load = {"bundle": load_version_bundle, "model": load_scoring_model}[loader]
+    with pytest.raises(ArtifactTransferError) as raised:
+        load(version)
+    assert state["requests"] > 0
+    assert any(isinstance(e, requests.exceptions.ChunkedEncodingError) for e in raised.value.errors)
+    assert _is_transient(raised.value)
+    state["cut"] = False
+    loaded = load(version)
+    assert loaded is not None
+
+
+def test_window_whose_artifacts_were_cut_short_is_retried_and_measured(
+    engine, stream, run_once, served_artifacts
+):
+    """Round 7, finding 8: the window stays pending, then is measured on the next run."""
+    version, state = served_artifacts
+    fill_window(engine, stream[:MIN_ENTRIES], T0, version=version, label=0)
+    now = T0 + timedelta(minutes=6)
+    loaders = {"load_model": load_scoring_model, "load_bundle": load_version_bundle}
+    assert run_once(engine, now, **loaders).data_passes == []
+    assert _passes(engine) == {}
+    state["cut"] = False
+    assert run_once(engine, now, **loaders).data_passes == [T0 + timedelta(minutes=5)]
+    (data,) = _passes(engine).values()
+    assert data["status"] != "unavailable"
+
+
+_VERSION_JSON = json.dumps(
+    {"model_version": {"name": "je-risk", "version": "1", "run_id": "run-1", "status": "READY"}}
+).encode()
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "content_type", "code"),
+    [
+        (501, b"Not Implemented", "text/plain", None),
+        (
+            501,
+            json.dumps({"error_code": "NOT_IMPLEMENTED", "message": "later"}).encode(),
+            "application/json",
+            None,
+        ),
+        (403, b"Forbidden", "text/plain", "registry_denied"),
+        (404, b"Not Found", "text/plain", "model_missing"),
+    ],
+    ids=["plain_501", "json_501", "plain_403", "plain_404"],
+)
+def test_registry_501_is_transient_and_recovers_while_403_and_404_stay_permanent(
+    monkeypatch, status, body, content_type, code
+):
+    """Round 7, finding 9: a real ``MlflowClient`` against a local registry. A 501 in either
+    body format is transient and the next lookup succeeds; 403 and 404 keep their codes."""
+    from jerisk.monitoring.flow import _model_version
+
+    monkeypatch.setenv("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
+    answers = [(status, body, content_type), (200, _VERSION_JSON, "application/json")]
+
+    def handle(handler):
+        _answer(handler, *answers.pop(0))
+
+    with _http_server(handle) as url:
+        client = mlflow.MlflowClient(tracking_uri=url, registry_uri=url)
+        if code is None:
+            with pytest.raises(MlflowException) as raised:
+                _model_version(client, "1")
+            assert _is_transient(raised.value)
+            assert _model_version(client, "1").run_id == "run-1"
+        else:
+            with pytest.raises(Unavailable) as refused:
+                _model_version(client, "1")
+            assert refused.value.code == code
