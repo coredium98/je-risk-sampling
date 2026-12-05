@@ -15,6 +15,7 @@ from sqlalchemy import create_engine, text
 
 from jerisk.data.download import fetch_dib, load_ledger
 from jerisk.data.split import split_by_year
+from simulator import generator
 from simulator.drift import inject_manipulation
 
 logger = logging.getLogger(__name__)
@@ -119,6 +120,13 @@ def ground_truth_row(entry, sent_at, delay):
     }
 
 
+def _validate_source(source, drift):
+    if source not in ("generator", "manipulation"):
+        raise ValueError(f"unknown DRIFT_SOURCE {source!r}: expected manipulation or generator")
+    if source == "generator" and drift != "on":
+        raise ValueError("DRIFT_SOURCE=generator requires DRIFT=on")
+
+
 def replay(
     stream,
     api_url,
@@ -130,11 +138,17 @@ def replay(
     seed=42,
     share=0.3,
     control=Path("/control/drift"),
+    source="manipulation",
 ):
+    _validate_source(source, drift)
     if not math.isfinite(rate) or rate <= 0 or delay < 0:
         raise ValueError("rate must be positive and finite and delay nonnegative")
-    toggle = DriftToggle(drift, control)
-    population = inject_manipulation(stream, share, np.random.default_rng(seed))
+    if source == "generator":
+        toggle = None
+        population = stream
+    else:
+        toggle = DriftToggle(drift, control)
+        population = inject_manipulation(stream, share, np.random.default_rng(seed))
     ordered = population.sort_values("posting_date", kind="stable")
     insert = text("""
         INSERT INTO ground_truth (posting_id, label, marking, is_injected, sent_at, released_at)
@@ -160,7 +174,7 @@ def replay(
         wait_for_api(api_url)
         next_send = time.monotonic()
         for _, entry in pending.groupby("posting_id", sort=False):
-            if not toggle.read() and entry.is_injected.iloc[0]:
+            if toggle is not None and not toggle.read() and entry.is_injected.iloc[0]:
                 continue
             payload = score_payload(entry)
             time.sleep(max(0, next_send - time.monotonic()))
@@ -185,13 +199,20 @@ def replay(
 
 
 def main():
-    ledger = load_ledger(fetch_dib(Path.home() / ".cache/jerisk"))
-    _, stream = split_by_year(ledger)
+    source = os.getenv("DRIFT_SOURCE", "manipulation")
+    drift = os.getenv("DRIFT", "off")
+    _validate_source(source, drift)
+    if source == "generator":
+        stream = generator.load_batch()
+    else:
+        ledger = load_ledger(fetch_dib(Path.home() / ".cache/jerisk"))
+        _, stream = split_by_year(ledger)
     replay(
         stream,
         os.environ.get("API_URL", "http://api:8000"),
         float(os.getenv("RATE_PER_SEC", "2")),
-        os.getenv("DRIFT", "off"),
+        drift,
+        source=source,
         delay=int(os.getenv("LABEL_DELAY_SEC", "180")),
     )
 
