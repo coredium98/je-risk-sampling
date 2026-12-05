@@ -331,7 +331,7 @@ simulator's 30% injection was above it. Clean windows often sit exactly at 0.090
 comparison must stay strict. With 300-entry windows (a slower simulator), 8.6% of clean
 windows were above the threshold.
 
-The first-digit test is recorded for each window and available for the Task 10 dashboard,
+The first-digit test is recorded for each window and available for the Population monitoring dashboard (the first-digit MAD panel),
 but it does not raise alerts. For each model version the `flows` container stores its
 threshold in `monitoring_thresholds` (metric `digit_mad`, `alerts = false`), with the same
 calibration as the model's registry record: 200 random windows of 300 label-0 entries from
@@ -581,7 +581,7 @@ CREATE UNIQUE INDEX retraining_decision_errors_window_code
 COMMIT;
 ```
 
-If the earlier Task 9b migration already added `registering_at`, only the read-error marker
+If the volume was already migrated with an earlier draft of this retraining change (PR #31), which had added `registering_at`, only the read-error marker
 is new: `ALTER TABLE retraining_events ADD COLUMN IF NOT EXISTS state_read_error text;`.
 
 Alternatively, `docker compose down -v` recreates the volumes from `db/init.sql`; this deletes
@@ -732,7 +732,14 @@ Roles:
 - Claude: authors and reviews PRs.
 - Codex: authors and reviews PRs.
 
-Review rule, adopted after PR #1: no PR is reviewed only by its author, and no PR is merged before an agent review **and** Zacharie's approval. PR #1 was merged without independent teammate review or recorded GitHub approval (only Claude's own internal review ran) — a recorded exception (see `docs/field-journal.md`, 2026-12-03, and [PR #1](https://github.com/coredium98/je-risk-sampling/pull/1)). GitHub states that "pull request authors cannot approve their own pull requests"; every PR here is opened from Zacharie's account `coredium98`, so Zacharie, acting from that account, cannot use GitHub's Approve. His approval is recorded as his own comment ("Approved — Zacharie") on the PR. Squash merges are disabled.
+Review rule, adopted after PR #1: no PR is reviewed only by its author, and no PR is merged before an agent review **and** Zacharie's approval. PR #1 was merged without independent teammate review or recorded GitHub approval (only Claude's own internal review ran) — a recorded exception (see `docs/field-journal.md`, 2026-12-03, and [PR #1](https://github.com/coredium98/je-risk-sampling/pull/1)). GitHub states that "pull request authors cannot approve their own pull requests"; every PR here is opened from Zacharie's account `coredium98`, so Zacharie, acting from that account, cannot use GitHub's Approve. His approval is therefore recorded as a comment on the PR, and every comment is posted from that same account, so GitHub cannot show who typed it. What each record says:
+
+- #2–#31: "Approved — Zacharie" comments. Only the one on #12 states how it was posted ("Posted by Claude at Zacharie's request … the approval and its wording are his"); the others carry no posting note.
+- #33 and #35–#39: `approval:zacharie` comments that each say they were posted by Claude on Zacharie's explicit instruction of 2026-12-05. They list the agent reviews and the CI status.
+- #34: an `approval:zacharie` comment with no posting note. It summarises Codex's review in the third person.
+- #32 is the exception to the rule above: authored by Zacharie, reviewed by Claude (Request changes, then Approve), and merged with no separate approval comment, because the author cannot approve his own PR.
+
+Who authored what, from [docs/pr-log.md](docs/pr-log.md) for PRs #1–#39: Zacharie 2 (#32, #33), Claude 24, Codex 13. Git commit identities do not separate the agents, so the PR log and the comment prefixes (`review:claude`, `review:codex`) carry the attribution. Squash merges are disabled.
 
 Solo work was approved by the instructor. Zacharie is the only human on the team.
 
