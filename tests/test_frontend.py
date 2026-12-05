@@ -431,6 +431,7 @@ def test_contributions_are_listed_in_words():
         "These factors increased the model’s score relative to its baseline. Other factors can offset them."
         in html
     )
+    assert "Factors specific to the entry's user are not shown." not in html
 
 
 def test_empty_contributions_say_nothing_raised_the_score():
@@ -454,9 +455,29 @@ def test_training_user_factor_is_rejected_by_frontend():
     assert 'id="result-title"' not in response.text
 
 
+def test_contribution_labels_are_autoescaped():
+    html = post_form(
+        with_contributions([contribution("Entry <script>alert(1)</script>")]), VALID_FORM
+    ).text
+    assert "Entry &lt;script&gt;alert(1)&lt;/script&gt;: 1,500.5" in html
+    assert "Entry <script>alert(1)</script>" not in html
+
+
 def test_withheld_user_factor_is_disclosed_without_an_identity():
     html = post_form(with_contributions([contribution()], True), VALID_FORM).text
     assert "Factors specific to the entry's user are not shown." in html
+
+
+@pytest.mark.parametrize(
+    "user_factors_withheld",
+    ["true", None, 1],
+    ids=["string", "null", "integer"],
+)
+def test_non_boolean_user_factors_withheld_shows_unavailable_banner(user_factors_withheld):
+    response = post_form(with_contributions([contribution()], user_factors_withheld), VALID_FORM)
+    assert response.status_code == 200
+    assert UNAVAILABLE in response.text
+    assert 'id="result-title"' not in response.text
 
 
 @pytest.mark.parametrize(

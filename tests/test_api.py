@@ -182,12 +182,14 @@ def test_score_valid_entry(client):
     body = r.json()
     assert r.status_code == 200 and 0 <= body["score"] <= 1
     assert "contributions" not in body
+    assert "user_factors_withheld" not in body
 
 
 def test_score_returns_positive_contributions(client):
     body = client.post("/score?explain=true", json=VALID).json()
     contributions = body["contributions"]
     assert isinstance(contributions, list) and len(contributions) <= 3
+    assert type(body["user_factors_withheld"]) is bool
     values = [c["contribution"] for c in contributions]
     assert all(v > 0 for v in values) and values == sorted(values, reverse=True)
     assert all(
@@ -328,6 +330,7 @@ def test_contributions_are_null_for_an_isolation_forest(registry, make_client, s
     register(fit_risk_model(train, "iforest", "RT", {}, seed=42))
     body = make_client().post("/score?explain=true", json=VALID).json()
     assert 0 <= body["score"] <= 1 and body["contributions"] is None
+    assert "user_factors_withheld" not in body
 
 
 def test_an_explain_failure_is_not_swallowed(client, monkeypatch, database_url):
