@@ -7,6 +7,7 @@ Prefect and the MLflow registry lookup are replaced by ``FakePrefect`` and plain
 except in the tests that run ``training_flow`` against a temporary MLflow store.
 """
 
+import json
 import ssl
 import threading
 import time
@@ -1440,6 +1441,14 @@ def test_end_to_end_once(training_env, stream, run_once):
     assert (str(production) == outcome.version) == row["promoted"]
     assert released <= outcome.training_ids
     assert not unreleased & outcome.training_ids
+    # An auditor can prove from MLflow alone which entries entered the retraining.
+    recorded = client.download_artifacts(row["run_id"], "training_ids.json")
+    with open(recorded, encoding="utf-8") as handle:
+        artifact = json.load(handle)
+    assert artifact["training_ids"] == sorted(outcome.training_ids)
+    assert released <= set(artifact["training_ids"])
+    assert not unreleased & set(artifact["training_ids"])
+    assert artifact["extra_audited_ids"] == sorted(released)
 
 
 def test_training_failure_marks_event_failed(training_env, stream):
