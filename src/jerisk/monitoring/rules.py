@@ -12,7 +12,9 @@ the triggering window is recorded as ``digit_fail``, as context only.
 
 Claim: ``claim_window`` records a ``claimed`` event per window (``UNIQUE(window_end)``), under
 a Postgres advisory lock, unless a recent event blocks it (the cooldown): a ``trained`` event
-finished within the cooldown or a ``claimed`` event younger than ``CLAIM_EXPIRY``. ``failed``
+finished within the cooldown or a ``claimed`` event younger than ``CLAIM_EXPIRY``, both counted
+back from the claim's own clock (the database clock, read under the lock), not from the
+monitoring run's start time. ``failed``
 events never block, and neither do stale claims (a training run that died without reporting).
 
 Training data: ``released_training_lines`` rebuilds the stored entries whose ground truth was
@@ -23,8 +25,9 @@ marking. Retrained is not promoted: training registers a new version and the pro
 Every reason code is a literal written at its site, never derived from a message.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 import sqlalchemy as sa
@@ -64,6 +67,24 @@ class RetrainingEventInvalid(Exception):
     def __init__(self, event_id: int):
         super().__init__(f"retraining event {event_id} is unknown or not claimed")
         self.code = "retraining_event_invalid"
+        self.event_id = event_id
+
+
+class NoReleasedLabels(Exception):
+    """No stored entry had its ground truth released by the event's ``claimed_at``."""
+
+    def __init__(self, event_id: int):
+        super().__init__(f"retraining event {event_id}: no label released by its claim")
+        self.code = "no_released_labels"
+        self.event_id = event_id
+
+
+class RetrainingEventNotClaimed(Exception):
+    """The training outcome could not be recorded: the event had left ``claimed``."""
+
+    def __init__(self, event_id: int):
+        super().__init__(f"retraining event {event_id} was no longer claimed at the outcome")
+        self.code = "retraining_event_not_claimed"
         self.event_id = event_id
 
 
@@ -138,38 +159,51 @@ def should_retrain(conn: Connection, now: datetime) -> RetrainDecision:
 def claim_window(
     conn: Connection,
     window_end: datetime,
-    now: datetime,
     reasons: list[str],
     cooldown: timedelta = COOLDOWN,
+    *,
+    clock: Callable[[], datetime] | None = None,
 ) -> int | None:
     """Record a ``claimed`` event for ``window_end`` and return its id, in one transaction.
 
-    None when the window already has an event, or when a ``trained`` event finished within
-    ``cooldown`` or a ``claimed`` event is younger than ``CLAIM_EXPIRY`` (both counted back
-    from ``now``). On Postgres the check and the insert run under a transaction-scoped
-    advisory lock, so concurrent monitoring runs claim one at a time.
+    ``conn`` must not be inside a transaction. The claim's reference time is read once the
+    lock is held: ``clock()`` when given (tests), else the database clock on Postgres
+    (``clock_timestamp()``, read after ``pg_advisory_xact_lock``) or the Python clock
+    elsewhere. It is the event's ``claimed_at`` and the end of both cooldown windows, so an
+    event committed by a concurrent run or a training run that finished while this monitoring
+    run was busy is always counted.
+
+    None when the window already has an event, or when a ``trained`` event finished less than
+    ``cooldown`` ago or a ``claimed`` event is younger than ``CLAIM_EXPIRY`` (strictly: an
+    event exactly that old no longer blocks). Events dated after the reference time block too.
+
+    Isolation: the advisory lock orders concurrent claims only under READ COMMITTED (the
+    Postgres default, used by every engine here). Each statement then sees the rows committed
+    before it started, so the cooldown check after the lock sees the other run's claim. Under
+    REPEATABLE READ or SERIALIZABLE the snapshot would be taken at the lock statement, before
+    the wait, and the check could miss that claim.
     """
-    window_end, now = to_utc(window_end), to_utc(now)
+    window_end = to_utc(window_end)
     e = t.retraining_events
     with conn.begin():
-        if conn.dialect.name == "postgresql":
+        postgres = conn.dialect.name == "postgresql"
+        if postgres:
             conn.execute(sa.text("SELECT pg_advisory_xact_lock(:key)"), {"key": CLAIM_LOCK_KEY})
+        if clock is not None:
+            at = clock()
+        elif postgres:
+            at = conn.execute(sa.text("SELECT clock_timestamp()")).scalar_one()
+        else:
+            at = datetime.now(UTC)
+        at = to_utc(at)
         taken = conn.execute(sa.select(e.c.id).where(e.c.window_end == window_end)).first()
         if taken is not None:
             return None
         blocking = conn.execute(
             sa.select(e.c.id).where(
                 sa.or_(
-                    sa.and_(
-                        e.c.state == TRAINED,
-                        e.c.finished_at > now - cooldown,
-                        e.c.finished_at <= now,
-                    ),
-                    sa.and_(
-                        e.c.state == CLAIMED,
-                        e.c.claimed_at > now - CLAIM_EXPIRY,
-                        e.c.claimed_at <= now,
-                    ),
+                    sa.and_(e.c.state == TRAINED, e.c.finished_at > at - cooldown),
+                    sa.and_(e.c.state == CLAIMED, e.c.claimed_at > at - CLAIM_EXPIRY),
                 )
             )
         ).first()
@@ -177,7 +211,7 @@ def claim_window(
             return None
         inserted = conn.execute(
             e.insert().values(
-                window_end=window_end, state=CLAIMED, claimed_at=now, reasons=list(reasons)
+                window_end=window_end, state=CLAIMED, claimed_at=at, reasons=list(reasons)
             )
         )
         return int(inserted.inserted_primary_key[0])

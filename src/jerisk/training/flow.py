@@ -13,6 +13,7 @@ Run on the full DIB data with ``python -m jerisk.training.flow --n-trials N``; a
 """
 
 import argparse
+import logging
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -41,7 +42,9 @@ from jerisk.evaluation.topk import (
 from jerisk.features.build import ReferenceStats, build_entry_features, entry_labels, fit_reference
 from jerisk.monitoring.rules import (
     CLAIMED,
+    NoReleasedLabels,
     RetrainingEventInvalid,
+    RetrainingEventNotClaimed,
     mark_failed,
     mark_trained,
     read_event,
@@ -60,6 +63,8 @@ from jerisk.training.models import (
     suggest_lgbm_params,
 )
 from jerisk.training.risk_model import fit_risk_model
+
+logger = logging.getLogger(__name__)
 
 EXPERIMENT_NAME = "je-risk-sampling"
 N_FOLDS = 5
@@ -487,8 +492,12 @@ def training_flow(
     stored entries whose labels were released by the event's ``claimed_at``
     (``released_training_lines``), and the outcome is recorded on the event: ``trained`` with
     the run, the new version and whether it was promoted, or ``failed`` with the literal code
-    ``training_failed`` (the error is re-raised). An unknown or not ``claimed`` event trains
-    nothing and raises ``RetrainingEventInvalid`` (code ``retraining_event_invalid``).
+    ``training_failed`` (the error is re-raised). When no label was released by the claim,
+    nothing is trained: the event is ``failed`` with ``no_released_labels`` and
+    ``NoReleasedLabels`` is raised. If the event left ``claimed`` before the outcome is
+    written, ``RetrainingEventNotClaimed`` (code ``retraining_event_not_claimed``) is raised.
+    An unknown or not ``claimed`` event trains nothing and raises ``RetrainingEventInvalid``
+    (code ``retraining_event_invalid``).
 
     Single writer: run one ``training_flow`` per registered model at a time (see
     ``register_and_promote``).
@@ -508,27 +517,70 @@ def _retrain(
     engine: sa.Engine, event_id: int, data_path: Path | None, n_trials: int
 ) -> TrainingOutcome:
     """Train on the lines released by the event's claim, and record the outcome on it."""
+    # Imported here: jerisk.monitoring.flow imports this module.
+    from jerisk.monitoring.flow import write_retrying_once
+
     with engine.connect() as conn:
         event = read_event(conn, event_id)
     if event is None or event.state != CLAIMED:
         raise RetrainingEventInvalid(event_id)
+
+    def fail(code: str) -> None:
+        """Mark the event failed with ``code``; a failure to do so is logged, never raised,
+        so the error that ended training stays the one the run reports."""
+        try:
+            write_retrying_once(
+                engine, lambda conn: mark_failed(conn, event_id, datetime.now(UTC), code)
+            )
+        except Exception:
+            logger.exception(
+                "retraining event %d could not be marked failed (%s); it stays claimed until "
+                "its claim expires",
+                event_id,
+                code,
+            )
+
     try:
         with engine.connect() as conn:
             extra = released_training_lines(conn, event.claimed_at)
+    except Exception:
+        fail("training_failed")
+        raise
+    if extra.empty:
+        fail("no_released_labels")
+        raise NoReleasedLabels(event_id)
+    try:
         outcome = _train(data_path, extra, n_trials)
     except Exception:
-        with engine.begin() as conn:
-            mark_failed(conn, event_id, datetime.now(UTC), "training_failed")
+        fail("training_failed")
         raise
-    with engine.begin() as conn:
-        mark_trained(
+    logger.info(
+        "retraining event %d trained: run_id=%s version=%s promoted=%s",
+        event_id,
+        outcome.run_id,
+        outcome.version,
+        outcome.promoted,
+    )
+    recorded = write_retrying_once(
+        engine,
+        lambda conn: mark_trained(
             conn,
             event_id,
             datetime.now(UTC),
             run_id=outcome.run_id,
             new_version=outcome.version,
             promoted=outcome.promoted,
+        ),
+    )
+    if not recorded:
+        logger.error(
+            "retraining event %d left 'claimed' before its outcome was recorded "
+            "(run_id=%s version=%s)",
+            event_id,
+            outcome.run_id,
+            outcome.version,
         )
+        raise RetrainingEventNotClaimed(event_id)
     return outcome
 
 
