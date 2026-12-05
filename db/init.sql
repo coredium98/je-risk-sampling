@@ -152,7 +152,8 @@ CREATE TABLE retraining_events (
     submitted_at timestamptz,
     started_at timestamptz,
     attempt_started_at timestamptz,
-    registering_at timestamptz
+    registering_at timestamptz,
+    state_read_error text
 );
 
 CREATE TABLE retraining_decision_errors (

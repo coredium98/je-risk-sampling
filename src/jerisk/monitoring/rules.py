@@ -71,7 +71,7 @@ COOLDOWN = timedelta(minutes=15)
 CLAIM_EXPIRY = timedelta(minutes=60)
 MAX_ATTEMPTS = 3  # submissions of one event, the first included
 # A failed event whose last reason is in LATE_LOOKUP_REASONS and that recorded an MLflow run
-# is looked up in the registry again while it was claimed less than this long ago (a worker
+# is looked up in the registry again for this long after failure (a worker
 # past its last ownership check may still register its version).
 EXPIRED_LOOKUP_PERIOD = timedelta(hours=24)
 # pg_advisory_xact_lock key serialising claims across monitoring runs ("jerisk" in ASCII).
@@ -438,6 +438,8 @@ def record_decision_error(
     at most one row per code per ``UNKNOWN_WINDOW_ERROR_PERIOD``, checked here.
     """
     d = t.retraining_decision_errors
+    if window_end is None:
+        _lock(conn)  # Serialize the rolling-hour check, including its insert.
     at = reference_time(conn, clock)
     row = {"occurred_at": at, "window_end": None, "code": code, "details": details}
     if window_end is None:
@@ -480,7 +482,7 @@ def active_events(conn: Connection) -> list:
 def expired_registrations(conn: Connection, clock: Clock = None) -> list:
     """``failed`` events whose last reason is in ``LATE_LOOKUP_REASONS`` and that recorded an
     MLflow run (their worker passed its first ownership check, so it may have passed its final
-    one and registered after the failure was recorded), claimed less than
+    one and registered after the failure was recorded), failed less than
     ``EXPIRED_LOOKUP_PERIOD`` ago; oldest first."""
     e = t.retraining_events
     at = reference_time(conn, clock)
@@ -489,7 +491,7 @@ def expired_registrations(conn: Connection, clock: Clock = None) -> list:
         .where(
             e.c.state == FAILED,
             e.c.run_id.is_not(None),
-            e.c.claimed_at > at - EXPIRED_LOOKUP_PERIOD,
+            e.c.finished_at > at - EXPIRED_LOOKUP_PERIOD,
             _last_reason(conn).in_(LATE_LOOKUP_REASONS),
         )
         .order_by(e.c.id)
@@ -683,6 +685,22 @@ def record_registry_outcome(
     )
 
 
+def record_state_read_failure(conn: Connection, event) -> bool:
+    """Report a permanent Prefect read error once per attempt, preserving worker ownership."""
+    e = t.retraining_events
+    return _update(
+        conn,
+        event.id,
+        [
+            e.c.state.in_((SUBMITTED, TRAINING)),
+            e.c.attempt == event.attempt,
+            e.c.flow_run_id == event.flow_run_id,
+            e.c.state_read_error.is_(None),
+        ],
+        state_read_error="prefect_state_unreadable",
+    )
+
+
 def resubmit(
     conn: Connection, event_id: int, state: str, attempt: int, *, clock: Clock = None
 ) -> bool:
@@ -702,6 +720,7 @@ def resubmit(
         [e.c.state == state, e.c.attempt == attempt, e.c.registering_at.is_(None)],
         state=CLAIMED,
         attempt=attempt + 1,
+        state_read_error=None,
         attempt_started_at=_clock_value(conn, clock),
         flow_run_id=None,
         run_id=None,

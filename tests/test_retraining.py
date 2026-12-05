@@ -7,10 +7,12 @@ Prefect and the MLflow registry lookup are replaced by ``FakePrefect`` and plain
 except in the tests that run ``training_flow`` against a temporary MLflow store.
 """
 
+import ssl
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import httpx
 import mlflow
@@ -750,14 +752,25 @@ def test_accepted_submission_with_lost_reply_gives_one_run(engine):
     assert len(prefect.runs) == 1 and len(prefect.calls) == 2
 
 
-def test_unclassified_submission_error_leaves_the_event_claimed_and_fails_the_run(engine):
+@pytest.mark.parametrize(
+    "failure",
+    [
+        RuntimeError("client bug"),
+        httpx.UnsupportedProtocol("scheme"),
+        httpx.LocalProtocolError("bad headers"),
+        httpx.ConnectError("TLS"),
+    ],
+)
+def test_permanent_submission_error_is_recorded_once(engine, failure):
+    if isinstance(failure, httpx.ConnectError):
+        failure.__cause__ = ssl.SSLCertVerificationError("untrusted")
     drifted(engine)
     prefect = FakePrefect()
-    prefect.before.append(RuntimeError("unexpected client bug"))
-    with pytest.raises(RuntimeError, match="unexpected client bug"):
-        step(engine, prefect, NOW)
+    prefect.before.append(failure)
+    step(engine, prefect, NOW)
+    step(engine, prefect, NOW + timedelta(minutes=2))
     (row,) = events(engine)
-    assert row["state"] == "claimed"
+    assert (row["state"], row["reasons"][-1], len(prefect.calls)) == ("failed", "submit_failed", 1)
 
 
 @pytest.mark.parametrize("transient", [True, False], ids=["transient", "permanent"])
@@ -1012,7 +1025,16 @@ def test_permanent_state_read_error_leaves_the_event_and_is_reported_once(engine
     assert [type(e) for e in errors] == [httpx.HTTPStatusError]
     row = event(engine, event_id)
     assert (row["state"], row["reasons"]) == ("submitted", ["drift_above_threshold"])
+    assert row["state_read_error"] == "prefect_state_unreadable"
     errors = []
+    reconcile_training(
+        engine,
+        clock=lambda: NOW + timedelta(minutes=7),
+        read_state=lambda _: pytest.fail("permanent read repeated"),
+        find_version=no_version,
+        errors=errors,
+    )
+    assert errors == []
     reconcile_training(
         engine,
         clock=lambda: NOW + CLAIM_EXPIRY,
@@ -1447,21 +1469,44 @@ def test_no_released_labels_fails_with_its_own_code(training_env, stream):
     assert mlflow.get_experiment_by_name("je-risk-sampling") is None
 
 
-def test_failed_mark_keeps_the_training_error(training_env, stream, monkeypatch):
+@pytest.mark.parametrize(
+    ("released", "error", "code"),
+    [
+        (False, NoReleasedLabels, "no_released_labels"),
+        (True, DataValidationError, "training_failed"),
+    ],
+)
+def test_failed_mark_keeps_the_training_error(
+    training_env, stream, monkeypatch, released, error, code
+):
     from jerisk.training import flow as training_module
 
     engine = training_env
     posting_id = score(engine, stream[0], NOW - timedelta(minutes=10))
-    release(engine, posting_id, released_at=NOW - timedelta(minutes=1), label=1, marking=0)
+    if released:
+        release(engine, posting_id, released_at=NOW - timedelta(minutes=1), label=1, marking=0)
     event_id = claim(engine, W, NOW)
 
     def broken_mark(*args, **kwargs):
         raise RuntimeError("database refused the update")
 
     monkeypatch.setattr(training_module, "mark_failed", broken_mark)
-    with pytest.raises(DataValidationError):
+    with pytest.raises(error):
         retrain(engine, event_id)
     assert event(engine, event_id)["state"] == "training"
+    from jerisk.monitoring.flow import read_flow_run_state, reconcile_training
+
+    row = event(engine, event_id)
+    assert read_flow_run_state(row["flow_run_id"]) == code
+    reconcile_training(
+        engine,
+        clock=lambda: NOW + timedelta(minutes=3),
+        read_state=read_flow_run_state,
+        find_version=no_version,
+        errors=[],
+    )
+    row = event(engine, event_id)
+    assert (row["state"], row["attempt"], row["reasons"][-1]) == ("failed", 1, code)
 
 
 def test_outcome_on_an_event_no_longer_training_raises(training_env, stream, monkeypatch):
@@ -2465,7 +2510,11 @@ def test_pg_per_attempt_expiry_and_the_expired_lookup(pg):
         found = rules.expired_registrations(conn, clock=lambda: minutes(120))
         assert event_id in [r.id for r in found]
         later = rules.expired_registrations(conn, clock=lambda: base + rules.EXPIRED_LOOKUP_PERIOD)
-        assert event_id not in [r.id for r in later]
+        assert event_id in [r.id for r in later]
+        boundary = minutes(116) + rules.EXPIRED_LOOKUP_PERIOD
+        assert event_id not in [
+            r.id for r in rules.expired_registrations(conn, clock=lambda: boundary)
+        ]
         outcome = {"run_id": "run-x", "new_version": "7", "promoted": False}
         assert not rules.record_registry_outcome(
             conn, event_id, state="failed", attempt=2, last_reasons=("training_lost",), **outcome
@@ -2512,3 +2561,74 @@ def test_pg_per_attempt_expiry_and_the_expired_lookup(pg):
         "training_lost",
         "registry_lookup_failed",
     ]
+
+
+def test_reconciliation_waits_for_final_promotion_evidence(training_env, monkeypatch):
+    from jerisk.monitoring import flow as monitor
+    from jerisk.registry import promotion_lock
+
+    first_read = threading.Event()
+    version = SimpleNamespace(version="2", run_id="run", tags={})
+
+    def search(query):
+        first_read.set()
+        return [SimpleNamespace(version=version.version, run_id=version.run_id, tags={})]
+
+    registry = SimpleNamespace(
+        search_model_versions=search,
+        get_model_version=lambda *_: version,
+        get_registered_model=lambda _: SimpleNamespace(aliases={"production": "1"}),
+    )
+    monkeypatch.setattr(monitor.mlflow, "MlflowClient", lambda: registry)
+    with promotion_lock(), pytest.raises(monitor._PromotionPending):
+        monitor.find_event_version(1, NOW)
+    assert first_read.is_set()
+    version.tags["promoted"] = "true"
+    assert monitor.find_event_version(1, NOW).promoted is True
+
+
+@pytest.mark.integration
+def test_pg_null_window_errors_serialize(pg):
+    engine, base = pg
+    code = "decision_failed"
+    d = tables.retraining_decision_errors
+    ready = threading.Event()
+
+    def insert():
+        with engine.begin() as conn:
+            ready.set()
+            return rules.record_decision_error(conn, None, code, {}, clock=lambda: base)
+
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            with engine.begin() as conn:
+                assert rules.record_decision_error(conn, None, code, {}, clock=lambda: base)
+                future = pool.submit(insert)
+                assert ready.wait(5)
+                # Wait until the second backend is actually blocked by this transaction.
+                pid = conn.scalar(sa.text("select pg_backend_pid()"))
+                until = time.monotonic() + 5
+                while not conn.scalar(
+                    sa.text(
+                        "select exists(select from pg_stat_activity where :pid = any(pg_blocking_pids(pid)))"
+                    ),
+                    {"pid": pid},
+                ):
+                    assert time.monotonic() < until
+                    time.sleep(0.02)
+            assert future.result(timeout=5) is False
+    finally:
+        with engine.begin() as conn:
+            conn.execute(
+                d.delete().where(
+                    d.c.window_end.is_(None), d.c.occurred_at == base, d.c.code == code
+                )
+            )
+
+
+def test_prefect_untrusted_tls_is_a_permanent_submission_failure(untrusted_https_url):
+    from jerisk.monitoring.flow import submission_outcome
+
+    with pytest.raises(httpx.ConnectError) as failure:
+        httpx.get(untrusted_https_url, trust_env=False)
+    assert submission_outcome(failure.value) == "refused"

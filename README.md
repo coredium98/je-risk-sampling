@@ -363,9 +363,9 @@ Submission: the monitoring run starts the `training` deployment without waiting
 (`run_deployment(..., timeout=0)`), so training never holds the monitoring slot. Its parameters
 are the event id, `claimed_at` and `attempt`, and its idempotency key is
 `retraining-event-{id}-{claimed_at}-{attempt}`, so Prefect returns the existing run when the
-same attempt is submitted again. A definitive refusal (the deployment is missing, or a 4xx other
-than 408 or 429) marks the event `failed` with `submit_failed`. A connection error, a timeout, a
-5xx, 408 or 429 leaves it `claimed`.
+same attempt is submitted again. Timeouts, temporary connection failures, 5xx, 408 and 429 leave the event `claimed`.
+Permanent errors, including invalid client configuration and untrusted certificates, record
+`submit_failed` once.
 
 Reconciliation: every monitoring run first settles the events in progress, then decides, then
 submits.
@@ -376,15 +376,17 @@ submits.
 - A `submitted` or `training` event whose flow run has ended, or whose current attempt has
   expired, is looked up in MLflow by its tags (`retraining_event_id`,
   `retraining_claimed_at`). If a version is found, the event becomes `trained` from it, even
-  when the worker's own final write was lost. Otherwise:
+  when the worker's own final write was lost. If the promotion tag is missing, reconciliation
+  defers while the writer holds the promotion lock, then rereads the version under that lock
+  before consulting the alias. When no version is found:
   - an expired attempt gives `claim_expired`;
   - a run that ended before the worker passed its last check before registration
     (`registering_at` empty: `submitted`, or `training` stopped before registering) is
     resubmitted with the next attempt: nothing was registered;
   - a run that ended while `training` past that last check gives `training_lost`.
 - A `failed` event whose last reason is `claim_expired`, `training_lost` or
-  `reconciliation_failed`, and that recorded an MLflow run, is looked up again while it was
-  claimed less than 24 hours ago. Its worker had passed its first ownership check and may have
+  `reconciliation_failed`, and that recorded an MLflow run, is looked up again for 24 hours
+  after failure (`finished_at`). Its worker had passed its first ownership check and may have
   registered after the failure was recorded: for example a worker that Prefect marked CRASHED
   (a lost heartbeat) while it was still registering. If a version is found, the event becomes
   `trained` from it. This is the only way out of `failed`. If that lookup itself fails with a
@@ -394,23 +396,22 @@ submits.
 A `submitted` event is left behind when the worker gave it back after a transient failure, or
 when the run ended before it started. A `training` event that never reached registration is
 left behind when the worker could not write its outcome, for example during a database outage
-longer than its retries: a lost release after a transient error, or a lost `training_failed`
-or `no_released_labels` mark. Such an event is resubmitted, up to 3 attempts, then gets
-`retries_exhausted`; the original cause is then only in the worker's logs.
+longer than its retries. For permanent worker failures, Prefect also stores a named Failed
+state (`training_failed` or `no_released_labels`). Reconciliation restores that disposition
+if the PostgreSQL failure write was lost. A lost release after a transient error permits
+another attempt with the same cutoff.
 
-Each event is reconciled on its own. A transient error (database, MLflow or Prefect
-unreachable, a 5xx, 408 or 429) leaves that event for the next run. A permanent error reading
-the flow run state from Prefect (for example a 401 or 403) for an attempt that has not expired
-concerns Prefect, not the event, whose worker may still be running: it is logged, the run ends
-Failed once, and the event is left. The attempt's 60-minute expiry bounds this, so every
-monitoring run until then can end Failed. Any other permanent error marks that event `failed`
-with `reconciliation_failed` (the error type is logged, never used as a code), the other events
+Each event is reconciled on its own. A transient error leaves the event for the next run.
+A permanent Prefect state-read error records `prefect_state_unreadable` once for the
+attempt and fails that monitoring run. The worker retains ownership. Later passes skip
+the Prefect read until expiry, when registry reconciliation resumes. Any other permanent error marks that
+event `failed` with `reconciliation_failed` (the error type is logged, never used as a code), the other events
 are still settled, and the run ends Failed once. The next run no longer selects that event, so
 the same error does not fail every run.
 
-Attempts: one event is submitted at most 3 times (`MAX_ATTEMPTS`), always with the same
-`claimed_at`, which is the training cutoff. After the third, it is `failed` with
-`retries_exhausted`.
+Each event has at most three distinct attempts (`MAX_ATTEMPTS`), all with the original
+training cutoff, `claimed_at`. Retrying a submission uses the same attempt key. When a third
+retryable attempt ends without registering a version, the event records `retries_exhausted`.
 
 Expiry: each attempt has 60 minutes in total (`CLAIM_EXPIRY`), counted from when the attempt
 was created (`attempt_started_at`): the claim for attempt 1, the resubmission for attempts 2
@@ -527,7 +528,8 @@ ALTER TABLE retraining_events
     ADD COLUMN submitted_at timestamptz,
     ADD COLUMN started_at timestamptz,
     ADD COLUMN attempt_started_at timestamptz,
-    ADD COLUMN registering_at timestamptz;
+    ADD COLUMN registering_at timestamptz,
+    ADD COLUMN state_read_error text;
 CREATE TABLE retraining_decision_errors (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     occurred_at timestamptz NOT NULL,
@@ -539,6 +541,9 @@ CREATE UNIQUE INDEX retraining_decision_errors_window_code
     ON retraining_decision_errors (window_end, code);
 COMMIT;
 ```
+
+If the earlier Task 9b migration already added `registering_at`, only the read-error marker
+is new: `ALTER TABLE retraining_events ADD COLUMN IF NOT EXISTS state_read_error text;`.
 
 Alternatively, `docker compose down -v` recreates the volumes from `db/init.sql`; this deletes
 the stack's data.

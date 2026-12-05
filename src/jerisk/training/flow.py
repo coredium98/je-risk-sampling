@@ -27,6 +27,7 @@ import optuna
 import pandas as pd
 import sqlalchemy as sa
 from prefect import flow
+from prefect.states import Failed, State
 from sklearn.metrics import average_precision_score
 from sklearn.model_selection import StratifiedKFold
 
@@ -494,7 +495,7 @@ def training_flow(
     retraining_event_id: int | None = None,
     claimed_at: datetime | None = None,
     attempt: int = 1,
-) -> TrainingOutcome:
+) -> TrainingOutcome | State:
     """Matrix, selection, packaging, registration and promotion, in one Prefect flow.
 
     ``data_path`` is a DIB ledger CSV; when None the checksum-verified download is used.
@@ -523,8 +524,19 @@ def training_flow(
     engine = sa.create_engine(os.environ["JERISK_DATABASE_URL"], pool_pre_ping=True)
     try:
         return _retrain(engine, retraining_event_id, claimed_at, attempt, data_path, n_trials)
+    except _WorkerDisposition as failure:
+        return Failed(name=failure.code, data=failure.error)
     finally:
         engine.dispose()
+
+
+class _WorkerDisposition(Exception):
+    """A permanent worker outcome to publish in Prefect independently of PostgreSQL."""
+
+    def __init__(self, code: str, error: Exception):
+        super().__init__(code)
+        self.code = code
+        self.error = error
 
 
 def _current_flow_run_id() -> str | None:
@@ -629,7 +641,7 @@ def _retrain(
         except Exception as exc:
             if not _is_transient(exc):
                 fail("training_failed")
-                raise
+                raise _WorkerDisposition("training_failed", exc) from exc
             if read == READ_ATTEMPTS:
                 logger.warning("retraining event %d: released labels unreadable", event_id)
                 write(lambda conn: release_ownership(conn, event_id, own), "released")
@@ -638,7 +650,7 @@ def _retrain(
             time.sleep(READ_BACKOFF_SEC * read)
     if extra.empty:
         fail("no_released_labels")
-        raise NoReleasedLabels(event_id)
+        raise _WorkerDisposition("no_released_labels", NoReleasedLabels(event_id))
 
     registering = False  # set once the last check before registration has passed
 
@@ -671,6 +683,7 @@ def _retrain(
             write(lambda conn: release_ownership(conn, event_id, own), "released")
         else:
             fail("training_failed")
+            raise _WorkerDisposition("training_failed", exc) from exc
         raise
     logger.info(
         "retraining event %d trained: run_id=%s version=%s promoted=%s",
@@ -701,6 +714,7 @@ def _retrain(
             and current.state == TRAINED
             and current.run_id == outcome.run_id
             and current.new_version == outcome.version
+            and current.promoted == outcome.promoted
         ):
             logger.info(
                 "retraining event %d was already recorded as trained by this run (run_id=%s)",

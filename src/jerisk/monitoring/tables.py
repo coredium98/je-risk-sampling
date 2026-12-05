@@ -210,6 +210,7 @@ retraining_events = sa.Table(
     sa.Column("started_at", _TS),
     sa.Column("attempt_started_at", _TS),
     sa.Column("registering_at", _TS),
+    sa.Column("state_read_error", sa.Text),
     sa.CheckConstraint(
         "state IN ('claimed', 'submitted', 'training', 'trained', 'failed')",
         name="retraining_state",

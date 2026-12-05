@@ -115,6 +115,7 @@ from jerisk.monitoring.rules import (
     mark_submitted,
     record_decision_error,
     record_registry_outcome,
+    record_state_read_failure,
     resubmit,
 )
 from jerisk.registry import (
@@ -127,6 +128,7 @@ from jerisk.registry import (
     code_digest,
     download_keeping_transfer_errors,
     load_reference_bundle_at,
+    promotion_lock,
 )
 from jerisk.training.flow import DEFAULT_CACHE_DIR, training_flow
 from jerisk.training.risk_model import RiskModel
@@ -1325,7 +1327,11 @@ def read_flow_run_state(flow_run_id: str) -> str | None:
             run = client.read_flow_run(UUID(flow_run_id))
         except ObjectNotFound:
             return None
-    return "PENDING" if run.state is None else run.state.type.value
+    if run.state is None:
+        return "PENDING"
+    if run.state.is_failed() and run.state.name in ("training_failed", "no_released_labels"):
+        return run.state.name
+    return run.state.type.value
 
 
 @dataclass(frozen=True)
@@ -1333,6 +1339,10 @@ class RegistryOutcome:
     run_id: str
     version: str
     promoted: bool
+
+
+class _PromotionPending(Exception):
+    """The candidate is visible while the promotion writer still owns the lock."""
 
 
 def find_event_version(event_id: int, claimed_at: datetime) -> RegistryOutcome | None:
@@ -1353,8 +1363,17 @@ def find_event_version(event_id: int, claimed_at: datetime) -> RegistryOutcome |
     if "promoted" in version.tags:
         promoted = version.tags["promoted"] == "true"
     else:
-        aliases = client.get_registered_model(REGISTERED_MODEL).aliases
-        promoted = str(aliases.get(PRODUCTION_ALIAS)) == str(version.version)
+        # The first read can observe creation before the writer updates the alias.
+        try:
+            with promotion_lock(blocking=False):
+                tags = client.get_model_version(REGISTERED_MODEL, version.version).tags
+                if "promoted" in tags:
+                    promoted = tags["promoted"] == "true"
+                else:
+                    aliases = client.get_registered_model(REGISTERED_MODEL).aliases
+                    promoted = str(aliases.get(PRODUCTION_ALIAS)) == str(version.version)
+        except BlockingIOError as exc:
+            raise _PromotionPending from exc
     return RegistryOutcome(version.run_id, str(version.version), promoted)
 
 
@@ -1370,23 +1389,29 @@ def submission_outcome(exc: BaseException) -> str:
     - ``"refused"``: definitive. The deployment is missing (``ObjectNotFound``, which Prefect
       raises for a 404 on the deployment) or the server answered 4xx other than 408 or 429.
     - ``"transient"``: the server may have accepted the run or may accept it later. A
-      transport error (``httpx.TransportError``: connection, timeout, protocol), a 5xx, 408 or
+      network error, timeout, remote protocol interruption, a 5xx, 408 or
       429 answer, or any error ``_is_transient`` already classifies as transient.
-    - ``"unknown"``: anything else; the event stays ``claimed`` and the error fails the run.
+    - All other submission errors are definitive, including local protocol and TLS failures.
     """
+    if _tls_failure(exc) is not None:
+        return "refused"
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
-        if isinstance(current, ObjectNotFound):
+        if isinstance(
+            current, (ObjectNotFound, httpx.UnsupportedProtocol, httpx.LocalProtocolError)
+        ):
             return "refused"
         status = _http_status(current)
         if status is not None:
             return "transient" if _is_retry_status(status) else "refused"
-        if isinstance(current, httpx.TransportError):
+        if isinstance(
+            current, (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError)
+        ):
             return "transient"
         seen.add(id(current))
         current = current.__cause__ or current.__context__
-    return "transient" if _is_transient(exc) else "unknown"
+    return "transient" if _is_transient(exc) else "refused"
 
 
 def _is_dependency_transient(exc: BaseException) -> bool:
@@ -1433,6 +1458,8 @@ def _reconcile_isolated(
     """
     try:
         settle()
+    except _PromotionPending:
+        return  # Another monitoring pass reads the finalized version.
     except Exception as exc:
         if _is_dependency_transient(exc):
             logger.warning(
@@ -1479,6 +1506,8 @@ def _settle_training(
     with engine.connect() as conn:
         expired = is_expired(conn, expiry_anchor(e), clock)
     if not expired and e.flow_run_id is not None:
+        if e.state_read_error is not None:
+            return
         try:
             state = read_state(e.flow_run_id)
         except Exception as exc:
@@ -1486,6 +1515,8 @@ def _settle_training(
                 raise  # left for the next run by _reconcile_isolated
             # The error concerns Prefect, not the event, whose worker may be alive: the event
             # is left, and its attempt's expiry bounds how long.
+            if not write_retrying_once(engine, lambda conn: record_state_read_failure(conn, e)):
+                return
             logger.error(
                 "retraining event %d: flow run %s state unreadable (%s); left %s until its "
                 "attempt expires",
@@ -1496,6 +1527,14 @@ def _settle_training(
                 exc_info=exc,
             )
             errors.append(exc)
+            return
+        if state in ("training_failed", "no_released_labels"):
+            write_retrying_once(
+                engine,
+                lambda conn: mark_failed(
+                    conn, e.id, state, states=(e.state,), attempt=e.attempt, clock=clock
+                ),
+            )
             return
         if not _flow_run_terminal(state):
             return
@@ -1616,7 +1655,7 @@ def reconcile_training(
 
     Then every ``failed`` event whose last reason is in ``LATE_LOOKUP_REASONS``
     (``claim_expired``, ``training_lost``, ``reconciliation_failed``) and that recorded an
-    MLflow run, claimed within ``EXPIRED_LOOKUP_PERIOD`` (``expired_registrations``), is looked
+    MLflow run, failed within ``EXPIRED_LOOKUP_PERIOD`` (``expired_registrations``), is looked
     up again: its worker may have registered after the failure was recorded. A version found
     moves it ``failed`` -> ``trained`` (``record_registry_outcome``, conditional on that state,
     attempt and last reasons). A permanent error in that lookup closes the event with
@@ -1678,13 +1717,6 @@ def _submit_claimed(engine: Engine, e, submit: Callable[[ClaimedEvent], str], *,
                     exc_info=True,
                 )
                 return
-            if outcome == "unknown":
-                logger.exception(
-                    "retraining: submitting event %d failed unexpectedly; it stays claimed",
-                    e.id,
-                )
-                errors.append(exc)
-                return
             logger.exception("retraining: the training deployment refused event %d", e.id)
             code = "submit_failed"
         else:
@@ -1727,8 +1759,7 @@ def reconcile_submissions(
 
     - accepted: ``submitted`` with the flow run and ``submitted_at``;
     - definitively refused (``submission_outcome``): ``failed`` with ``submit_failed``;
-    - transient or ambiguous: left ``claimed`` and logged; the next run submits again;
-    - unclassified: left ``claimed``, appended to ``errors`` (the run ends Failed).
+    - transient: left ``claimed`` and logged; the next run submits again.
 
     An event whose current attempt expired is not submitted: it is ``failed`` with
     ``claim_expired``. If a ``failed`` mark cannot be written, the event stays ``claimed``: a

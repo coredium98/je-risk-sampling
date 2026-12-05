@@ -550,7 +550,15 @@ def register_and_promote(
                     f"production alias moved from version {current} to {now} during registration",
                 )
             else:
+                if current is not None:
+                    previous = client.get_model_version(REGISTERED_MODEL, current)
+                    if "promoted" not in previous.tags:
+                        # Preserve evidence if its worker died after moving the alias.
+                        client.set_model_version_tag(REGISTERED_MODEL, current, "promoted", "true")
                 client.set_registered_model_alias(REGISTERED_MODEL, PRODUCTION_ALIAS, version)
+        client.set_model_version_tag(
+            REGISTERED_MODEL, version, "promoted", str(decision.promoted).lower()
+        )
     tags = {
         "promoted": str(decision.promoted).lower(),
         "promotion_code": decision.code,
@@ -558,5 +566,6 @@ def register_and_promote(
     }
     for key, value in tags.items():
         client.set_tag(run_id, key, value)
-        client.set_model_version_tag(REGISTERED_MODEL, version, key, value)
+        if key != "promoted":
+            client.set_model_version_tag(REGISTERED_MODEL, version, key, value)
     return version, decision.promoted, decision.reason
