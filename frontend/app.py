@@ -6,6 +6,8 @@ import os
 import httpx
 from api_contract import (
     AUDITED_PERIOD,
+    FIELD_REQUIRED_CODE,
+    FIELD_REQUIRED_MESSAGE,
     PAPER_INTEGRITY_CODE,
     PAPER_INTEGRITY_MESSAGE,
     POSTING_ID_CONFLICT_CODE,
@@ -264,14 +266,18 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
             pass
         raise ServiceUnavailable
 
-    def placed_errors(raw: list, row_count: int) -> tuple[dict, list]:
+    def placed_errors(raw: list, row_count: int, header: dict) -> tuple[dict, list]:
         """Messages keyed by field; fields with no input on the page go to a general list."""
         known = set(HEADER_FIELDS) | {"lines"}
         known |= {f"lines.{i}.{k}" for i in range(row_count) for k in LINE_KEYS}
         by_field: dict[str, list[str]] = {}
         general: list[str] = []
         for code, field in raw:
-            if code == POSTING_ID_CONFLICT_CODE:
+            if code == "field_invalid" and field in HEADER_FIELDS and not header[field].strip():
+                code = FIELD_REQUIRED_CODE
+            if code == FIELD_REQUIRED_CODE:
+                message = FIELD_REQUIRED_MESSAGE
+            elif code == POSTING_ID_CONFLICT_CODE:
                 message = POSTING_ID_CONFLICT_MESSAGE
             else:
                 message = message_for(code)
@@ -304,7 +310,7 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
                     context["result"] = result
                 else:
                     context["errors"], context["general_errors"] = placed_errors(
-                        raw_errors, len(context["lines"])
+                        raw_errors, len(context["lines"]), context["header"]
                     )
         except ModelNotReady:
             context["banner"] = "warming"

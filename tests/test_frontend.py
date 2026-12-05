@@ -809,3 +809,31 @@ def test_factor_values_preserve_units_and_numeric_one():
     assert shown_value("amount_pct_in_account", 0.975) == "97.5%"
     assert shown_value("posting_hour", 2) == "02:00"
     assert shown_value("n_lines", 1) == "1"
+
+
+def _header_field_invalid_handler(field):
+    def handler(request):
+        if request.url.path == "/health":
+            return ready_health()
+        body = {"errors": [{"code": "field_invalid", "field": field, "message": "x"}]}
+        return httpx.Response(422, json=body)
+
+    return handler
+
+
+def test_empty_posting_date_says_the_field_is_required():
+    form = make_form(("400000", "100", "D", "0"), ("200000", "100", "C", "0"), posting_date="")
+    response = post_form(make_app(_header_field_invalid_handler("posting_date")), form)
+    assert '<p class="error" id="err-posting_date-1" role="alert">This field is required</p>' in (
+        response.text
+    )
+    assert "Please check this field" not in response.text
+
+
+def test_filled_but_invalid_posting_date_keeps_the_generic_message():
+    form = make_form(("400000", "100", "D", "0"), ("200000", "100", "C", "0"))
+    response = post_form(make_app(_header_field_invalid_handler("posting_date")), form)
+    assert '<p class="error" id="err-posting_date-1" role="alert">Please check this field</p>' in (
+        response.text
+    )
+    assert "This field is required" not in response.text
