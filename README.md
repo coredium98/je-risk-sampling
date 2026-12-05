@@ -1,6 +1,6 @@
 # Journal Entry Risk Sampling
 
-The goal: an MLOps system that will score journal entries for audit risk, build reproducible risk-based samples, and monitor the population, because in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates. **Status: in progress** — the Compose stack trains, registers and smoke-tests a model, and serves it through the scoring API and the frontend, which also builds reproducible risk-based samples (working papers). The traffic simulator replays the 2024 ledger through the API. Prometheus scrapes the API, and Grafana ships with a provisioned API dashboard and alerts. Monitoring computes Evidently data drift, model performance and first-digit metrics per window (see Monitoring). The Population monitoring dashboard shows those windows and the drift alert.
+The goal: an MLOps system that scores journal entries for audit risk, builds reproducible risk-based samples, and monitors the population, because in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates. **Status: complete.** One `docker compose up` starts a stack that trains, registers and smoke-tests a model, then serves it through a scoring API and a frontend. The frontend also builds reproducible risk-based samples, stored as downloadable working papers. A traffic simulator replays the 2024 ledger through the API, a monitor measures drift, first-digit and model-performance metrics per window, Grafana alerts on a possible manipulation and delivers the notification to a webhook receiver, and when the same criteria are met the monitoring flow starts retraining on audit labels that have been released. The retrained model is promoted only if it passes the promotion gate.
 
 ## Problem
 
@@ -12,14 +12,15 @@ A high score gives the auditor a reason to request evidence. For example, an unu
 
 ## Architecture
 
-Target architecture from the approved design; it is re-checked against what `docker compose up` actually
-starts before the final submission. Numbered arrows trace a user's request from the frontend to the model.
+The diagram matches the services in `docker-compose.yml` (postgres, mlflow, prefect, flows, bootstrap, api, monitoring, frontend, simulator, prometheus, alert-sink, grafana) and the CD workflow (`.github/workflows/cd.yml`), checked at commit `4093222`. The Prefect `monitoring_flow` (in the `flows` container) and the Evidently `monitoring` container are separate nodes: the flow prepares the windows, the container computes the drift and classification metrics from them. Numbered arrows trace a user's request from the frontend to the model.
 
 ```mermaid
 flowchart LR
     subgraph ingest["Data and training"]
         zenodo[("Zenodo<br/>DIB ledger CSV")]
-        train["Prefect training_flow<br/>download, validate, features,<br/>experiments, select, register"]
+        boot["bootstrap<br/>first model, smoke score"]
+        prefect["Prefect server<br/>training and monitoring deployments"]
+        train["flows container: training_flow<br/>download, validate, features,<br/>experiments, select, register"]
     end
     subgraph registry["Model management"]
         mlflow["MLflow tracking server<br/>runs, params, metrics, artifacts"]
@@ -27,9 +28,9 @@ flowchart LR
     end
     subgraph serving["Serving"]
         user(("Auditor"))
-        fe["Frontend<br/>score form, Build a sample"]
+        fe["Frontend<br/>score form, Build a sample, review"]
         subgraph apibox["Model API FastAPI"]
-            api["/score /sample /health /metrics"]
+            api["/score /sample /feedback /health /metrics"]
             model["Loaded model<br/>immutable version in memory"]
         end
     end
@@ -38,34 +39,43 @@ flowchart LR
     end
     subgraph monitoring["Monitoring"]
         sim["Traffic simulator<br/>2024 replay, drift injection"]
-        mon["Prefect monitoring_flow<br/>Evidently drift and performance,<br/>first-digit profile test"]
+        mon["flows container: monitoring_flow<br/>windows, reference, calibration,<br/>first-digit test, retraining decision"]
+        evid["monitoring container<br/>Evidently drift and classification metrics"]
         prom["Prometheus"]
         graf["Grafana<br/>dashboards and alerts as code"]
         sink["alert-sink<br/>notification receiver"]
     end
     subgraph cicd["CI/CD side lane"]
-        gha["GitHub Actions<br/>ci: lint, tests, integration"]
-        ghcr[("GitHub Container Registry")]
+        gha["GitHub Actions<br/>ci: lint, tests, integration<br/>cd: build and push on main"]
+        ghcr[("GitHub Container Registry<br/>6 custom images")]
     end
 
     zenodo -->|download + checksum| train
+    boot -->|run training deployment if no matching production model| prefect
+    prefect -->|runs| train
+    prefect -->|runs every 2 min| mon
     train -->|log runs and model artifacts| mlflow
     mlflow -->|selected run's model artifact| reg
     train -->|register + promote| reg
+    mlflow -->|backend store| pg
     reg -->|alias resolved, version loaded at start and on refresh| model
     user -->|1 submit entry| fe
     fe -->|2 POST /score| api
     api -->|3 predict| model
     model -->|4 score| api
     api -->|5 score + band| fe
-    api -->|log entry + prediction| pg
+    api -->|log entry, prediction, feedback, working paper| pg
     sim -->|POST /score| api
     sim -->|ground truth after fieldwork delay| pg
     api -->|/metrics scrape| prom
     pg -->|predictions + released labels| mon
     reg -->|reference bundle| mon
-    mon -->|metrics| pg
-    mon -->|drift alert: claim window, start training on released labels| train
+    mon -->|prepared windows, passes, thresholds| pg
+    pg -->|prepared windows| evid
+    evid -->|drift and classification metrics| pg
+    mon -->|drift alert criteria: claim window, start training without waiting| prefect
+    pg -->|released labels only| train
+    train -->|event outcome| pg
     prom --> graf
     pg --> graf
     graf -->|webhook| sink
@@ -84,13 +94,13 @@ Once bootstrap has exited, the model API starts and the [frontend](http://localh
 
 The Score form requests `POST /score?explain=true`. For LightGBM it lists up to three **selected upward factors**, with their observed values, ranked by native TreeSHAP contribution. Positive contributions increase the model’s raw log-odds relative to its expected output. Other factors can offset them. The API includes numerical contributions in log-odds. Individual training-user indicators, an unset `user_unknown` indicator and absent account indicators are excluded before ranking. Factors specific to the entry's user are not shown. When one would otherwise rank in the raw top list, the API sets `user_factors_withheld` and the Score page displays that sentence. An empty list means no eligible upward factor. Isolation Forest returns a scaled ranking score and explicit `null` contributions when explanations are requested. Ordinary score requests omit `contributions` and skip attribution. The API calculates these factors on request and does not store them. The regenerated working paper shows the rule-based reasons saved with its sample.
 
-### Build a sample
-
-Open [Build a sample](http://localhost:8080/sample), choose a period of posting dates and a sample size K, and select **Build sample**. The population is every distinct journal entry this system has stored (received through its scoring API) when the sample is built, whose posting date falls in the period, both dates included. It is not necessarily the complete general ledger. Leave K empty for the default of 1% of that population, with a minimum of one. Every entry of the population is re-scored with the model version in production at that moment. The K highest scores are listed with their reasons, such as "Entered on a weekend" or "Amount in the top 1% of account 3400". A score ranks an entry for review: it is not a finding.
-
-Each sample is stored as a working paper. Download it as Markdown with the link under the result. The paper records the model version and its MLflow run ID. It keeps a snapshot of the paper ID, its creation time, every score of the population, the selected entries with their reasons, K and the period. Its data hash is the SHA-256 of that snapshot. Opening the paper again rebuilds it from the snapshot alone, without the model or the stored entries, so it reads the same after new traffic or a newer model. If anything shown in the paper is changed in the database, the paper fails its integrity check and is reported as such instead of being shown. The snapshot and its hash are stored in the same database row, so replacing the whole row with another consistent one is detected only against an independently kept copy of the data hash; keep the downloaded paper for that. Control characters in posting IDs are shown as visible escapes (`\n`, `\t`, `\u{0000}`), and a backslash as `\\`, so two different IDs never look alike.
-
 Open [Prefect](http://localhost:4200) and select **Deployments → training → Run** to train again. In [MLflow](http://localhost:5001), select **Model training → je-risk-sampling → Runs**. MLflow listens on port 5000 inside Compose. Its host port defaults to 5001. See [.env.example](.env.example) for port and trial-budget overrides.
+
+On 2026-12-05, a real-stack check at `ad003fb` on macOS Docker Desktop (8 CPUs, 11.67 GiB VM) took **11 min 23 s** from `docker compose up` to its return, with partly cached images (only core, api and simulator were rebuilt). A cold build takes longer. Summed over the containers, memory peaked at about **2.9 GiB** during the first training and about **3.7 GiB** during a retraining (samples taken every 2 minutes, so true peaks may be slightly higher).
+
+Services are at [frontend](http://localhost:8080) (`FRONTEND_PORT`), [model API](http://localhost:8000/docs) (`API_PORT`), [Prefect](http://localhost:4200) (`PREFECT_PORT`), [MLflow](http://localhost:5001) (`MLFLOW_PORT`, default 5001), [Prometheus](http://localhost:9090) (`PROMETHEUS_PORT`) and [Grafana](http://localhost:3000) (`GRAFANA_PORT`).
+
+**Development credentials.** Every password in `docker-compose.yml` has a local development default, so `docker compose up` works with no configuration: the Postgres user and password (`POSTGRES_USER`, `POSTGRES_PASSWORD`), the Grafana admin (`admin` / `jerisk-dev`, `GRAFANA_ADMIN_USER`, `GRAFANA_ADMIN_PASSWORD`) and the Grafana read-only database role (`GRAFANA_PG_USER`, `GRAFANA_PG_PASSWORD`). All published ports bind to 127.0.0.1. For anything beyond a local demo, override them through `.env` (see [.env.example](.env.example)).
 
 **Docker memory.** Give Docker at least **4 GiB**. These figures come from a clean
 `docker compose up` on 2026-12-04, with the full DIB ledger and `docker stats` sampled every
@@ -120,7 +130,11 @@ The training flow (`python -m jerisk.training.flow --register`) is a Prefect flo
 
 Run `docker compose down` to stop the stack and preserve its data. Adding `-v` removes the project volumes, including both databases, model artifacts, Prefect history and the downloaded ledger.
 
-## Dashboards and alerts
+## Injecting drift and monitoring
+
+Switch drift on and off with the control file described under [Traffic simulator](#traffic-simulator). The sections below cover the dashboards and alerts, the simulator, the monitoring flow, retraining, and a walk-through of the drift alert.
+
+### Dashboards and alerts
 
 Prometheus, Grafana and the alert receiver start with the rest of the stack. They're provisioned from files in [`prometheus/prometheus.yml`](prometheus/prometheus.yml) and [`grafana/provisioning/`](grafana/provisioning/).
 
@@ -133,65 +147,6 @@ Prometheus, Grafana and the alert receiver start with the rest of the stack. The
 Grafana reads the `jerisk` database through a read-only role (`GRAFANA_PG_USER` / `GRAFANA_PG_PASSWORD`, default `grafana_ro` / `grafana-ro-dev`). The role can select from every table, including tables added later, but can't write, create tables, temporary tables or large objects, or connect to any other database (`mlflow`, `postgres`, `template1`). Postgres creates the role only when it initialises an empty data volume. If your volumes were created before this change, run `docker compose down -v` once to recreate them; this deletes the stack's data.
 
 Ports default to 9090 and 3000 on 127.0.0.1. Override them with `PROMETHEUS_PORT` and `GRAFANA_PORT`; links in alert notifications follow `GRAFANA_PORT`.
-
-## Tools
-
-_To be completed._
-
-## Results
-
-At the same review budget, LightGBM with entry and contextual features returned about **39 more labelled anomalies per 100 entries reviewed** than JET on the synthetic 2023 holdout. That is the difference between two hit rates, scaled to 100 reviews. The actual budget was 102 of 10,213 entries. The evaluation averages over ties at the selection boundary. [Experiment record](docs/field-journal.md?plain=1#L16-L45) · [Top-K calculation](src/jerisk/evaluation/topk.py)
-
-| Method | Hit rate at K | Recall at K | PR-AUC |
-|---|---:|---:|---:|
-| Random baseline | 0.0083 | 0.0100 | 0.0083 |
-| JET rules | 0.2165 | 0.2598 | 0.1419 |
-| Isolation Forest, R+T | 0.1078 | 0.1294 | 0.0767 |
-| LightGBM, R | 0.4020 | 0.4824 | 0.2537 |
-| **LightGBM, R+T (selected)** | **0.6078** | **0.7294** | **0.6495** |
-| LightGBM, R+T+J (excluded for leakage) | 0.6667 | 0.8000 | 0.7911 |
-
-R describes the entry, including its amount percentile against the account reference. T adds timing, including the entry hour and the delay between document and posting dates. J includes flags from the tests used to generate the labels. Including J gave the highest hit rate, but agreement with those rules is circular evidence. Selection used cross-validated hit rate among eligible ML runs, with PR-AUC breaking ties. The frozen holdout was used for final reporting. Reloading the selected model from MLflow reproduced the 0.6078 hit rate. Isolation Forest learned its scores without labels and ranked below JET. The random PR-AUC cell reports label prevalence as the no-skill reference. [Field journal](docs/field-journal.md?plain=1#L23-L63)
-
-In the 2024 drift evaluation, from late April to December, no clean 600-entry window exceeded the calibrated drift threshold; every evaluated window with 30% injection did. The separate first-digit test flagged 8 of 63 unmodified windows (12.7%), above the 5% limit specified before the study. It remains visible on the dashboard without triggering an alert. [Drift and first-digit studies](#monitoring) · [Threshold decision](https://github.com/coredium98/je-risk-sampling/pull/24)
-
-These results show how well the ranking recovers anomalies produced by this generator. They establish no fraud-detection rate for client ledgers. An engagement trial would need independently investigated outcomes from multiple periods, including entries outside the top K, and a comparison against existing selection procedures at the same budget. The frontend risk bands are demonstration thresholds; engagement use would require calibration. In a live check on the full Compose stack on 2026-12-05, drift was switched on at 10:33 UTC. The 10:35 window crossed its threshold (drift share 13.6% against 9.1%), the manipulation alert fired and a retraining event was claimed at 10:39. Training took about seven minutes, the event ended `trained` on its first attempt, and the promotion gate promoted the retrained model as version 2. [Retraining](#retraining)
-
-## Monitoring screenshots
-
-See [normal traffic and injected drift](#see-the-drift-alert) for the dashboard captures and webhook receipt.
-
-## AI teammates
-
-Roles:
-
-- Zacharie Houle: lead, design decisions, final review and approval of every PR, authors the audit-judgement parts. Merges are his decision; from PR #2 on, Claude executes them at his request, after his approval.
-- Claude: authors and reviews PRs.
-- Codex: authors and reviews PRs.
-
-Review rule, adopted after PR #1: no PR is reviewed only by its author, and no PR is merged before an agent review **and** Zacharie's approval. PR #1 was merged without independent teammate review or recorded GitHub approval (only Claude's own internal review ran) — a recorded exception (see `docs/field-journal.md`, 2026-12-03, and [PR #1](https://github.com/coredium98/je-risk-sampling/pull/1)). GitHub states that "pull request authors cannot approve their own pull requests"; every PR here is opened from Zacharie's account `coredium98`, so Zacharie, acting from that account, cannot use GitHub's Approve. His approval is recorded as his own comment ("Approved — Zacharie") on the PR. Squash merges are disabled.
-
-Solo work was approved by the instructor. Zacharie is the only human on the team.
-
-### Reflection
-
-When I decided to treat Claude and Codex as two teammates, I underestimated how much of my time would go into the handoff between them. I had to decide what evidence would change my mind, read what the reviewer had actually reproduced, and send the work back when the answer fell short. A fix could take a few minutes to explain and still mean another push, another CI run and another review. The timing comparison on PR #30 captures a real part of that cost. [CI timings](https://github.com/coredium98/je-risk-sampling/pull/30#issuecomment-7433544516)
-
-The first-digit decision felt familiar to me as a CPA. When our audit team receives an alert, my first question is whether the evidence warrants asking the client about the entries. If I do follow up, I should be able to explain why I selected them. We had set a limit on how often unmodified traffic could trigger an alert. Once the study missed that limit, I kept the chart and withheld the alert. I could defend showing an auditor a change in the population. I could not defend asking the client to explain every crossing on the strength of that study. [First-digit decision](https://github.com/coredium98/je-risk-sampling/pull/24)
-
-I would use cross-review again. What I would change is the first handoff: I would ask the author and reviewer to agree on the observation that distinguishes success from failure before either declares a fix complete. On retraining, “the worker ran” answers a different question from “the registry promoted this version.” With a client, I would want the same discipline in the working paper: which entry we selected, why we selected it, what support we examined, and how that evidence affected our conclusion. [Retraining re-review](https://github.com/coredium98/je-risk-sampling/pull/31#issuecomment-7435341813)
-
-## Exploration findings
-
-**An independent reproduction changed the review outcome.** On the retraining PR, Codex created two claims an hour apart, then ran the worker wrappers sequentially with a stand-in for fitting. Both reached the fit. This gave the team a concrete acceptance test: the expired worker had to refuse the old claim even if the workers never ran at the same time. [Original reproduction](https://github.com/coredium98/je-risk-sampling/pull/31#issuecomment-7434021502)
-
-**Turnaround depended on the whole CI run.** When the team parallelized CI, the first warm-cache monitoring image built in 26 seconds. Building and testing that image together still took 330 seconds, up from 234 seconds in the serial baseline. Yet the required verdict arrived in 11 minutes 56 seconds, down from 20 minutes 2 seconds. The last figure measures what the next reviewer was waiting for. [Measured CI runs](https://github.com/coredium98/je-risk-sampling/pull/30#issuecomment-7433544516)
-
-**Review roles followed the change.** On PR #31, Codex first reviewed Claude’s implementation, then wrote the fixes requested in its own re-review. Claude reviewed that specific fix commit, and Zacharie recorded the final approval. With a shared GitHub account, the commit, review comments and approval together show who challenged whose work. The PR author field alone would miss that handoff. [Fix report](https://github.com/coredium98/je-risk-sampling/pull/31#issuecomment-7435482601) · [Claude’s review](https://github.com/coredium98/je-risk-sampling/pull/31#issuecomment-7435585513) · [Zacharie’s approval](https://github.com/coredium98/je-risk-sampling/pull/31#issuecomment-7435719146)
-
-## Data attribution
-
-Dataset: DIB General Ledger Data, Zenodo DOI 10.5281/zenodo.22014653, licensed CC-BY 4.0.
 
 ### Traffic simulator
 
@@ -522,6 +477,8 @@ Retrained is not promoted: every retraining registers a new version of `je-risk`
 promotion gate moves the `production` alias only when the candidate's holdout top-K hit rate is
 at least production's. Until then the API keeps serving the current production version.
 
+Known limitation: a retrained model promoted while drift is still present. The next windows are scored by the new version, which has no drift threshold until its own calibration finishes (about 7 minutes in the 2026-12-05 live check). During that gap the manipulation rule cannot fire. In that check the alert resolved at 10:54:20 UTC although the 10:50 window (drift share 13.3%) was above the old version's threshold (9.1%); the new version's threshold (8.9%) was calibrated at 10:57:46. A promotion during drift therefore leaves a gap of roughly 7 minutes with no manipulation alert.
+
 The monitoring tables are created by `db/init.sql`, and Postgres runs that script only when
 its volume is created. On a stack started before monitoring was added, or with an earlier
 version of this monitoring schema (its tables exist but `monitoring_references` has no
@@ -620,6 +577,12 @@ Webhook receipt from `docker compose logs --timestamps --no-color --no-log-prefi
 2026-12-05T05:17:40.020597753Z {"event": "notification", "receiver": "alert-sink", "status": "firing", "title": "[FIRING:1] Possible manipulation \u2014 investigate je-risk (warning)", "alerts": [{"alertname": "Possible manipulation \u2014 investigate", "status": "firing", "startsAt": "2026-12-05T05:17:10Z"}], "payload": …}
 ```
 
+## Build a sample
+
+Open [Build a sample](http://localhost:8080/sample), choose a period of posting dates and a sample size K, and select **Build sample**. The population is every distinct journal entry this system has stored (received through its scoring API) when the sample is built, whose posting date falls in the period, both dates included. It is not necessarily the complete general ledger. Leave K empty for the default of 1% of that population, with a minimum of one. Every entry of the population is re-scored with the model version in production at that moment. The K highest scores are listed with their reasons, such as "Entered on a weekend" or "Amount in the top 1% of account 3400". A score ranks an entry for review: it is not a finding.
+
+Each sample is stored as a working paper. Download it as Markdown with the link under the result. The paper records the model version and its MLflow run ID. It keeps a snapshot of the paper ID, its creation time, every score of the population, the selected entries with their reasons, K and the period. Its data hash is the SHA-256 of that snapshot. Opening the paper again rebuilds it from the snapshot alone, without the model or the stored entries, so it reads the same after new traffic or a newer model. If anything shown in the paper is changed in the database, the paper fails its integrity check and is reported as such instead of being shown. The snapshot and its hash are stored in the same database row, so replacing the whole row with another consistent one is detected only against an independently kept copy of the data hash; keep the downloaded paper for that. Control characters in posting IDs are shown as visible escapes (`\n`, `\t`, `\u{0000}`), and a backslash as `\\`, so two different IDs never look alike.
+
 ### Review a score
 
 After scoring an entry, enter a reason (1–1,000 characters, at least one visible
@@ -638,3 +601,113 @@ It counts the latest decision per entry among decisions made inside the selected
 An empty range returns SQL `NULL`. The [lifetime query](db/disagreement_rate.sql) uses the full history.
 The API also exports `api_feedback_total` with the decision label `accept` or `overrule` as two cumulative
 event counts per process. Repeat decisions increment these counters.
+
+## Tools
+
+**Docker Compose** runs the whole system from `docker-compose.yml`: twelve services, named volumes for the databases, model artifacts, Prefect history, the ledger cache, simulator control, Prometheus and Grafana, and health checks that order the start (the API waits for bootstrap to exit successfully).
+
+**PostgreSQL** holds the `jerisk` database (scored entries, predictions, ground truth with release times, monitoring windows and metrics, retraining events, feedback, working papers) and the `mlflow` database that is the MLflow backend. Grafana reads `jerisk` through a read-only role. The schema is created by `db/init.sql` when the volume is first created.
+
+**MLflow** (tracking and registry, [localhost:5001](http://localhost:5001)) records every training run's parameters, metrics and artifacts, registers the selected model as `je-risk` with its reference bundle, and keeps the `production` alias that the API reads. A promotion gate moves the alias only when a candidate's holdout top-K hit rate is at least production's (`src/jerisk/registry.py`).
+
+**Prefect** ([localhost:4200](http://localhost:4200)) runs two deployments from the `flows` container: `training_flow/training` (run by bootstrap, by hand, or by the retraining rule) and `monitoring_flow/monitoring` (every 2 minutes).
+
+**LightGBM and Isolation Forest** are the two model families of the experiment matrix, each on three feature tiers (R, RT, RTJ), next to random and JET baselines. Selection uses cross-validated top-K hit rate among eligible runs; see `src/jerisk/training/` and Results.
+
+**Evidently** runs in the separate `monitoring` container (its own pandas version). It reads the windows the monitoring flow prepares in PostgreSQL and writes the data drift share and the classification metrics to `monitoring_metrics` (`monitoring/app.py`).
+
+**FastAPI** serves the model (`src/jerisk/api/`): `POST /score`, `POST /sample`, `GET /sample/{id}` and its `.md` form, `POST /feedback`, `GET /health` and `GET /metrics`. It holds one immutable model version in memory and refreshes it from the registry.
+
+**Flask frontend** (`frontend/app.py`, [localhost:8080](http://localhost:8080)) is the auditor's interface: score an entry, review it with Accept or Overrule and a reason, and [build a sample](#build-a-sample).
+
+**Traffic simulator** (`simulator/`) replays the 2024 ledger through the API at three entries per second, stores each entry's ground truth right after scoring with a delayed release time (`released_at`), and can inject manipulated entries on demand. See [Traffic simulator](#traffic-simulator).
+
+**Prometheus** (`prometheus/prometheus.yml`) scrapes the API's `/metrics` every 15 seconds. Its alert queries are tested with `promtool` in `prometheus/tests/`.
+
+**Grafana** ([localhost:3000](http://localhost:3000)) ships the JE risk sampling and Population monitoring dashboards and all alert rules as code under `grafana/provisioning/`: API degraded, API down, API telemetry missing, Possible manipulation — investigate and Retraining triggered.
+
+**alert-sink** (`alert_sink/app.py`) is the webhook receiver that Grafana notifies. It logs one JSON line per notification, which is the proof of delivery: `docker compose logs alert-sink | grep '"event": "notification"'`.
+
+**GitHub Actions** runs the `ci` workflow (lint and unit tests with ruff and pytest plus the `promtool` alert tests, monitoring image tests, integration tests against a Compose stack, and the single required `ci` check). The `cd` workflow, on every push to `main`, builds and pushes the six custom images (flows, api, frontend, simulator, monitoring, alert-sink) to the GitHub Container Registry.
+
+## Results
+
+At the same review budget, LightGBM with entry and contextual features returned about **39 more labelled anomalies per 100 entries reviewed** than JET on the synthetic 2023 holdout. That is the difference between two hit rates, scaled to 100 reviews. The actual budget was 102 of 10,213 entries. The evaluation averages over ties at the selection boundary. [Experiment record](docs/field-journal.md?plain=1#L16-L45) · [Top-K calculation](src/jerisk/evaluation/topk.py)
+
+| Method | Hit rate at K | Recall at K | PR-AUC |
+|---|---:|---:|---:|
+| Random baseline | 0.0083 | 0.0100 | 0.0083 |
+| JET rules | 0.2165 | 0.2598 | 0.1419 |
+| Isolation Forest, R+T | 0.1078 | 0.1294 | 0.0767 |
+| LightGBM, R | 0.4020 | 0.4824 | 0.2537 |
+| **LightGBM, R+T (selected)** | **0.6078** | **0.7294** | **0.6495** |
+| LightGBM, R+T+J (excluded for leakage) | 0.6667 | 0.8000 | 0.7911 |
+
+R describes the entry, including its amount percentile against the account reference. T adds timing, including the entry hour and the delay between document and posting dates. J includes flags from the tests used to generate the labels. Including J gave the highest hit rate, but agreement with those rules is circular evidence. Selection used cross-validated hit rate among eligible ML runs, with PR-AUC breaking ties. The frozen holdout was used for final reporting. Reloading the selected model from MLflow reproduced the 0.6078 hit rate. Isolation Forest learned its scores without labels and ranked below JET. The random PR-AUC cell reports label prevalence as the no-skill reference. [Field journal](docs/field-journal.md?plain=1#L23-L63)
+
+In the 2024 drift evaluation, from late April to December, no clean 600-entry window exceeded the calibrated drift threshold; every evaluated window with 30% injection did. The separate first-digit test flagged 8 of 63 unmodified windows (12.7%), above the 5% limit specified before the study. It remains visible on the dashboard without triggering an alert. [Drift and first-digit studies](#monitoring) · [Threshold decision](https://github.com/coredium98/je-risk-sampling/pull/24)
+
+These results show how well the ranking recovers anomalies produced by this generator. They establish no fraud-detection rate for client ledgers. An engagement trial would need independently investigated outcomes from multiple periods, including entries outside the top K, and a comparison against existing selection procedures at the same budget. The frontend risk bands are demonstration thresholds; engagement use would require calibration. In a live check on the full Compose stack on 2026-12-05, drift was switched on at 10:33 UTC. The 10:35 window crossed its threshold (drift share 13.6% against 9.1%), the manipulation alert fired and a retraining event was claimed at 10:39. Training took about seven minutes, the event ended `trained` on its first attempt, and the promotion gate promoted the retrained model as version 2. [Retraining](#retraining)
+
+## Monitoring screenshots
+
+Normal traffic and injected drift, with the alert firing and the webhook receipt, are under [See the drift alert](#see-the-drift-alert).
+
+The live retraining check of 2026-12-05 (UTC) shows the whole loop on one dashboard. Population monitoring from 10:10 to 11:00: the drift share rises past the threshold, the alert line appears at 10:39, the threshold switches to version 2, and the Retraining events panel shows the 10:35 window `trained` with candidate version 2.
+
+![Population monitoring from 10:10 to 11:00 UTC on 2026-12-05: drift rising past the threshold, the alert at 10:39, the threshold switching to version 2, and the retraining event for the 10:35 window trained as version 2](docs/img/retraining.png)
+
+Timeline (UTC, 2026-12-05):
+
+| Time | Event |
+|---|---|
+| 10:33:18 | Drift switched on |
+| 10:35:00 | Window closes: 870 entries, drift share 13.6% against a 9.1% threshold |
+| 10:38:50 | Grafana alert Possible manipulation starts |
+| 10:39:04 | Retraining event claimed for the 10:35 window |
+| 10:39:20 | alert-sink receives Possible manipulation (firing) |
+| 10:39:55 | alert-sink receives Retraining triggered (firing) |
+| 10:45:47 | Event `trained`: version 2, promoted |
+| 10:49:55 | alert-sink: Retraining triggered resolved |
+| 10:54:20 | alert-sink: Possible manipulation resolved |
+
+Notifications received by `alert-sink` during this check (payload omitted):
+
+```text
+2026-12-05T10:39:20.078197381Z {"event": "notification", "receiver": "alert-sink", "status": "firing", "title": "[FIRING:1] Possible manipulation — investigate je-risk (warning)", "alerts": [{"alertname": "Possible manipulation — investigate", "status": "firing", "startsAt": "2026-12-05T10:38:50Z"}], "payload": …}
+2026-12-05T10:39:55.018044883Z {"event": "notification", "receiver": "alert-sink", "status": "firing", "title": "[FIRING:1] Retraining triggered je-risk (warning)", "alerts": [{"alertname": "Retraining triggered", "status": "firing", "startsAt": "2026-12-05T10:39:20Z"}], "payload": …}
+2026-12-05T10:49:55.034293508Z {"event": "notification", "receiver": "alert-sink", "status": "resolved", "title": "[RESOLVED] Retraining triggered je-risk (warning)", "alerts": [{"alertname": "Retraining triggered", "status": "resolved", "startsAt": "2026-12-05T10:39:20Z"}], "payload": …}
+2026-12-05T10:54:20.031681547Z {"event": "notification", "receiver": "alert-sink", "status": "resolved", "title": "[RESOLVED] Possible manipulation — investigate je-risk (warning)", "alerts": [{"alertname": "Possible manipulation — investigate", "status": "resolved", "startsAt": "2026-12-05T10:38:50Z"}], "payload": …}
+```
+
+## Data attribution
+
+Dataset: DIB General Ledger Data, Zenodo DOI 10.5281/zenodo.22014653, licensed CC-BY 4.0.
+
+## AI teammates
+
+Roles:
+
+- Zacharie Houle: lead, design decisions, final review and approval of every PR, authors the audit-judgement parts. Merges are his decision; from PR #2 on, Claude executes them at his request, after his approval.
+- Claude: authors and reviews PRs.
+- Codex: authors and reviews PRs.
+
+Review rule, adopted after PR #1: no PR is reviewed only by its author, and no PR is merged before an agent review **and** Zacharie's approval. PR #1 was merged without independent teammate review or recorded GitHub approval (only Claude's own internal review ran) — a recorded exception (see `docs/field-journal.md`, 2026-12-03, and [PR #1](https://github.com/coredium98/je-risk-sampling/pull/1)). GitHub states that "pull request authors cannot approve their own pull requests"; every PR here is opened from Zacharie's account `coredium98`, so Zacharie, acting from that account, cannot use GitHub's Approve. His approval is recorded as his own comment ("Approved — Zacharie") on the PR. Squash merges are disabled.
+
+Solo work was approved by the instructor. Zacharie is the only human on the team.
+
+### Reflection
+
+When I decided to treat Claude and Codex as two teammates, I underestimated how much of my time would go into the handoff between them. I had to decide what evidence would change my mind, read what the reviewer had actually reproduced, and send the work back when the answer fell short. A fix could take a few minutes to explain and still mean another push, another CI run and another review. The timing comparison on PR #30 captures a real part of that cost. [CI timings](https://github.com/coredium98/je-risk-sampling/pull/30#issuecomment-7433544516)
+
+The first-digit decision felt familiar to me as a CPA. When our audit team receives an alert, my first question is whether the evidence warrants asking the client about the entries. If I do follow up, I should be able to explain why I selected them. We had set a limit on how often unmodified traffic could trigger an alert. Once the study missed that limit, I kept the chart and withheld the alert. I could defend showing an auditor a change in the population. I could not defend asking the client to explain every crossing on the strength of that study. [First-digit decision](https://github.com/coredium98/je-risk-sampling/pull/24)
+
+I would use cross-review again. What I would change is the first handoff: I would ask the author and reviewer to agree on the observation that distinguishes success from failure before either declares a fix complete. On retraining, “the worker ran” answers a different question from “the registry promoted this version.” With a client, I would want the same discipline in the working paper: which entry we selected, why we selected it, what support we examined, and how that evidence affected our conclusion. [Retraining re-review](https://github.com/coredium98/je-risk-sampling/pull/31#issuecomment-7435341813)
+
+## Exploration findings
+
+**An independent reproduction changed the review outcome.** On the retraining PR, Codex created two claims an hour apart, then ran the worker wrappers sequentially with a stand-in for fitting. Both reached the fit. This gave the team a concrete acceptance test: the expired worker had to refuse the old claim even if the workers never ran at the same time. [Original reproduction](https://github.com/coredium98/je-risk-sampling/pull/31#issuecomment-7434021502)
+
+**Turnaround depended on the whole CI run.** When the team parallelized CI, the first warm-cache monitoring image built in 26 seconds. Building and testing that image together still took 330 seconds, up from 234 seconds in the serial baseline. Yet the required verdict arrived in 11 minutes 56 seconds, down from 20 minutes 2 seconds. The last figure measures what the next reviewer was waiting for. [Measured CI runs](https://github.com/coredium98/je-risk-sampling/pull/30#issuecomment-7433544516)
+
+**Review roles followed the change.** On PR #31, Codex first reviewed Claude’s implementation, then wrote the fixes requested in its own re-review. Claude reviewed that specific fix commit, and Zacharie recorded the final approval. With a shared GitHub account, the commit, review comments and approval together show who challenged whose work. The PR author field alone would miss that handoff. [Fix report](https://github.com/coredium98/je-risk-sampling/pull/31#issuecomment-7435482601) · [Claude’s review](https://github.com/coredium98/je-risk-sampling/pull/31#issuecomment-7435585513) · [Zacharie’s approval](https://github.com/coredium98/je-risk-sampling/pull/31#issuecomment-7435719146)

@@ -1,8 +1,7 @@
 # Architecture
 
-> **Status:** target architecture from the approved design. Components are added task by task;
-> the diagram is re-checked against the code before the final submission so that it matches
-> what `docker compose up` actually starts.
+> **Status:** the diagram matches the services in `docker-compose.yml` and the CD workflow, checked at commit
+> `4093222`. The Evidently `monitoring` container and the Prefect `monitoring_flow` are separate nodes.
 
 The diagram lives in one place only, the [README's Architecture section](../README.md#architecture), so the two views
 cannot drift.
