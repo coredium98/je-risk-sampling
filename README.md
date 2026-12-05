@@ -202,9 +202,10 @@ written and the next run starts again from the same window. Every other failure 
 the window is written once as `unavailable` with a reason code (`model_missing`,
 `code_digest_mismatch`, `bundle_invalid`, `model_invalid`, …, or `processing_failed` for an
 unexpected error, logged with its traceback), and monitoring moves on to the next window. A
-failure before the window's scoring version is known is the one exception: it stops that run's
-windows and fails the Prefect run, and the next run tries the window again. Training runs one
-at a time and never holds monitoring up.
+window that fails before its scoring version is known is written the same way, as
+`window_load_failed` under the reserved model version `unknown`. Registry versions are always
+integers, so `unknown` never names a real version, and no model, bundle or reference is
+loaded for it. Training runs one at a time and never holds monitoring up.
 
 The `monitoring` container runs Evidently 0.7.23 on pandas 2. Evidently does not support
 pandas 3 yet ([evidently#1974](https://github.com/evidentlyai/evidently/issues/1974)), so it

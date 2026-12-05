@@ -35,8 +35,10 @@ from jerisk.features.digits import (
     clean_entry_amounts,
     digit_profile_test,
 )
+from jerisk.monitoring import flow as flow_module
 from jerisk.monitoring import tables
 from jerisk.monitoring.flow import (
+    UNKNOWN_MODEL_VERSION,
     Unavailable,
     _is_transient,
     check_holdout_identity,
@@ -757,22 +759,69 @@ def test_permanent_error_is_unavailable_once_and_later_windows_continue(
     assert retry.data_passes == [] and calls == ["2", "1"]
 
 
-def test_error_before_the_scoring_version_is_known_is_raised_after_both_loops(
-    engine, stream, run_once, monkeypatch
+def test_reserved_model_version_never_collides_with_a_registry_version():
+    # Registered versions are integers written as strings (str(register_model(...).version)),
+    # and scoring_version refuses anything else, so the reserved value is never a real version.
+    assert not UNKNOWN_MODEL_VERSION.isdecimal()
+    with pytest.raises(ValueError):
+        scoring_version(pd.Series([UNKNOWN_MODEL_VERSION]))
+
+
+@pytest.mark.parametrize("target", ["load_window", "scoring_version"])
+def test_error_before_the_scoring_version_is_known_is_unavailable_once(
+    engine, stream, monkeypatch, model, bundle, parts, target
 ):
-    fill_window(engine, stream[:30], T0, version="1", label=0)
-    run_once(engine, T0 + timedelta(minutes=6))
-    fill_window(engine, stream[30:330], T0 + timedelta(minutes=5), version="2")
+    """Follow-up of round 5: a permanent error before the scoring version exists is written
+    once under the reserved version, with no model loaded; the next window is prepared and the
+    failed window is never retried."""
+    fill_window(engine, stream[:300], T0, version="1", label=0)
+    fill_window(engine, stream[300:600], T0 + timedelta(minutes=5), version="1", label=0)
+    first, second = T0 + timedelta(minutes=5), T0 + timedelta(minutes=10)
+    real = getattr(flow_module, target)
+    calls = []
 
-    def broken(versions):
-        raise KeyError("bug")
+    def first_call_fails(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise KeyError("bug")
+        return real(*args, **kwargs)
 
-    monkeypatch.setattr("jerisk.monitoring.flow.scoring_version", broken)
-    now = T0 + timedelta(minutes=10, seconds=30)  # window 2 closed, window 1's labels mature
-    with pytest.raises(KeyError):
-        run_once(engine, now)
-    assert set(_passes(engine, "performance")) == {T0 + timedelta(minutes=5)}
-    assert set(_passes(engine)) == {T0 + timedelta(minutes=5)}
+    monkeypatch.setattr(flow_module, target, first_call_fails)
+    loaded = []
+
+    def load_model(version):
+        loaded.append(version)
+        return model
+
+    mature = second + timedelta(seconds=LABEL_DELAY + 60)
+    result = run_monitoring_once(
+        engine,
+        now=mature,
+        load_model=load_model,
+        load_bundle=lambda version: bundle,
+        load_holdout=lambda version: parts[1],
+        label_delay_sec=LABEL_DELAY,
+    )
+    assert result.data_passes == [first, second]
+    data = _passes(engine)
+    assert (data[first]["status"], data[first]["model_version"], data[first]["details"]) == (
+        "unavailable",
+        UNKNOWN_MODEL_VERSION,
+        {"reason": "window_load_failed"},
+    )
+    assert data[first]["n_entries"] == 300
+    assert data[second]["status"] == "ok" and loaded == ["1"]
+    performance = _passes(engine, "performance")
+    assert performance[first]["status"] == "unavailable"
+    assert performance[first]["model_version"] == UNKNOWN_MODEL_VERSION
+    assert performance[first]["details"] == {"reason": "data_pass_unavailable"}
+    unknown = _rows(engine, tables.monitoring_references, model_version=UNKNOWN_MODEL_VERSION)
+    assert unknown == []
+    loaders = dict.fromkeys(("load_model", "load_bundle", "load_holdout"), never_called)
+    retry = run_monitoring_once(
+        engine, now=mature + timedelta(minutes=1), label_delay_sec=LABEL_DELAY, **loaders
+    )
+    assert retry.data_passes == [] and retry.performance_passes == []
 
 
 def test_permanent_performance_error_is_unavailable_once(engine, stream, run_once, monkeypatch):

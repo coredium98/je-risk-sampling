@@ -89,6 +89,11 @@ logger = logging.getLogger(__name__)
 
 DATA, PERFORMANCE = "data", "performance"
 UNAVAILABLE = "unavailable"
+# The model version of a window written ``unavailable`` before its scoring version could be
+# determined. Registered versions are integers written as strings and ``scoring_version``
+# refuses anything else, so this value never names a real version; nothing loads a model,
+# a bundle or a reference under it.
+UNKNOWN_MODEL_VERSION = "unknown"
 
 
 @dataclass
@@ -404,14 +409,37 @@ def data_pass(
     its entries and scores are stored (for label coverage later) with empty features. A
     permanent failure writes the pass as ``unavailable``: with its literal code for an
     ``Unavailable``, as ``processing_failed`` for any other permanent error once the scoring
-    version is known. A transient failure (``_is_transient``) propagates and nothing is written.
+    version is known, and as ``window_load_failed`` under ``UNKNOWN_MODEL_VERSION`` for one
+    raised before (reading the window, choosing its version). A transient failure
+    (``_is_transient``) propagates and nothing is written.
     """
-    with engine.connect() as conn:
-        data = load_window(conn, window, now)
-        version = scoring_version(data.entries["model_version"])
-        reference_exists = _reference_exists(conn, version)
-    n = len(data.entries)
-    versions = {str(k): int(v) for k, v in data.entries["model_version"].value_counts().items()}
+    try:
+        with engine.connect() as conn:
+            data = load_window(conn, window, now)
+            version = scoring_version(data.entries["model_version"])
+            reference_exists = _reference_exists(conn, version)
+        n = len(data.entries)
+        counts = data.entries["model_version"].value_counts().items()
+        versions = {str(k): int(v) for k, v in counts}
+    except Exception as exc:
+        if _is_transient(exc):
+            raise
+        logger.exception(
+            "window %s could not be read before its scoring version was known; written "
+            "unavailable under model version %r",
+            window.end,
+            UNKNOWN_MODEL_VERSION,
+        )
+        details = {"model_version": UNKNOWN_MODEL_VERSION}
+        return _unavailable_data_pass(
+            engine,
+            window,
+            UNKNOWN_MODEL_VERSION,
+            window.n_entries,
+            details,
+            "window_load_failed",
+            now,
+        )
     details = {"model_version": version, "versions": versions}
     loaders = (load_model, load_bundle, load_holdout)
     try:
@@ -651,10 +679,11 @@ def run_monitoring_once(
     loop, writes nothing and returns, so the next run retries the same window. Every other
     failure is permanent: the pass writes it as ``unavailable``, with the literal code of an
     ``Unavailable`` or as ``processing_failed`` (logged with its traceback), and the cursor
-    moves on. An exception that escapes a pass anyway (raised before the window's scoring
-    version is known, or while writing the ``unavailable`` pass) stops that loop and writes
-    nothing; the performance loop still runs, and the exception is raised at the end so the
-    Prefect run is marked failed.
+    moves on. A permanent error raised before the window's scoring version is known is written
+    the same way under ``UNKNOWN_MODEL_VERSION`` (``window_load_failed``). An exception that
+    escapes a pass anyway (only while writing the ``unavailable`` pass itself) stops that loop
+    and writes nothing; the performance loop still runs, and the exception is raised at the end
+    so the Prefect run is marked failed.
     """
     now = datetime.now(UTC) if now is None else to_utc(now)
     delay = _label_delay_sec() if label_delay_sec is None else label_delay_sec

@@ -846,3 +846,32 @@ def test_constant_numerical_column_in_a_window_gets_its_drift_share(engine, fram
     prepare(engine, kinds, frames["reference"], window)
     assert app.run_once(engine) == (1, 0, 0)
     assert metrics(engine, "drift")["drift_share"]["status"] == "ok"
+
+
+def test_window_under_the_reserved_unknown_version_is_unavailable_without_a_reference(engine):
+    """Follow-up of round 5: the flows container writes a window whose scoring version could
+    not be determined as ``unavailable`` under the reserved version ``unknown``, which has no
+    reference, calibration or threshold. The worker copies the reason and never looks one up."""
+    reason = {"reason": "window_load_failed"}
+    with engine.begin() as conn:
+        conn.execute(
+            app.monitoring_passes.insert(),
+            [
+                {
+                    "window_end": WINDOW_END,
+                    "kind": kind,
+                    "model_version": "unknown",
+                    "status": "unavailable",
+                    "details": reason if kind == "data" else {"reason": "data_pass_unavailable"},
+                }
+                for kind in ("data", "performance")
+            ],
+        )
+    assert app.run_once(engine) == (1, 1, 0)
+    drift, classification = metrics(engine, "drift"), metrics(engine, "classification")
+    assert {r["status"] for r in [*drift.values(), *classification.values()]} == {"unavailable"}
+    assert drift["drift_share"]["details"]["reason"] == "window_load_failed"
+    assert drift["drift_share"]["details"]["model_version"] == "unknown"
+    assert classification["recall"]["details"]["reason"] == "data_pass_unavailable"
+    assert thresholds(engine) == []
+    assert app.run_once(engine) == (0, 0, 0)
