@@ -254,3 +254,42 @@ groups:
           __dashboardUid__: je-risk-population
           __panelId__: '1'
           summary: Population drift exceeds the scoring version's calibrated threshold in the latest fully measured window (at most 15 minutes old).
+
+      - uid: retraining-triggered
+        title: Retraining triggered
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: jerisk-postgres
+            model:
+              refId: A
+              datasource: {type: grafana-postgresql-datasource, uid: jerisk-postgres}
+              format: table
+              editorMode: code
+              rawQuery: true
+              rawSql: |
+                SELECT CASE WHEN EXISTS (
+                  SELECT 1 FROM retraining_events
+                  WHERE (claimed_at > now() - interval '10 minutes' AND claimed_at <= now())
+                     OR (state = 'failed' AND finished_at > now() - interval '10 minutes'
+                         AND finished_at <= now())
+                ) THEN 1 ELSE 0 END AS triggered
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              datasource: {type: __expr__, uid: __expr__}
+              type: math
+              expression: $A > 0
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels:
+          severity: warning
+        dashboardUid: je-risk-population
+        panelId: 6
+        annotations:
+          __dashboardUid__: je-risk-population
+          __panelId__: '6'
+          summary: Retraining was triggered or failed in the past 10 minutes. Check the Retraining events panel for its status.

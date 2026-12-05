@@ -370,7 +370,23 @@ def test_population_alert_is_linked_and_uses_the_root_contact_point(rules):
         "API down",
         "API telemetry missing",
         "Possible manipulation — investigate",
+        "Retraining triggered",
     }
+
+
+def test_retraining_alert_is_linked_to_the_events_panel(rules):
+    rule = rules["Retraining triggered"]
+    assert rule["uid"] == "retraining-triggered"
+    assert rule["dashboardUid"] == "je-risk-population"
+    assert rule["panelId"] == 6
+    assert rule["annotations"]["__dashboardUid__"] == rule["dashboardUid"]
+    assert rule["annotations"]["__panelId__"] == str(rule["panelId"])
+    data, condition = rule["data"]
+    assert data["datasourceUid"] == POSTGRES_UID
+    assert rule["condition"] == condition["refId"]
+    assert condition["model"]["expression"] == "$A > 0"
+    assert "FROM retraining_events" in data["model"]["rawSql"]
+    assert "AS triggered" in data["model"]["rawSql"]
 
 
 def test_population_queries_exclude_unknown_except_in_window_status():
