@@ -1,9 +1,7 @@
 # Alert rules (Grafana v13.3 "Use configuration files to provision alerting resources" > Import
-# alert rules). Part 1 of Task 10: "API degraded", "API down" and "API telemetry missing". The
-# monitoring alerts ("Possible manipulation — investigate", "Retraining triggered") come with the
-# monitoring tables.
+# alert rules). The API group evaluates Prometheus; the population group reads PostgreSQL.
 #
-# Every rule waits 1m before firing, against flapping. Three states stay distinct:
+# API rules wait 1m before firing. Three states stay distinct:
 # - idle API: its /score series exist (the API creates them at 0 on startup), so the degraded
 #   queries answer 0, never "no data";
 # - missing telemetry: the queries answer nothing (no fallback manufactures a value), the
@@ -197,3 +195,55 @@ groups:
             returns.
         labels:
           severity: warning
+
+  - orgId: 1
+    name: population
+    folder: je-risk
+    interval: 30s
+    rules:
+      - uid: population-drift
+        title: Possible manipulation — investigate
+        condition: B
+        data:
+          - refId: A
+            relativeTimeRange: {from: 600, to: 0}
+            datasourceUid: jerisk-postgres
+            model:
+              refId: A
+              datasource: {type: grafana-postgresql-datasource, uid: jerisk-postgres}
+              format: table
+              editorMode: code
+              rawQuery: true
+              rawSql: |
+                SELECT CASE WHEN EXISTS (
+                  SELECT 1
+                  FROM monitoring_passes p
+                  JOIN monitoring_passes prev ON prev.kind = 'data'
+                    AND prev.window_end = p.window_end - interval '5 minutes'
+                    AND prev.model_version = p.model_version
+                  JOIN monitoring_metrics m ON m.window_end = p.window_end
+                    AND m.kind = 'drift' AND m.metric = 'drift_share' AND m.status = 'ok'
+                  JOIN monitoring_thresholds t ON t.model_version = p.model_version
+                    AND t.metric = 'drift_share' AND t.status = 'ok'
+                    AND coalesce((to_jsonb(t)->>'alerts')::boolean, true)
+                  WHERE p.window_end = date_bin(interval '5 minutes', now(), timestamptz '2000-01-01 00:00Z')
+                    AND p.kind = 'data' AND p.status = 'ok' AND p.model_version <> 'unknown'
+                    AND p.n_entries >= 600
+                    AND m.value > t.value
+                ) THEN 1 ELSE 0 END AS crossed
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              datasource: {type: __expr__, uid: __expr__}
+              type: math
+              expression: $A > 0
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        labels:
+          severity: warning
+        annotations:
+          __dashboardUid__: je-risk-population
+          __panelId__: "1"
+          summary: Population drift exceeds the scoring version's calibrated threshold in the last full window.

@@ -353,10 +353,45 @@ def test_rule_labels_route_to_the_sink(rules):
     assert rule["dashboardUid"] == "je-risk"
 
 
-def test_only_part_one_alerts_are_provisioned(rules):
-    # Part 2 (after the monitoring tables merge) adds "Possible manipulation — investigate" and
-    # "Retraining triggered".
-    assert set(rules) == {"API degraded", "API down", "API telemetry missing"}
+def test_population_alert_is_linked_and_uses_the_root_contact_point(rules):
+    rule = rules["Possible manipulation — investigate"]
+    assert rule["uid"] == "population-drift"
+    assert rule["annotations"]["__dashboardUid__"] == "je-risk-population"
+    assert rule["annotations"]["__panelId__"] == "1"
+    assert "notification_settings" not in rule
+    data, condition = rule["data"]
+    assert data["datasourceUid"] == POSTGRES_UID
+    assert condition["model"]["expression"] == "$A > 0"
+    assert rule["condition"] == condition["refId"]
+    assert set(rules) == {
+        "API degraded",
+        "API down",
+        "API telemetry missing",
+        "Possible manipulation — investigate",
+    }
+
+
+def test_population_queries_exclude_unknown_except_in_window_status():
+    population = json.loads((PROVISIONING / "dashboards" / "population.json").read_text())
+    assert population["uid"] == "je-risk-population"
+    by_title = {panel["title"]: panel for panel in population["panels"]}
+    for title in ("Population drift", "First-digit profile", "Performance on released labels"):
+        [target] = by_title[title]["targets"]
+        assert target["datasource"]["uid"] == POSTGRES_UID
+        assert "p.model_version <> 'unknown'" in target["rawSql"]
+        assert "$__timeFilter(p.window_end)" in target["rawSql"]
+    [status] = by_title["Window status"]["targets"]
+    assert "'unknown'" not in status["rawSql"]
+    assert "details->>'reason'" in status["rawSql"]
+    assert (
+        "new_version IS DISTINCT FROM 'unknown'"
+        in by_title["Retraining events"]["targets"][0]["rawSql"]
+    )
+    feedback = (ROOT / "db" / "disagreement_rate_window.sql").read_text()
+    assert (
+        by_title["Auditor disagreement"]["targets"][0]["rawSql"]
+        == feedback.split("\n", 1)[1].strip()
+    )
 
 
 def test_contact_point_is_the_alert_sink_webhook():
@@ -379,7 +414,7 @@ def test_notification_policy_routes_everything_to_the_sink():
 def test_alerting_and_dashboard_wording_never_asserts_fraud():
     for path in [
         *sorted((PROVISIONING / "alerting").glob("*.yml")),
-        PROVISIONING / "dashboards" / "je-risk.json",
+        *sorted((PROVISIONING / "dashboards").glob("*.json")),
     ]:
         assert not FORBIDDEN_WORDS.search(path.read_text()), path
 
