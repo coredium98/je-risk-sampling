@@ -208,25 +208,25 @@ of it is written to Postgres. A window with fewer than 300 entries is `insuffici
 without any model being loaded. A metric that cannot be computed (for example the digit test)
 is `unavailable` on its own, with a reason code. Only a transient failure is retried:
 Postgres unreachable or refusing the connection, a lost connection or a transient SQLSTATE
-(class 08 or 53, 57P01, 57P02, 57P03, 40001, 40P01); the MLflow server, the artifact store or the ledger host
-unreachable, or the connection lost while a response body is received (a chunked or
-fixed-length body cut short, a reset); an HTTP 408, 429 or 5xx answer, from the registry too
-(a plain-text 501 included), or a temporary MLflow error code
-(`TEMPORARILY_UNAVAILABLE`, `DEADLINE_EXCEEDED`, `REQUEST_LIMIT_EXCEEDED`,
-`RESOURCE_EXHAUSTED`, `NOT_IMPLEMENTED`). A failed artifact file transfer is judged by its own error, which
-MLflow's download would otherwise hide. Nothing is written and the next run starts again
-from the same window. A connection that fails before any session exists is always retried,
-because nothing can be written without it: a wrong password or a missing database (which
-psycopg reports without a SQLSTATE, like an unreachable server) therefore shows as the same
-error logged on every run, never as a recorded window. psycopg does not tell these cases
-apart. A wrong password or a missing database needs an operator to fix the configuration;
-until then no window can be recorded in that database, and the same error is logged on every
-run. Every other failure is permanent, other database errors and HTTP 4xx
-answers included, and so is a TLS certificate the client does not trust (a TLS disconnect
-stays transient): the window is written once as `unavailable` with a reason code
-(`model_missing`, `registry_denied` for a refused version or run lookup, `tls_untrusted`,
-`code_digest_mismatch`, `bundle_missing`,
-`bundle_invalid`, `model_invalid`, …, or `processing_failed` for an unexpected error, logged
+(class 08 or 53, 57P01, 57P02, 57P03, 40001, 40P01); the MLflow server, the artifact store or
+the ledger host unreachable, a TLS disconnect (EOF, reset), or the connection lost while a
+response body is received (a chunked or fixed-length body cut short); an HTTP 408, 429 or 5xx
+answer (from the registry, in plain text or JSON, from the artifact store or from the ledger
+host), or a temporary MLflow error code (`TEMPORARILY_UNAVAILABLE`, `DEADLINE_EXCEEDED`,
+`REQUEST_LIMIT_EXCEEDED`, `RESOURCE_EXHAUSTED`). A failed artifact file transfer is judged by
+its own error, which MLflow's download would otherwise hide. Nothing is written and the next
+run starts again from the same window. A connection that fails before any session exists is
+always retried, because nothing can be written without it, not even an `unavailable` row. A
+wrong password or a missing database also arrives this way: psycopg reports it without a
+SQLSTATE, like an unreachable server, and does not tell these cases apart. It needs an
+operator to fix the configuration; until then no window can be recorded in that database, and
+the same error is logged on every run. Every other failure is permanent, other database errors
+and HTTP 4xx answers included, and so is every TLS failure that is not a disconnect: the
+window is written once as `unavailable` with a reason code (`model_missing`, `registry_denied`
+for a refused version or run lookup, `tls_untrusted` for a certificate the client does not
+trust, `tls_failed` for any other TLS failure such as an `https://` URL on a plain HTTP port,
+`code_digest_mismatch`, `bundle_missing`, `bundle_invalid`, `model_invalid`, …, or
+`processing_failed` for an unexpected error, logged
 with its traceback), and monitoring moves on to the next window. A window that fails while
 it is read or while its scoring version is chosen is written the same way, as
 `window_load_failed` under the reserved model version `unknown`; once the version is chosen,
@@ -249,11 +249,12 @@ reads the prepared windows and writes these metrics to `monitoring_metrics`:
   inferred from the stored values;
 - precision and recall of `score >= 0.5` against the released labels.
 
-The same rule holds here: only a database that cannot be reached or refuses the connection, a lost connection or
-one of the transient SQLSTATEs listed above leaves a window pending for the next run; any other
-database error is permanent. A wrong password or a missing database is retried the same way:
-it needs an operator to fix the configuration; until then no window can be recorded in that
-database, and the same error is logged on every run. Prepared data that can never give a metric (for example `features_invalid`,
+The same rule holds here: only a database that cannot be reached or refuses the connection, a
+lost connection or one of the transient SQLSTATEs listed above leaves a window pending for the
+next run; any other database error is permanent. A wrong password or a missing database is
+retried the same way: it needs an operator to fix the configuration; until then no window can
+be recorded in that database, and the same error is logged on every run. Prepared data that
+can never give a metric (for example `features_invalid`,
 `columns_invalid`, `calibration_invalid`) and any other error, Evidently's included
 (`processing_failed`), are written once as `unavailable` with that reason code and never
 retried, so they hold up neither the next window nor a later run. A run that wrote any
