@@ -17,7 +17,6 @@ import logging
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
 
 import mlflow
@@ -42,6 +41,7 @@ from jerisk.evaluation.topk import (
 from jerisk.features.build import ReferenceStats, build_entry_features, entry_labels, fit_reference
 from jerisk.monitoring.rules import (
     CLAIMED,
+    TRAINED,
     NoReleasedLabels,
     RetrainingEventInvalid,
     RetrainingEventNotClaimed,
@@ -529,9 +529,7 @@ def _retrain(
         """Mark the event failed with ``code``; a failure to do so is logged, never raised,
         so the error that ended training stays the one the run reports."""
         try:
-            write_retrying_once(
-                engine, lambda conn: mark_failed(conn, event_id, datetime.now(UTC), code)
-            )
+            write_retrying_once(engine, lambda conn: mark_failed(conn, event_id, code))
         except Exception:
             logger.exception(
                 "retraining event %d could not be marked failed (%s); it stays claimed until "
@@ -566,13 +564,23 @@ def _retrain(
         lambda conn: mark_trained(
             conn,
             event_id,
-            datetime.now(UTC),
             run_id=outcome.run_id,
             new_version=outcome.version,
             promoted=outcome.promoted,
         ),
     )
     if not recorded:
+        # A retried write finds the event already trained when the first attempt committed
+        # but its answer was lost; that outcome is this run's, so it is recorded.
+        with engine.connect() as conn:
+            current = read_event(conn, event_id)
+        if current is not None and current.state == TRAINED and current.run_id == outcome.run_id:
+            logger.info(
+                "retraining event %d was already recorded as trained by this run (run_id=%s)",
+                event_id,
+                outcome.run_id,
+            )
+            return outcome
         logger.error(
             "retraining event %d left 'claimed' before its outcome was recorded "
             "(run_id=%s version=%s)",

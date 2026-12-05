@@ -62,6 +62,12 @@ class RetrainDecision:
     reasons: list[str] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class ClaimedEvent:
+    id: int
+    claimed_at: datetime  # aware UTC, the claim's reference time
+
+
 class RetrainingEventInvalid(Exception):
     """The training run was given an event that is unknown or not ``claimed``."""
 
@@ -164,8 +170,9 @@ def claim_window(
     cooldown: timedelta = COOLDOWN,
     *,
     clock: Callable[[], datetime] | None = None,
-) -> int | None:
-    """Record a ``claimed`` event for ``window_end`` and return its id, in one transaction.
+) -> ClaimedEvent | None:
+    """Record a ``claimed`` event for ``window_end``, in one transaction; its id and
+    ``claimed_at``.
 
     ``conn`` must not be inside a transaction. The claim's reference time is read once the
     lock is held: ``clock()`` when given (tests), else the database clock on Postgres
@@ -176,7 +183,9 @@ def claim_window(
 
     None when the window already has an event, or when a ``trained`` or ``failed`` event
     finished less than ``cooldown`` ago or a ``claimed`` event is younger than
-    ``CLAIM_EXPIRY`` (strictly: an event exactly that old no longer blocks). Events dated after the reference time block too.
+    ``CLAIM_EXPIRY`` (strictly: an event exactly that old no longer blocks). Events dated
+    after the reference time block too. ``mark_trained`` and ``mark_failed`` date
+    ``finished_at`` with the same clock, so the cooldown compares two readings of one clock.
 
     Isolation: the advisory lock orders concurrent claims only under READ COMMITTED (the
     Postgres default, used by every engine here). Each statement then sees the rows committed
@@ -215,7 +224,7 @@ def claim_window(
                 window_end=window_end, state=CLAIMED, claimed_at=at, reasons=list(reasons)
             )
         )
-        return int(inserted.inserted_primary_key[0])
+        return ClaimedEvent(int(inserted.inserted_primary_key[0]), at)
 
 
 def read_event(conn: Connection, event_id: int):
@@ -224,23 +233,35 @@ def read_event(conn: Connection, event_id: int):
     return conn.execute(sa.select(e).where(e.c.id == event_id)).first()
 
 
+def _finished_at(conn: Connection, clock: Callable[[], datetime] | None):
+    """The value for ``finished_at``: ``clock()`` when given (tests), else the database clock
+    on Postgres (``clock_timestamp()``, evaluated in the UPDATE), else the Python clock; the
+    same clock as ``claim_window``'s reference time."""
+    if clock is not None:
+        return to_utc(clock())
+    if conn.dialect.name == "postgresql":
+        return sa.func.clock_timestamp()
+    return datetime.now(UTC)
+
+
 def mark_trained(
     conn: Connection,
     event_id: int,
-    now: datetime,
     *,
     run_id: str,
     new_version: str,
     promoted: bool,
+    clock: Callable[[], datetime] | None = None,
 ) -> bool:
-    """Move a ``claimed`` event to ``trained`` with the training outcome; False otherwise."""
+    """Move a ``claimed`` event to ``trained`` with the training outcome; False otherwise.
+    ``finished_at`` comes from the claim's clock (``_finished_at``)."""
     e = t.retraining_events
     updated = conn.execute(
         e.update()
         .where(e.c.id == event_id, e.c.state == CLAIMED)
         .values(
             state=TRAINED,
-            finished_at=to_utc(now),
+            finished_at=_finished_at(conn, clock),
             run_id=run_id,
             new_version=new_version,
             promoted=promoted,
@@ -249,9 +270,16 @@ def mark_trained(
     return updated.rowcount == 1
 
 
-def mark_failed(conn: Connection, event_id: int, now: datetime, code: str) -> bool:
+def mark_failed(
+    conn: Connection,
+    event_id: int,
+    code: str,
+    *,
+    clock: Callable[[], datetime] | None = None,
+) -> bool:
     """Move a ``claimed`` event to ``failed``, appending the literal ``code`` to its reasons;
-    False when the event is unknown or not ``claimed``."""
+    False when the event is unknown or not ``claimed``. ``finished_at`` comes from the claim's
+    clock (``_finished_at``)."""
     e = t.retraining_events
     row = conn.execute(
         sa.select(e.c.reasons).where(e.c.id == event_id, e.c.state == CLAIMED)
@@ -261,7 +289,7 @@ def mark_failed(conn: Connection, event_id: int, now: datetime, code: str) -> bo
     updated = conn.execute(
         e.update()
         .where(e.c.id == event_id, e.c.state == CLAIMED)
-        .values(state=FAILED, finished_at=to_utc(now), reasons=[*row.reasons, code])
+        .values(state=FAILED, finished_at=_finished_at(conn, clock), reasons=[*row.reasons, code])
     )
     return updated.rowcount == 1
 

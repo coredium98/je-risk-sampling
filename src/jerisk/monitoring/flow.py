@@ -91,7 +91,13 @@ from jerisk.monitoring.metrics import (
     tumbling_windows,
     window_features,
 )
-from jerisk.monitoring.rules import CLAIM_EXPIRY, claim_window, mark_failed, should_retrain
+from jerisk.monitoring.rules import (
+    CLAIM_EXPIRY,
+    ClaimedEvent,
+    claim_window,
+    mark_failed,
+    should_retrain,
+)
 from jerisk.registry import (
     PACKAGE_DIR,
     REGISTERED_MODEL,
@@ -1248,21 +1254,24 @@ def _cached(load: Callable[[str], object]) -> Callable[[str], object]:
     return get
 
 
-def submit_training_deployment(event_id: int) -> None:
+def submit_training_deployment(claimed: ClaimedEvent) -> None:
     """Start the ``training`` deployment for a claimed retraining event, without waiting.
 
     ``timeout=0`` returns as soon as the flow run is created: a 15-30 minute training run must
     never hold the monitoring slot (``jerisk.flows_runner``). ``as_subflow=False`` keeps the
     training run independent of this monitoring run, so cancelling one never cancels the other.
     The idempotency key makes the server return the existing run if a submission for the same
-    event is repeated. The training run records its outcome on the event.
+    event is repeated; it includes ``claimed_at`` (UTC) because the event id alone restarts at
+    1 when the jerisk database is reset while Prefect keeps its runs. The training run records
+    its outcome on the event.
     """
+    claimed_at = to_utc(claimed.claimed_at)
     run_deployment(
         f"{training_flow.name}/{TRAINING_DEPLOYMENT}",
-        parameters={"retraining_event_id": event_id},
+        parameters={"retraining_event_id": claimed.id},
         timeout=0,
         as_subflow=False,
-        idempotency_key=f"retraining-event-{event_id}",
+        idempotency_key=f"retraining-event-{claimed.id}-{claimed_at:%Y%m%dT%H%M%S%fZ}",
     )
 
 
@@ -1280,7 +1289,7 @@ def write_retrying_once(engine: Engine, write: Callable[[sa.Connection], bool]) 
 
 
 def retraining_step(
-    engine: Engine, now: datetime, submit_training: Callable[[int], None]
+    engine: Engine, now: datetime, submit_training: Callable[[ClaimedEvent], None]
 ) -> int | None:
     """Apply the retraining rule: decide, claim the window, submit training; the event id.
 
@@ -1289,8 +1298,9 @@ def retraining_step(
     refused (the window already has an event, or the cooldown blocks it). A submission that
     fails marks the event ``failed`` with ``submit_failed`` and does not fail the monitoring
     run; if that mark cannot be written either, the event stays ``claimed`` (blocking claims
-    until ``CLAIM_EXPIRY``) and the error is logged. Errors of the rule's own queries and of
-    the claim propagate to the caller.
+    until ``CLAIM_EXPIRY``) and the error is logged: a transient one is swallowed, any other is
+    re-raised so the run ends Failed after its passes. Errors of the rule's own queries and
+    of the claim propagate to the caller.
     """
     with engine.connect() as conn:
         decision = should_retrain(conn, now)
@@ -1298,26 +1308,29 @@ def retraining_step(
         logger.info("retraining: not triggered (%s)", ", ".join(decision.reasons))
         return None
     with engine.connect() as conn:
-        event_id = claim_window(conn, decision.window_end, decision.reasons)
-    if event_id is None:
+        claimed = claim_window(conn, decision.window_end, decision.reasons)
+    if claimed is None:
         logger.info("retraining: window %s not claimed (taken or cooldown)", decision.window_end)
         return None
+    event_id = claimed.id
     try:
-        submit_training(event_id)
+        submit_training(claimed)
     except Exception:
         logger.exception("retraining: submitting training for event %d failed", event_id)
         try:
             write_retrying_once(
                 engine,
-                lambda conn: mark_failed(conn, event_id, datetime.now(UTC), "submit_failed"),
+                lambda conn: mark_failed(conn, event_id, "submit_failed"),
             )
-        except Exception:
+        except Exception as exc:
             logger.exception(
                 "retraining: event %d could not be marked failed; it stays claimed, so no "
                 "window is claimed until it expires (%s after its claim)",
                 event_id,
                 CLAIM_EXPIRY,
             )
+            if not _is_transient(exc):
+                raise
     else:
         logger.info("retraining: event %d claimed, training submitted", event_id)
     return event_id
@@ -1332,7 +1345,7 @@ def run_monitoring_once(
     load_holdout: Callable[[str], pd.DataFrame] = load_calibration_holdout,
     size_minutes: int = WINDOW_MINUTES,
     label_delay_sec: int | None = None,
-    submit_training: Callable[[int], None] = submit_training_deployment,
+    submit_training: Callable[[ClaimedEvent], None] = submit_training_deployment,
 ) -> MonitoringRun:
     """One monitoring pass over the database at ``engine`` (see the module docstring).
 
