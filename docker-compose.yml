@@ -176,7 +176,7 @@ services:
       JERISK_DATABASE_URL: *database-url
       DRIFT_SOURCE: ${DRIFT_SOURCE:-manipulation}
       DRIFT: ${DRIFT:-off}
-      RATE_PER_SEC: ${RATE_PER_SEC:-2}
+      RATE_PER_SEC: ${RATE_PER_SEC:-3}
       LABEL_DELAY_SEC: ${LABEL_DELAY_SEC:-180}
     volumes:
       - dib-cache:/root/.cache/jerisk

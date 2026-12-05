@@ -1,0 +1,493 @@
+{
+  "id": null,
+  "uid": "je-risk-population",
+  "title": "Population monitoring",
+  "description": "Scored journal entries in closed five-minute windows, by model version.",
+  "tags": [
+    "je-risk",
+    "population-monitoring"
+  ],
+  "timezone": "utc",
+  "editable": false,
+  "graphTooltip": 1,
+  "refresh": "10s",
+  "schemaVersion": 42,
+  "version": 1,
+  "time": {
+    "from": "now-45m",
+    "to": "now"
+  },
+  "timepicker": {},
+  "templating": {
+    "list": []
+  },
+  "annotations": {
+    "list": []
+  },
+  "links": [],
+  "panels": [
+    {
+      "id": 1,
+      "title": "Population drift",
+      "type": "timeseries",
+      "description": "Share of features Evidently flags in each closed five-minute window, compared with the scoring version’s threshold. Purple points mark measured windows below 600 entries or without that version in the preceding window.",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 14,
+        "h": 8
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "table",
+          "placement": "right",
+          "calcs": [
+            "lastNotNull"
+          ],
+          "width": 235
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "jerisk-postgres"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "jerisk-postgres"
+          },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT p.window_end AS time, p.model_version AS version,\n       CASE WHEN p.n_entries >= 600 AND prev.model_version IS NOT NULL\n            THEN m.value END AS \"Drift share\",\n       CASE WHEN p.n_entries < 600 OR prev.model_version IS NULL\n            THEN m.value END AS \"Warm-up or short window\",\n       t.value AS \"Threshold\"\nFROM monitoring_passes p\nLEFT JOIN monitoring_passes prev ON prev.kind = 'data'\n AND prev.window_end = p.window_end - interval '5 minutes' AND prev.model_version = p.model_version\nLEFT JOIN monitoring_metrics m ON m.window_end = p.window_end\n AND m.kind = 'drift' AND m.metric = 'drift_share' AND m.status = 'ok'\nLEFT JOIN monitoring_thresholds t ON t.model_version = p.model_version\n AND t.metric = 'drift_share' AND t.status = 'ok'\nWHERE p.kind = 'data' AND p.model_version <> 'unknown' AND $__timeFilter(p.window_end)\nORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "lineWidth": 2,
+            "showPoints": "always",
+            "pointSize": 6,
+            "spanNulls": false
+          },
+          "displayName": "${__field.name} · v${__field.labels.version}"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Drift share/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "light-blue"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Threshold/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    6,
+                    4
+                  ]
+                }
+              },
+              {
+                "id": "custom.pointSize",
+                "value": 3
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Warm-up/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "light-purple"
+                }
+              },
+              {
+                "id": "custom.lineWidth",
+                "value": 0
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "title": "Drift alert",
+      "type": "alertlist",
+      "description": "Current Grafana state of the rule linked to this dashboard.",
+      "gridPos": {
+        "x": 14,
+        "y": 0,
+        "w": 10,
+        "h": 8
+      },
+      "options": {
+        "alertName": "Possible manipulation — investigate",
+        "dashboardAlerts": true,
+        "viewMode": "list",
+        "groupMode": "default",
+        "maxItems": 5,
+        "sortOrder": 1,
+        "stateFilter": {
+          "firing": true,
+          "pending": true,
+          "normal": true,
+          "noData": true,
+          "error": true,
+          "recovering": true
+        }
+      }
+    },
+    {
+      "id": 3,
+      "title": "First-digit profile",
+      "type": "timeseries",
+      "description": "Mean absolute deviation from the model’s first-digit profile. Dashboard signal only.",
+      "gridPos": {
+        "x": 0,
+        "y": 8,
+        "w": 12,
+        "h": 7
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "jerisk-postgres"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "jerisk-postgres"
+          },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT p.window_end AS time, p.model_version AS version,\n       m.value AS \"Digit MAD\",\n       CASE WHEN t.model_version IS NULL THEN (m.details->>'mad_threshold')::double precision\n            WHEN t.status = 'ok' THEN t.value END AS \"Threshold\"\nFROM monitoring_passes p\nLEFT JOIN monitoring_metrics m ON m.window_end = p.window_end\n AND m.kind = 'data' AND m.metric = 'digit_mad'\nLEFT JOIN monitoring_thresholds t ON t.model_version = p.model_version AND t.metric = 'digit_mad'\nWHERE p.kind = 'data' AND p.model_version <> 'unknown' AND $__timeFilter(p.window_end)\nORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "lineWidth": 2,
+            "showPoints": "always",
+            "pointSize": 6,
+            "spanNulls": false
+          },
+          "displayName": "${__field.name} · v${__field.labels.version}"
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Digit MAD/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "green"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byRegexp",
+              "options": "/^Threshold/"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "orange"
+                }
+              },
+              {
+                "id": "custom.lineStyle",
+                "value": {
+                  "fill": "dash",
+                  "dash": [
+                    6,
+                    4
+                  ]
+                }
+              },
+              {
+                "id": "custom.pointSize",
+                "value": 3
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 4,
+      "title": "Performance on released labels",
+      "type": "timeseries",
+      "description": "Precision and recall use a score cutoff of 0.5. Top-K hit rate uses the top 1% of labelled entries in the window.",
+      "gridPos": {
+        "x": 12,
+        "y": 8,
+        "w": 12,
+        "h": 7
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "displayMode": "list",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "jerisk-postgres"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "jerisk-postgres"
+          },
+          "editorMode": "code",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT p.window_end AS time, p.model_version AS version,\n       max(m.value) FILTER (WHERE m.metric = 'precision') AS \"Precision\",\n       max(m.value) FILTER (WHERE m.metric = 'recall') AS \"Recall\",\n       max(m.value) FILTER (WHERE m.metric = 'topk_hit_rate') AS \"Top-K hit rate\"\nFROM monitoring_passes p\nLEFT JOIN monitoring_metrics m ON m.window_end = p.window_end AND m.status = 'ok'\n AND ((m.kind = 'classification' AND m.metric IN ('precision', 'recall'))\n      OR (m.kind = 'performance' AND m.metric = 'topk_hit_rate'))\nWHERE p.kind = 'performance' AND p.model_version <> 'unknown' AND $__timeFilter(p.window_end)\nGROUP BY p.window_end, p.model_version\nORDER BY time"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "lineWidth": 2,
+            "showPoints": "always",
+            "pointSize": 6,
+            "spanNulls": false
+          },
+          "displayName": "${__field.name} · v${__field.labels.version}"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 5,
+      "title": "Window status",
+      "type": "table",
+      "description": "Each prepared pass, plus individual metrics that could not be computed. Unknown identifies a window that failed before its version was established.",
+      "gridPos": {
+        "x": 0,
+        "y": 15,
+        "w": 15,
+        "h": 7
+      },
+      "options": {},
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "jerisk-postgres"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "jerisk-postgres"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT p.window_end AS \"Window end\", p.model_version AS \"Version\", p.kind AS \"Pass or metric\",\n       p.n_entries AS \"Entries\", p.status AS \"Status\", p.details->>'reason' AS \"Reason\"\nFROM monitoring_passes p WHERE $__timeFilter(p.window_end)\nUNION ALL\nSELECT m.window_end, p.model_version, m.kind || ' / ' || m.metric, p.n_entries,\n       m.status, m.details->>'reason'\nFROM monitoring_metrics m\nJOIN monitoring_passes p ON p.window_end = m.window_end\n AND p.kind = CASE WHEN m.kind IN ('performance','classification') THEN 'performance' ELSE 'data' END\nWHERE $__timeFilter(m.window_end) AND p.status <> 'unavailable'\n  AND (m.status = 'unavailable' OR m.details->>'reason' IS NOT NULL)\nORDER BY 1 DESC, 3"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Window end"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 165
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Version"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 68
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Pass or metric"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 170
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Entries"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 75
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Status"
+            },
+            "properties": [
+              {
+                "id": "custom.width",
+                "value": 123
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 6,
+      "title": "Retraining events",
+      "type": "table",
+      "description": "Recorded events for the selected period. Task 9b will supply the event writer.",
+      "gridPos": {
+        "x": 15,
+        "y": 15,
+        "w": 9,
+        "h": 7
+      },
+      "options": {},
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "jerisk-postgres"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "jerisk-postgres"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT window_end AS \"Window end\", state AS \"State\", reasons::text AS \"Reasons\",\n       new_version AS \"Candidate version\", promoted AS \"Promoted\"\nFROM retraining_events\nWHERE $__timeFilter(window_end) AND new_version IS DISTINCT FROM 'unknown'\nORDER BY window_end DESC"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "id": 7,
+      "title": "Auditor disagreement",
+      "type": "stat",
+      "description": "Latest reviewed decision for each entry in the selected period. An empty result means there were no decisions.",
+      "gridPos": {
+        "x": 0,
+        "y": 22,
+        "w": 8,
+        "h": 4
+      },
+      "options": {},
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "jerisk-postgres"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "jerisk-postgres"
+          },
+          "editorMode": "code",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT avg(CASE WHEN decision = 'overrule' THEN 1.0 ELSE 0.0 END) AS disagreement_rate\nFROM overrules\nWHERE id IN (\n    SELECT max(id) FROM overrules\n    WHERE $__timeFilter(created_at)\n    GROUP BY posting_id\n);"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "noValue": "No decisions in range"
+        },
+        "overrides": []
+      }
+    }
+  ]
+}

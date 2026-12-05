@@ -2,7 +2,7 @@
   "id": null,
   "uid": "je-risk",
   "title": "JE risk sampling",
-  "description": "Model API health (Prometheus). Population monitoring panels (PostgreSQL) are added with the monitoring tables.",
+  "description": "Model API health from Prometheus. Open Population monitoring for the scored traffic and drift alert.",
   "tags": [
     "je-risk"
   ],
@@ -23,7 +23,18 @@
   "annotations": {
     "list": []
   },
-  "links": [],
+  "links": [
+    {
+      "type": "dashboards",
+      "tags": [
+        "population-monitoring"
+      ],
+      "asDropdown": false,
+      "includeVars": false,
+      "keepTime": true,
+      "title": "Population monitoring"
+    }
+  ],
   "panels": [
     {
       "id": 1,

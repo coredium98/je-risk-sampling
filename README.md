@@ -1,6 +1,6 @@
 # Journal Entry Risk Sampling
 
-The goal: an MLOps system that will score journal entries for audit risk, build reproducible risk-based samples, and monitor the population, because in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates. **Status: in progress** — the Compose stack trains, registers and smoke-tests a model, and serves it through the scoring API and the frontend, which also builds reproducible risk-based samples (working papers). The traffic simulator replays the 2024 ledger through the API. Prometheus scrapes the API, and Grafana ships with a provisioned API dashboard and alerts. Monitoring computes Evidently data drift, model performance and first-digit metrics per window (see Monitoring). Task 10 part 2 will add the drift panels and alert.
+The goal: an MLOps system that will score journal entries for audit risk, build reproducible risk-based samples, and monitor the population, because in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates. **Status: in progress** — the Compose stack trains, registers and smoke-tests a model, and serves it through the scoring API and the frontend, which also builds reproducible risk-based samples (working papers). The traffic simulator replays the 2024 ledger through the API. Prometheus scrapes the API, and Grafana ships with a provisioned API dashboard and alerts. Monitoring computes Evidently data drift, model performance and first-digit metrics per window (see Monitoring). The Population monitoring dashboard shows those windows and the drift alert.
 
 ## Problem
 
@@ -61,7 +61,6 @@ flowchart LR
     pg -->|predictions + released labels| mon
     reg -->|reference bundle| mon
     mon -->|metrics| pg
-    mon -->|claim window then retrain| train
     prom --> graf
     pg --> graf
     graf -->|webhook| sink
@@ -120,6 +119,7 @@ Prometheus, Grafana and the alert receiver start with the rest of the stack. The
 
 - [Prometheus](http://localhost:9090) scrapes the API's `/metrics` every 15 seconds. **Status → Target health** shows the `api` target as UP once the API has started.
 - [Grafana](http://localhost:3000) logs in as `admin` / `jerisk-dev` (dev defaults; override with `GRAFANA_ADMIN_USER` and `GRAFANA_ADMIN_PASSWORD`). Open **Dashboards → JE risk sampling** for request rate, p50/p95 latency, error rate and model refresh failures.
+- Open **Dashboards → Population monitoring** for population drift, first-digit MAD, model performance and window status. **Possible manipulation — investigate** fires when the latest fully measured window exceeds its version’s calibrated drift-share threshold. [Reproduce the alert and see the screenshots](#see-the-drift-alert).
 - The **API degraded** alert fires when more than 5% of `/score` responses are server errors over the last 5 minutes, or when `/score` p95 latency over the last 5 minutes is above 1 s, for at least 1 minute. An idle API is healthy: it exports its `/score` series at 0 from startup, so a first burst of errors counts too. The **API down** alert fires when an API that Prometheus has seen up can't be scraped for 1 minute, and keeps firing until a scrape succeeds again, however long the outage (as long as Grafana keeps its own data volume). It doesn't fire during the first start, while the API doesn't exist yet. It does fire after `docker compose down` and `up` within a day of the last run, while the API waits for bootstrap, because the API really is down then. The **API telemetry missing** alert (a warning, distinct from an outage) fires when Prometheus has no API target, or scrapes the API but misses any of the `/score` series the other alerts read: the success or error outcome counter, the latency count, or the latency histogram buckets that p95 is computed from. The Prometheus queries of these alerts are tested with `promtool` in [`prometheus/tests/`](prometheus/tests/). Grafana sends every notification to the `alert-sink` webhook, which writes one JSON line per notification. To see them, run `docker compose logs alert-sink | grep '"event": "notification"'`.
 
 Grafana reads the `jerisk` database through a read-only role (`GRAFANA_PG_USER` / `GRAFANA_PG_PASSWORD`, default `grafana_ro` / `grafana-ro-dev`). The role can select from every table, including tables added later, but can't write, create tables, temporary tables or large objects, or connect to any other database (`mlflow`, `postgres`, `template1`). Postgres creates the role only when it initialises an empty data volume. If your volumes were created before this change, run `docker compose down -v` once to recreate them; this deletes the stack's data.
@@ -136,7 +136,7 @@ _To be completed._
 
 ## Monitoring screenshots
 
-_To be completed._
+See [normal traffic and injected drift](#see-the-drift-alert) for the dashboard captures and webhook receipt.
 
 ## AI teammates
 
@@ -157,8 +157,8 @@ Dataset: DIB General Ledger Data, Zenodo DOI 10.5281/zenodo.22014653, licensed C
 ### Traffic simulator
 
 Start the default stack with `docker compose up -d`. Once the API is healthy,
-the simulator replays the 2024 ledger once in posting-date order. At the default
-rate it sends two entries per second. Only scoring fields reach the API. After a
+the simulator replays the 2024 ledger once in posting-date order. Compose targets
+three entries per second (about 900 in five minutes). Only scoring fields reach the API. After a
 successful score, the simulator records the audit outcome in `ground_truth`.
 Consumers must select rows with `released_at <= now()`; the default delay is
 180 seconds from submission. On restart, replay continues after the furthest entry in the schedule
@@ -358,6 +358,36 @@ ALTER TABLE monitoring_thresholds ALTER COLUMN alerts DROP DEFAULT;
 
 A volume with the earlier schema (no `indicator_columns`) still needs `docker compose down -v`.
 
+#### See the drift alert
+
+1. Start the stack with `docker compose up -d`. On a fresh stack, wait for bootstrap to promote a model and the simulator to start replaying the ledger. The simulator defaults to drift off. If reusing a stack, run `docker compose exec simulator sh -c 'echo off > /control/drift'` to override a saved toggle.
+2. Open [Population monitoring](http://localhost:3000/d/je-risk-population/population-monitoring) in Grafana. Leave drift off for at least ten minutes of scored traffic. Wait until **Population drift** shows both a measured share and the calibrated threshold. First-start calibration and delayed audit labels take additional time. **Window status** gives the pass result and recorded reason for missing measurements.
+3. Run `docker compose exec simulator sh -c 'echo on > /control/drift'`. The simulator checks the file once a minute. Allow a complete five-minute window after the switch, then allow for the two-minute Prefect schedule and the Evidently worker’s 120-second polling interval. First-time calibration adds processing time. Watch **Population drift** and **Drift alert** together. To check delivery, run `docker compose logs alert-sink | grep 'Possible manipulation'`. Use the same toggle command with `off` to return to ordinary traffic.
+4. Every 30 seconds the rule compares the latest fully measured five-minute window with its scoring version's threshold. If a newer window is pending, has fewer than 300 entries, or lacks an OK data pass or OK drift measurement, the rule skips it. An earlier crossing stays firing through 15 minutes from that crossing’s window end. Skipped windows do not extend the deadline. At the next evaluation, a newer measured normal result, a measured window with 300–599 entries, or expiry of the earlier measurement clears the alert. It requires a measured drift share, a usable threshold, at least 600 entries (the study's evaluation size), and the same version in the preceding window. Equality is normal. A slow replay can produce a plotted measurement without enough entries to alert. First-digit MAD is a dashboard signal only. **Retraining events** reads recorded events; Task 9b will supply the writer.
+
+Default-stack replay on 2026-12-05, model version 1. Each row covers five minutes. Injected counts use scored posting IDs joined to simulator ground truth.
+
+| Window end (UTC) | Entries | Injected | Drift share | Threshold |
+|---|---:|---:|---:|---:|
+| 05:00:00 | 672 | 0 | 9.09% | 9.09% |
+| 05:05:00 | 895 | 0 | 2.27% | 9.09% |
+| 05:10:00 | 892 | 60 | 9.09% | 9.09% |
+| 05:15:00 | 891 | 263 | 20.45% | 9.09% |
+| 05:20:00 | 895 | 254 | 18.18% | 9.09% |
+| 05:25:00 | 895 | 274 | 18.18% | 9.09% |
+
+Grafana recorded 25 healthy Normal evaluations from 04:56:40 to 05:08:40 UTC before the drift toggle at 05:08:56. The mixed 05:10 window equalled the threshold and stayed Normal. Grafana then recorded 22 consecutive healthy Firing evaluations from 05:17:10 through 05:27:40, across the 05:20 and 05:25 window boundaries. The same alert instance stayed active. The receiver logged its firing notification at 2026-12-05T05:17:40.020597753Z.
+
+![Population monitoring during ordinary traffic, including the Auditor disagreement panel](docs/img/normal.png)
+
+![Population monitoring during sustained drift, with the alert firing](docs/img/drift.png)
+
+Webhook receipt from `docker compose logs --timestamps --no-color --no-log-prefix alert-sink` during this replay (only the payload is omitted):
+
+```text
+2026-12-05T05:17:40.020597753Z {"event": "notification", "receiver": "alert-sink", "status": "firing", "title": "[FIRING:1] Possible manipulation \u2014 investigate je-risk (warning)", "alerts": [{"alertname": "Possible manipulation \u2014 investigate", "status": "firing", "startsAt": "2026-12-05T05:17:10Z"}], "payload": …}
+```
+
 ### Review a score
 
 After scoring an entry, enter a reason (1–1,000 characters, at least one visible
@@ -370,8 +400,8 @@ decision is **Overrule**, across all stored feedback. The greatest feedback ID d
 the latest decision for each entry. Later decisions can change the rate while preserving the
 audit trail. With no reviewed entries, the rate is undefined (SQL `NULL`).
 
-The Grafana Stat panel for disagreement rate is planned. The
-[windowed disagreement rate query](db/disagreement_rate_window.sql) is ready to use with the PostgreSQL datasource in Table format with the 0–1 percent unit.
+The **Auditor disagreement** panel on the Population monitoring dashboard uses the
+[windowed disagreement rate query](db/disagreement_rate_window.sql).
 It counts the latest decision per entry among decisions made inside the selected time range.
 An empty range returns SQL `NULL`. The [lifetime query](db/disagreement_rate.sql) uses the full history.
 The API also exports `api_feedback_total` with the decision label `accept` or `overrule` as two cumulative
