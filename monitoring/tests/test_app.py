@@ -483,9 +483,10 @@ def test_numerical_feature_of_the_wrong_type_is_unavailable_after_one_run(
 
 
 def test_boolean_in_a_categorical_column_is_an_indicator(engine, frames, kinds):
-    """A 0/1 indicator stored as a JSON boolean stays valid in a categorical column."""
+    """A 0/1 indicator stored as a JSON boolean stays valid in an indicator column."""
     prepare(engine, kinds, frames["reference"], frames["clean"])
-    column = kinds["categorical"][0]
+    column = "is_round_100"
+    assert column in kinds["categorical"] and set(frames["reference"][column]) <= {0, 1}
     with engine.begin() as conn:
         current = conn.execute(
             sa.select(app.monitoring_window_rows.c.features).where(
@@ -541,5 +542,307 @@ def test_database_failure_is_retried_and_writes_nothing(engine, frames, kinds, m
     assert app.run_once(engine) == (0, 0, 0)
     assert metrics(engine, "drift") == {} and len(pending_drift(engine)) == 1
     monkeypatch.setattr(app, "drift_result", real)
+    assert app.run_once(engine) == (1, 0, 0)
+    assert metrics(engine, "drift")["drift_share"]["status"] == "ok"
+
+
+# --- PR #20 round 5: only transient failures are retried -------------------------------------
+
+
+def _operational_error():
+    return sa.exc.OperationalError("SELECT 1", {}, ConnectionError("connection refused"))
+
+
+def _wrapped(outer: Exception, inner: Exception) -> Exception:
+    """``outer`` raised while handling ``inner`` (implicit ``__context__``)."""
+    try:
+        try:
+            raise inner
+        except type(inner):
+            raise outer  # the implicit __context__ is what is tested
+    except type(outer) as exc:
+        return exc
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        _operational_error(),
+        sa.exc.InterfaceError("SELECT 1", {}, Exception("closed")),
+        sa.exc.DisconnectionError("lost"),
+        sa.exc.TimeoutError("pool exhausted"),
+        ConnectionRefusedError("refused"),
+        TimeoutError("timed out"),
+        _wrapped(RuntimeError("wrapper"), ConnectionResetError("reset")),
+    ],
+    ids=[
+        "operational",
+        "interface",
+        "disconnection",
+        "pool_timeout",
+        "refused",
+        "timeout",
+        "chain",
+    ],
+)
+def test_unreachable_database_is_transient(exc):
+    assert app.is_transient(exc)
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ValueError("bad input"),
+        ZeroDivisionError("division by zero"),
+        sa.exc.IntegrityError("INSERT", {}, Exception("constraint")),
+        sa.exc.DataError("INSERT", {}, Exception("NaN in JSONB")),
+        _wrapped(RuntimeError("wrapper"), KeyError("column")),
+    ],
+    ids=["value", "zero_division", "integrity", "data", "chain"],
+)
+def test_other_errors_are_permanent(exc):
+    assert not app.is_transient(exc)
+
+
+def test_transient_failure_keeps_the_window_pending_and_writes_nothing(
+    engine, frames, kinds, monkeypatch
+):
+    prepare(engine, kinds, frames["reference"], frames["clean"])
+
+    def down(*args, **kwargs):
+        raise _operational_error()
+
+    monkeypatch.setattr(app, "drift_result", down)
+    assert app.run_once(engine) == (0, 0, 0)
+    assert app.run_once(engine) == (0, 0, 0)
+    assert metrics(engine, "drift") == {} and len(pending_drift(engine)) == 1
+
+
+def test_permanent_evidently_error_is_unavailable_once_and_does_not_block(
+    engine, frames, kinds, monkeypatch
+):
+    """F4: an Evidently error is written once as processing_failed; the next window (another,
+    healthy version) is measured in the same run, and the failed window is not retried."""
+    prepare(engine, kinds, frames["reference"], frames["clean"])
+    later = WINDOW_END + timedelta(minutes=5)
+    prepare(engine, kinds, frames["reference"], frames["clean"], end=later, version="2")
+    real = app.drift_result
+    calls = []
+
+    def first_fails(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise ValueError("Evidently cannot compute this window")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(app, "drift_result", first_fails)
+    assert app.run_once(engine) == (2, 0, 0)
+    with engine.connect() as conn:
+        rows = conn.execute(
+            sa.select(app.monitoring_metrics).where(
+                app.monitoring_metrics.c.metric == "drift_share"
+            )
+        ).mappings()
+        by_end = {r["window_end"].replace(tzinfo=UTC): r for r in rows}
+    failed, healthy = by_end[WINDOW_END], by_end[later]
+    assert (failed["value"], failed["status"]) == (None, "unavailable")
+    assert failed["details"]["reason"] == "processing_failed"
+    assert healthy["status"] == "ok" and healthy["details"]["model_version"] == "2"
+    assert pending_drift(engine) == []
+    assert app.run_once(engine) == (0, 0, 0)
+    assert len(calls) == 2
+
+
+def test_permanent_classification_error_is_unavailable_once(engine, monkeypatch):
+    prepare_performance(engine, [0.9, 0.1] * 200, [1, 0] * 200)
+
+    def broken(labelled):
+        raise RuntimeError("the classification report returned []")
+
+    monkeypatch.setattr(app, "classification_result", broken)
+    assert app.run_once(engine) == (0, 1, 0)
+    rows = metrics(engine, "classification")
+    assert {m: (r["value"], r["status"]) for m, r in rows.items()} == {
+        "precision": (None, "unavailable"),
+        "recall": (None, "unavailable"),
+    }
+    assert rows["precision"]["details"]["reason"] == "processing_failed"
+    assert app.run_once(engine) == (0, 0, 0)
+
+
+def test_permanent_threshold_error_is_unavailable_once(
+    engine, frames, kinds, calibration_windows, monkeypatch
+):
+    prepare_calibration(engine, kinds, frames, calibration_windows[:2])
+    with engine.begin() as conn:
+        conn.execute(app.monitoring_calibrations.update().values(n_windows=2))
+    real = app.drift_result
+
+    def calibration_fails(current, *args, **kwargs):
+        if len(current) == 300:  # a calibration window, not the 450-row data window
+            raise ValueError("Evidently cannot compute this window")
+        return real(current, *args, **kwargs)
+
+    monkeypatch.setattr(app, "drift_result", calibration_fails)
+    assert app.run_once(engine) == (1, 0, 1)
+    (row,) = thresholds(engine)
+    assert (row["value"], row["status"]) == (None, "unavailable")
+    assert row["details"]["reason"] == "processing_failed"
+    assert app.run_once(engine) == (0, 0, 0)
+
+
+def _set_reference_columns(engine, numerical, categorical) -> None:
+    with engine.begin() as conn:
+        conn.execute(
+            app.monitoring_references.update().values(
+                numerical_columns=numerical, categorical_columns=categorical
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "columns",
+    [
+        lambda k: (None, k["categorical"]),
+        lambda k: ([[c] for c in k["numerical"]], k["categorical"]),
+        lambda k: ([], []),
+        lambda k: (k["numerical"], [k["numerical"][0], *k["categorical"]]),
+        lambda k: ([k["numerical"][0], *k["numerical"]], k["categorical"]),
+        lambda k: ("amount_total", k["categorical"]),
+    ],
+    ids=["null", "nested_list", "both_empty", "overlap", "repeated", "string"],
+)
+def test_malformed_column_lists_are_unavailable_after_one_run(engine, frames, kinds, columns):
+    """F5, F9: stored column lists of the wrong shape are columns_invalid, never retried."""
+    prepare(engine, kinds, frames["reference"], frames["clean"])
+    _set_reference_columns(engine, *columns(kinds))
+    assert app.run_once(engine) == (1, 0, 0)
+    rows = metrics(engine, "drift")
+    assert rows["drift_share"]["status"] == "unavailable"
+    assert rows["drift_share"]["details"]["reason"] == "columns_invalid"
+    assert app.run_once(engine) == (0, 0, 0)
+
+
+@pytest.mark.parametrize("status", ["ok", "unavailable"])
+@pytest.mark.parametrize(
+    "details", [["reason"], {"reason": {"code": "x"}}, {"reason": 3}], ids=["list", "object", "int"]
+)
+def test_pass_details_of_the_wrong_shape_are_unavailable(engine, frames, kinds, status, details):
+    """F6: ``details`` that is not an object, or a ``reason`` that is not a string."""
+    prepare(engine, kinds, frames["reference"], frames["clean"], status=status)
+    with engine.begin() as conn:
+        conn.execute(app.monitoring_passes.update().values(details=details))
+    assert app.run_once(engine) == (1, 0, 0)
+    rows = metrics(engine, "drift")
+    assert {m: (r["value"], r["status"]) for m, r in rows.items()} == dict.fromkeys(
+        app.DRIFT_METRICS, (None, "unavailable")
+    )
+    assert rows["drift_share"]["details"]["reason"] == "details_invalid"
+    assert app.run_once(engine) == (0, 0, 0)
+
+
+def test_calibration_details_of_the_wrong_shape_are_unavailable(engine, frames, kinds):
+    prepare_calibration(engine, kinds, frames, [], status="unavailable", details={"reason": "x"})
+    with engine.begin() as conn:
+        conn.execute(app.monitoring_calibrations.update().values(details=["x"]))
+    assert app.run_once(engine) == (1, 0, 1)
+    (row,) = thresholds(engine)
+    assert row["status"] == "unavailable" and row["details"]["reason"] == "details_invalid"
+    assert app.run_once(engine) == (0, 0, 0)
+
+
+def test_unknown_pass_status_is_unavailable(engine, frames, kinds):
+    """F10: a status the flows container never writes is not copied to consumers."""
+    prepare(engine, kinds, frames["reference"], frames["clean"], status="garbage")
+    later = WINDOW_END + timedelta(minutes=5)
+    prepare_performance(engine, [0.9, 0.1] * 200, [1, 0] * 200, status="garbage", end=later)
+    assert app.run_once(engine) == (1, 1, 0)
+    for kind in ("drift", "classification"):
+        rows = metrics(engine, kind)
+        assert {r["status"] for r in rows.values()} == {"unavailable"}
+        assert {r["details"]["reason"] for r in rows.values()} == {"status_invalid"}
+
+
+def test_unknown_calibration_status_is_unavailable(engine, frames, kinds):
+    prepare_calibration(engine, kinds, frames, [], status="garbage")
+    app.run_once(engine)
+    (row,) = thresholds(engine)
+    assert row["status"] == "unavailable" and row["details"]["reason"] == "status_invalid"
+
+
+def _set_calibration(engine, **values) -> None:
+    with engine.begin() as conn:
+        conn.execute(app.monitoring_calibrations.update().values(**values))
+
+
+def _set_calibration_windows(engine, posting_ids) -> None:
+    with engine.begin() as conn:
+        conn.execute(app.monitoring_calibration_windows.update().values(posting_ids=posting_ids))
+
+
+@pytest.mark.parametrize(
+    "corrupt",
+    [
+        lambda e: _set_calibration(e, q=1.5),
+        lambda e: _set_calibration(e, q=-0.1),
+        lambda e: _set_calibration(e, n_windows=0),
+        lambda e: _set_calibration(e, window_size=0),
+        lambda e: _set_calibration_windows(e, sa.JSON.NULL),
+        lambda e: _set_calibration_windows(e, [{"id": "x"}] * 300),
+        lambda e: _set_calibration_windows(e, "x" * 300),
+    ],
+    ids=[
+        "q_above_1",
+        "q_negative",
+        "no_windows",
+        "empty_windows",
+        "ids_null",
+        "ids_objects",
+        "ids_string",
+    ],
+)
+def test_malformed_calibration_is_unavailable_after_one_run(
+    engine, frames, kinds, calibration_windows, corrupt
+):
+    """F7: calibration parameters or windows of the wrong value or shape."""
+    prepare_calibration(engine, kinds, frames, calibration_windows[:2])
+    _set_calibration(engine, n_windows=2)
+    corrupt(engine)
+    assert app.run_once(engine) == (1, 0, 1)
+    (row,) = thresholds(engine)
+    assert (row["value"], row["status"]) == (None, "unavailable")
+    assert row["details"]["reason"] == "calibration_invalid"
+    assert app.run_once(engine) == (0, 0, 0)
+
+
+def test_repeated_id_in_a_calibration_window_is_invalid(engine, frames, kinds):
+    """F11: a population larger than a window is drawn without replacement, so a window that
+    repeats an id is corrupted. (With a smaller population, as in the fixture's 147 entries for
+    300-entry windows, repeats are the draw itself: see the quantile test above.)"""
+    first = str(frames["calibration"]["posting_id"].iloc[0])
+    prepare_calibration(engine, kinds, frames, [[first] * 10])
+    _set_calibration(engine, window_size=10)
+    assert len(frames["calibration"]) >= 10
+    app.run_once(engine)
+    (row,) = thresholds(engine)
+    assert row["status"] == "unavailable" and row["details"]["reason"] == "calibration_invalid"
+
+
+def test_boolean_in_a_categorical_column_that_is_not_an_indicator_is_invalid(engine, frames, kinds):
+    """F8: ``first_digit`` takes the values 1-9, so a JSON boolean there is not read as 1."""
+    prepare(engine, kinds, frames["reference"], frames["clean"])
+    assert "first_digit" in kinds["categorical"]
+    _set_feature(engine, "w0", "first_digit", True)
+    assert app.run_once(engine) == (1, 0, 0)
+    rows = metrics(engine, "drift")
+    assert rows["drift_share"]["status"] == "unavailable"
+    assert rows["drift_share"]["details"]["reason"] == "features_invalid"
+
+
+def test_constant_numerical_column_in_a_window_gets_its_drift_share(engine, frames, kinds):
+    """F12: a numerical column constant within a window is measured as in production, under
+    the suite's warnings-as-errors rule (numpy's invalid-value error is handled explicitly)."""
+    window = frames["clean"].assign(amount_total=1000.0)
+    prepare(engine, kinds, frames["reference"], window)
     assert app.run_once(engine) == (1, 0, 0)
     assert metrics(engine, "drift")["drift_share"]["status"] == "ok"

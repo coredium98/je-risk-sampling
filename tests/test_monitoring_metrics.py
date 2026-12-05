@@ -18,6 +18,7 @@ import requests
 import sqlalchemy as sa
 from conftest import FIXTURE
 from fixtures.make_monitoring_fixture import FIXTURE_DIR, monitoring_fixture_frames
+from mlflow.exceptions import MlflowException, RestException
 from prefect.client.schemas.objects import ConcurrencyLimitStrategy
 
 from jerisk.api import db as api_db
@@ -37,6 +38,7 @@ from jerisk.features.digits import (
 from jerisk.monitoring import tables
 from jerisk.monitoring.flow import (
     Unavailable,
+    _is_transient,
     check_holdout_identity,
     load_calibration_holdout,
     load_scoring_model,
@@ -727,15 +729,83 @@ def test_transient_failure_retries_later_windows_and_keeps_the_performance_loop(
     ]
 
 
-def test_unexpected_error_is_raised_after_both_loops(engine, stream, run_once, model):
+def test_permanent_error_is_unavailable_once_and_later_windows_continue(
+    engine, stream, run_once, model
+):
+    """PR #20 round 5: an error that is neither transient nor ``Unavailable`` is written once
+    as ``processing_failed``; the next window (a healthy version) is prepared in the same run."""
+    fill_window(engine, stream[:300], T0, version="2", label=0)
+    fill_window(engine, stream[300:600], T0 + timedelta(minutes=5), version="1", label=0)
+    calls = []
+
+    def load(version):
+        calls.append(version)
+        if version == "2":
+            raise KeyError("bug")
+        return model
+
+    first, second = T0 + timedelta(minutes=5), T0 + timedelta(minutes=10)
+    result = run_once(engine, T0 + timedelta(minutes=11), load_model=load)
+    assert result.data_passes == [first, second]
+    data = _passes(engine)
+    assert (data[first]["status"], data[first]["details"]) == (
+        "unavailable",
+        {"reason": "processing_failed"},
+    )
+    assert data[second]["status"] == "ok"
+    retry = run_once(engine, T0 + timedelta(minutes=12), load_model=load)
+    assert retry.data_passes == [] and calls == ["2", "1"]
+
+
+def test_error_before_the_scoring_version_is_known_is_raised_after_both_loops(
+    engine, stream, run_once, monkeypatch
+):
     fill_window(engine, stream[:30], T0, version="1", label=0)
     run_once(engine, T0 + timedelta(minutes=6))
     fill_window(engine, stream[30:330], T0 + timedelta(minutes=5), version="2")
+
+    def broken(versions):
+        raise KeyError("bug")
+
+    monkeypatch.setattr("jerisk.monitoring.flow.scoring_version", broken)
     now = T0 + timedelta(minutes=10, seconds=30)  # window 2 closed, window 1's labels mature
     with pytest.raises(KeyError):
-        run_once(engine, now, load_model=failing_model(model, "2", KeyError("bug")))
+        run_once(engine, now)
     assert set(_passes(engine, "performance")) == {T0 + timedelta(minutes=5)}
     assert set(_passes(engine)) == {T0 + timedelta(minutes=5)}
+
+
+def test_permanent_performance_error_is_unavailable_once(engine, stream, run_once, monkeypatch):
+    fill_window(engine, stream[:300], T0, label=0)
+    run_once(engine, T0 + timedelta(minutes=6))
+
+    def broken(window):
+        raise KeyError("bug")
+
+    monkeypatch.setattr("jerisk.monitoring.flow.compute_performance_metrics", broken)
+    mature = T0 + timedelta(minutes=5, seconds=LABEL_DELAY + 60)
+    result = run_once(engine, mature)
+    assert result.performance_passes == [T0 + timedelta(minutes=5)]
+    (performance,) = _passes(engine, "performance").values()
+    assert (performance["status"], performance["details"]) == (
+        "unavailable",
+        {"reason": "processing_failed"},
+    )
+    assert run_once(engine, mature + timedelta(minutes=1)).performance_passes == []
+
+
+def test_permanent_calibration_error_keeps_the_window_measured(engine, stream, run_once):
+    fill_window(engine, stream[:300], T0)
+
+    def broken(version):
+        raise KeyError("bug")
+
+    run_once(engine, T0 + timedelta(minutes=6), load_holdout=broken)
+    (calibration,) = _rows(engine, tables.monitoring_calibrations)
+    assert calibration["status"] == "unavailable"
+    assert calibration["details"] == {"reason": "processing_failed"}
+    (data,) = _passes(engine).values()
+    assert data["status"] == "ok"
 
 
 # --- review fix 2: normal windows to calibrate the drift-share threshold --------------------
@@ -818,6 +888,63 @@ def _mlflow_unreachable() -> Exception:
             raise MlflowException(f"API request failed with exception {e}")
     except MlflowException as wrapped:
         return wrapped
+
+
+def _raised_while_handling(outer: Exception, inner: Exception) -> Exception:
+    try:
+        try:
+            raise inner
+        except type(inner):
+            raise outer  # the implicit __context__, as mlflow/utils/rest_utils.py raises
+    except type(outer) as exc:
+        return exc
+
+
+def _http_error(status: int) -> requests.exceptions.HTTPError:
+    response = requests.Response()
+    response.status_code = status
+    return requests.exceptions.HTTPError(response=response)
+
+
+@pytest.mark.parametrize(
+    ("exc", "transient"),
+    [
+        (_mlflow_unreachable(), True),
+        (
+            _raised_while_handling(
+                MlflowException("API request failed"),
+                requests.exceptions.RetryError("too many 503 error responses"),
+            ),
+            True,
+        ),
+        (RestException({"error_code": "TEMPORARILY_UNAVAILABLE", "message": "busy"}), True),
+        (RestException({"error_code": "INTERNAL_ERROR", "message": "server error"}), True),
+        (_http_error(503), True),
+        (sa.exc.TimeoutError("pool exhausted"), True),
+        (RestException({"error_code": "INVALID_PARAMETER_VALUE", "message": "bad"}), False),
+        (RestException({"error_code": "PERMISSION_DENIED", "message": "no"}), False),
+        (_http_error(404), False),
+        (MlflowException("Could not find an MLmodel configuration file"), False),
+        (OverflowError("int too large to convert to float"), False),
+        (RecursionError("maximum recursion depth exceeded"), False),
+    ],
+    ids=[
+        "connection_refused",
+        "5xx_retries_spent",
+        "rest_503",
+        "rest_500",
+        "artifact_store_503",
+        "pool_timeout",
+        "rest_400",
+        "rest_403",
+        "artifact_store_404",
+        "local_mlflow_error",
+        "overflow",
+        "recursion",
+    ],
+)
+def test_only_unreachable_dependencies_are_transient(exc, transient):
+    assert _is_transient(exc) is transient
 
 
 def test_unreachable_mlflow_is_transient_not_a_failed_run(engine, stream, run_once, model):
@@ -908,13 +1035,33 @@ def test_digit_statistic_failure_keeps_the_window(engine, stream, run_once, monk
     assert metrics["n_entries"]["status"] == "ok"
 
 
+_PROFILE = [0.301, 0.176, 0.125, 0.097, 0.079, 0.067, 0.058, 0.051, 0.046]
+
+
 @pytest.mark.parametrize(
-    "digit_profile",
-    [{"profile": [0.1] * 9}, []],  # a missing key; a JSON root that is not an object
-    ids=["missing_digits", "list_root"],
+    ("name", "text"),
+    [
+        ("digit_profile.json", json.dumps({"profile": [0.1] * 9})),  # a missing key
+        ("digit_profile.json", "[]"),  # a JSON root that is not an object
+        ("mad_threshold.json", '{"mad_threshold": 1' + "0" * 400 + "}"),  # F1
+        (
+            "digit_profile.json",
+            json.dumps({"digits": list(range(1, 10)), "profile": [10**400, *_PROFILE[1:]]}),
+        ),  # F1
+        ("digit_profile.json", "[" * 100_000 + "]" * 100_000),  # F1: nested too deep
+        ("mad_threshold.json", '{"mad_threshold": true}'),  # F2: read as 1.0 before
+    ],
+    ids=[
+        "missing_digits",
+        "list_root",
+        "threshold_beyond_float",
+        "share_beyond_float",
+        "nested_too_deep",
+        "threshold_boolean",
+    ],
 )
 def test_malformed_bundle_is_unavailable_and_later_versions_continue(
-    registry, engine, stream, model, parts, bundle, tmp_path, digit_profile
+    registry, engine, stream, model, parts, bundle, tmp_path, name, text
 ):
     from jerisk.registry import BUNDLE_DIR, _write_bundle
 
@@ -923,7 +1070,7 @@ def test_malformed_bundle_is_unavailable_and_later_versions_continue(
     bundle_dir = tmp_path / "bad_bundle"
     bundle_dir.mkdir()
     _write_bundle(bundle, bundle_dir)
-    (bundle_dir / "digit_profile.json").write_text(json.dumps(digit_profile) + "\n")
+    (bundle_dir / name).write_text(text + "\n")
     with mlflow.start_run() as run:
         mlflow.set_tag("code_digest", code_digest(PACKAGE_DIR))
         mlflow.log_artifacts(str(bundle_dir), artifact_path=BUNDLE_DIR)
@@ -946,4 +1093,40 @@ def test_malformed_bundle_is_unavailable_and_later_versions_continue(
     assert result.data_passes == [T0 + timedelta(minutes=5), T0 + timedelta(minutes=10)]
     data = _passes(engine)
     assert data[T0 + timedelta(minutes=5)]["details"] == {"reason": "bundle_invalid"}
+    assert data[T0 + timedelta(minutes=10)]["status"] == "ok"
+
+
+def test_corrupted_model_artifact_is_unavailable_and_later_versions_continue(
+    registry, engine, stream, parts, bundle, tmp_path
+):
+    """F3: a registered version whose ``MLmodel`` is malformed YAML is ``model_invalid``; the
+    healthy version's later window is still prepared in the same run."""
+    good, _run_id = registry
+    client = mlflow.MlflowClient()
+    model_dir = tmp_path / "bad_model"
+    model_dir.mkdir()
+    (model_dir / "MLmodel").write_text("flavors: [unclosed\n")
+    with mlflow.start_run() as run:
+        mlflow.set_tag("code_digest", code_digest(PACKAGE_DIR))
+        mlflow.log_artifacts(str(model_dir), artifact_path="model")
+    source = f"{run.info.artifact_uri}/model"
+    bad = client.create_model_version("je-risk", source, run_id=run.info.run_id).version
+    with pytest.raises(Unavailable) as invalid:
+        load_scoring_model(bad)
+    assert invalid.value.code == "model_invalid"
+
+    fill_window(engine, stream[:MIN_ENTRIES], T0, version=str(bad))
+    fill_window(
+        engine, stream[MIN_ENTRIES : 2 * MIN_ENTRIES], T0 + timedelta(minutes=5), version=good
+    )
+    result = run_monitoring_once(
+        engine,
+        now=T0 + timedelta(minutes=10, seconds=30),
+        load_bundle=lambda version: bundle,
+        load_holdout=lambda version: parts[1],
+        label_delay_sec=LABEL_DELAY,
+    )
+    assert result.data_passes == [T0 + timedelta(minutes=5), T0 + timedelta(minutes=10)]
+    data = _passes(engine)
+    assert data[T0 + timedelta(minutes=5)]["details"] == {"reason": "model_invalid"}
     assert data[T0 + timedelta(minutes=10)]["status"] == "ok"

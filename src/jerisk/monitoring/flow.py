@@ -40,7 +40,7 @@ import numpy as np
 import pandas as pd
 import requests
 import sqlalchemy as sa
-from mlflow.exceptions import MlflowException
+from mlflow.exceptions import MlflowException, RestException
 from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST, ErrorCode
 from prefect import flow
 from sqlalchemy.engine import Engine
@@ -108,29 +108,45 @@ class Unavailable(Exception):
 
 # Failures that may clear on their own (database or MLflow server unreachable): nothing is
 # written, the run stops preparing windows and the next run retries from the same window.
+# ``RetryError``: MLflow retries HTTP 5xx answers itself and raises it once its retries are
+# spent. Every other failure is permanent (see ``run_monitoring_once``).
 TRANSIENT_ERRORS = (
     sa.exc.OperationalError,
     sa.exc.InterfaceError,
     sa.exc.DisconnectionError,
+    sa.exc.TimeoutError,
     requests.exceptions.ConnectionError,
     requests.exceptions.Timeout,
+    requests.exceptions.RetryError,
     ConnectionError,
     TimeoutError,
 )
 _MISSING = ErrorCode.Name(RESOURCE_DOES_NOT_EXIST)
+PROCESSING_FAILED = "processing_failed"  # any permanent error without a more specific code
+
+
+def _is_server_error(exc: BaseException) -> bool:
+    """An HTTP 5xx answer: from the MLflow server (``RestException``, whose error code is the
+    server's own) or from an artifact store (``requests.HTTPError``)."""
+    if isinstance(exc, RestException):
+        return exc.get_http_status_code() >= 500
+    if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
+        return exc.response.status_code >= 500
+    return False
 
 
 def _is_transient(exc: BaseException) -> bool:
-    """True when ``exc`` or an exception it was raised from is a ``TRANSIENT_ERRORS``.
+    """True when ``exc`` or an exception it was raised from is a ``TRANSIENT_ERRORS`` or an
+    HTTP 5xx answer.
 
     MLflow wraps an unreachable server in ``MlflowException`` (with the ``requests`` error as
     ``__cause__`` for a timeout, as the implicit ``__context__`` otherwise), so the chain is
-    followed rather than the outer type alone.
+    followed rather than the outer type alone. Types and status codes decide, never a message.
     """
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
-        if isinstance(current, TRANSIENT_ERRORS):
+        if isinstance(current, TRANSIENT_ERRORS) or _is_server_error(current):
             return True
         seen.add(id(current))
         current = current.__cause__ or current.__context__
@@ -157,24 +173,33 @@ def load_scoring_model(version: str) -> RiskModel:
     tag = client.get_run(run_id).data.tags.get("code_digest")
     if tag != code_digest(PACKAGE_DIR):
         raise Unavailable("code_digest_mismatch")
-    return mlflow.pyfunc.load_model(f"models:/{REGISTERED_MODEL}/{version}").unwrap_python_model()
+    try:
+        return mlflow.pyfunc.load_model(
+            f"models:/{REGISTERED_MODEL}/{version}"
+        ).unwrap_python_model()
+    except Exception as exc:
+        if _is_transient(exc):
+            raise
+        # Anything else is permanent: a malformed or missing MLmodel, an unpickling or import
+        # error of python_model.pkl, an artifact the store refuses for good.
+        raise Unavailable("model_invalid") from exc
 
 
 def load_version_bundle(version: str) -> ReferenceBundle:
     """``load_reference_bundle``, with a missing (``bundle_missing``) or malformed
     (``bundle_invalid``) bundle, or a missing version (``model_missing``), reported as
-    unavailable; connection failures propagate and are retried."""
+    unavailable; transient failures (``_is_transient``) propagate and are retried."""
     _model_version(mlflow.MlflowClient(), version)
     try:
         return load_reference_bundle(version)
-    except (MlflowException, FileNotFoundError) as exc:
+    except Exception as exc:
+        if _is_transient(exc):
+            raise
         if isinstance(exc, FileNotFoundError) or _is_missing(exc):
             raise Unavailable("bundle_missing") from exc
-        raise
-    except (ValueError, KeyError, TypeError) as exc:
-        # Decoding or layout of files already downloaded: invalid JSON, a missing key, a
-        # wrong digit-profile layout, an unreadable parquet (pyarrow's errors are ValueErrors).
-        # Connection failures surface as MlflowException or OSError above, never here.
+        # Anything else is permanent: invalid JSON (nested too deep included), a missing key, a
+        # value out of range or beyond float range, a wrong digit-profile layout, an unreadable
+        # parquet, an artifact the store refuses for good.
         raise Unavailable("bundle_invalid") from exc
 
 
@@ -377,8 +402,9 @@ def data_pass(
 
     A window below ``MIN_ENTRIES`` is ``insufficient_data`` without any model or bundle access:
     its entries and scores are stored (for label coverage later) with empty features. A
-    permanent failure (``Unavailable``) writes the pass as ``unavailable`` with its reason;
-    any other exception propagates and nothing is written.
+    permanent failure writes the pass as ``unavailable``: with its literal code for an
+    ``Unavailable``, as ``processing_failed`` for any other permanent error once the scoring
+    version is known. A transient failure (``_is_transient``) propagates and nothing is written.
     """
     with engine.connect() as conn:
         data = load_window(conn, window, now)
@@ -387,6 +413,33 @@ def data_pass(
     n = len(data.entries)
     versions = {str(k): int(v) for k, v in data.entries["model_version"].value_counts().items()}
     details = {"model_version": version, "versions": versions}
+    loaders = (load_model, load_bundle, load_holdout)
+    try:
+        return _prepare_data_pass(
+            engine, window, now, data, version, reference_exists, details, loaders
+        )
+    except Exception as exc:
+        if _is_transient(exc):
+            raise
+        logger.exception(
+            "data pass of window %s failed permanently; written unavailable", window.end
+        )
+        return _unavailable_data_pass(engine, window, version, n, details, PROCESSING_FAILED, now)
+
+
+def _prepare_data_pass(
+    engine: Engine,
+    window: Window,
+    now: datetime,
+    data: WindowData,
+    version: str,
+    reference_exists: bool,
+    details: dict,
+    loaders: tuple,
+) -> bool:
+    """The body of ``data_pass`` once the scoring version is known."""
+    load_model, load_bundle, load_holdout = loaders
+    n = len(data.entries)
     scores = data.entries.set_index("posting_id")["score"]
 
     if n < MIN_ENTRIES:
@@ -411,6 +464,12 @@ def data_pass(
                 calibration = prepare_calibration(model, load_holdout(version))
             except Unavailable as exc:
                 calibration = Calibration(None, [], exc.code)
+            except Exception as exc:
+                if _is_transient(exc):
+                    raise
+                # The window itself is measured; only the version's calibration is unavailable.
+                logger.exception("calibration of version %s failed permanently", version)
+                calibration = Calibration(None, [], PROCESSING_FAILED)
 
     with engine.begin() as conn:
         reference_written = bundle is not None and _insert_reference(conn, version, bundle, now)
@@ -465,25 +524,49 @@ def performance_pass(engine: Engine, prepared, now: datetime) -> bool:
     """Write the ``performance`` metrics of a prepared window, once, from its data-pass entries.
 
     The performance pass of an ``unavailable`` data pass is ``unavailable`` too
-    (``data_pass_unavailable``): there are no prepared entries to measure.
+    (``data_pass_unavailable``): there are no prepared entries to measure. Any other permanent
+    error is written as ``unavailable`` with ``processing_failed``; a transient one propagates.
     """
     window = Window(to_utc(prepared.window_start), to_utc(prepared.window_end), prepared.n_entries)
     if prepared.status == UNAVAILABLE:
-        reason = {"reason": "data_pass_unavailable"}
-        details = {"model_version": prepared.model_version, **reason}
-        with engine.begin() as conn:
-            if not _insert_pass(
-                conn, window, PERFORMANCE, prepared.model_version, UNAVAILABLE, 0, now, reason
-            ):
-                return False
-            conn.execute(
-                t.monitoring_metrics.insert(),
-                [
-                    _metric(window, PERFORMANCE, metric, None, UNAVAILABLE, details)
-                    for metric in ("labelled_entries", "label_coverage", "topk_hit_rate")
-                ],
-            )
-        return True
+        return _unavailable_performance_pass(engine, window, prepared, "data_pass_unavailable", now)
+    try:
+        return _measure_performance(engine, window, prepared, now)
+    except Exception as exc:
+        if _is_transient(exc):
+            raise
+        logger.exception(
+            "performance pass of window %s failed permanently; written unavailable", window.end
+        )
+        return _unavailable_performance_pass(engine, window, prepared, PROCESSING_FAILED, now)
+
+
+def _unavailable_performance_pass(engine, window: Window, prepared, reason: str, now) -> bool:
+    details = {"model_version": prepared.model_version, "reason": reason}
+    with engine.begin() as conn:
+        if not _insert_pass(
+            conn,
+            window,
+            PERFORMANCE,
+            prepared.model_version,
+            UNAVAILABLE,
+            0,
+            now,
+            {"reason": reason},
+        ):
+            return False
+        conn.execute(
+            t.monitoring_metrics.insert(),
+            [
+                _metric(window, PERFORMANCE, metric, None, UNAVAILABLE, details)
+                for metric in ("labelled_entries", "label_coverage", "topk_hit_rate")
+            ],
+        )
+    return True
+
+
+def _measure_performance(engine: Engine, window: Window, prepared, now: datetime) -> bool:
+    """The body of ``performance_pass`` for a data pass that has prepared entries."""
     r, g = t.monitoring_window_rows, t.ground_truth
     released = sa.select(g.c.posting_id, g.c.label).where(g.c.released_at <= now).subquery()
     with engine.connect() as conn:
@@ -563,11 +646,14 @@ def run_monitoring_once(
 ) -> MonitoringRun:
     """One monitoring pass over the database at ``engine`` (see the module docstring).
 
-    Failures are told apart by type, never by message: ``Unavailable`` (raised with a literal
-    code where the failure is known to be permanent) is written as an ``unavailable`` pass and
-    the cursor moves on; ``TRANSIENT_ERRORS`` stop that loop, write nothing and return, so the
-    next run retries the same window; any other exception also stops that loop and writes
-    nothing, the performance loop still runs, and the exception is raised at the end so the
+    Failures are told apart by type, never by message. Only a transient failure
+    (``_is_transient``: the database or the MLflow server unreachable, an HTTP 5xx) stops that
+    loop, writes nothing and returns, so the next run retries the same window. Every other
+    failure is permanent: the pass writes it as ``unavailable``, with the literal code of an
+    ``Unavailable`` or as ``processing_failed`` (logged with its traceback), and the cursor
+    moves on. An exception that escapes a pass anyway (raised before the window's scoring
+    version is known, or while writing the ``unavailable`` pass) stops that loop and writes
+    nothing; the performance loop still runs, and the exception is raised at the end so the
     Prefect run is marked failed.
     """
     now = datetime.now(UTC) if now is None else to_utc(now)

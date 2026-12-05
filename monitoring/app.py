@@ -31,6 +31,13 @@ entry is predicted positive, precision is undefined: an ``ok`` performance pass 
 precision with ``details.reason = "no_predicted_positive"`` (scikit-learn would otherwise report
 0 with a warning); dashboards and alerts must handle a null value under status ``ok``.
 
+Failures are told apart by type, never by message. Only a transient failure (``is_transient``:
+the database unreachable or its connection lost) leaves an item pending; the next run retries
+it. Every other failure is permanent: the item is written once as ``unavailable`` with a literal
+reason code (a specific code where the input is known to be invalid, ``processing_failed`` for
+any other error, Evidently's included), the error is logged with its traceback, and the item is
+never retried, so it blocks neither the next item nor a later run.
+
 Pinned release: Evidently 0.7.23, https://github.com/evidentlyai/evidently/releases/tag/v0.7.23.
 Tagged implementation of what this module calls:
 https://github.com/evidentlyai/evidently/blob/v0.7.23/src/evidently/presets/drift.py#L24
@@ -182,10 +189,20 @@ def drift_result(
     columns = numerical + categorical
     definition = DataDefinition(numerical_columns=numerical, categorical_columns=categorical)
     # Positional indexes: Evidently plots drift against the index, which must not be text.
-    snapshot = Report([DataDriftPreset()]).run(
-        Dataset.from_pandas(current[columns].reset_index(drop=True), data_definition=definition),
-        Dataset.from_pandas(reference[columns].reset_index(drop=True), data_definition=definition),
-    )
+    # errstate: a numerical column that is constant within a window (realistic for 300 entries)
+    # makes the correlation matrix Evidently computes for its dataset widget 0/0, which numpy
+    # reports as an "invalid value" warning. The drift share and the per-column drift tests do
+    # not use that matrix, so the invalid operation is ignored here, explicitly, and the result
+    # is the same whether warnings are printed (production) or raised (the tests).
+    with np.errstate(invalid="ignore"):
+        snapshot = Report([DataDriftPreset()]).run(
+            Dataset.from_pandas(
+                current[columns].reset_index(drop=True), data_definition=definition
+            ),
+            Dataset.from_pandas(
+                reference[columns].reset_index(drop=True), data_definition=definition
+            ),
+        )
     result: dict = {"columns": {}}
     for metric in snapshot.dict()["metrics"]:
         config = metric["config"]
@@ -270,21 +287,52 @@ def _pending(conn, pass_kind: str, metric_kind: str) -> list:
     ).all()
 
 
+# Failures that may clear on their own (the database unreachable, its connection lost or a
+# pool timeout): the item is left pending and the next run retries it. Nothing else is retried.
+TRANSIENT_ERRORS = (
+    sa.exc.OperationalError,
+    sa.exc.InterfaceError,
+    sa.exc.DisconnectionError,
+    sa.exc.TimeoutError,
+    ConnectionError,
+    TimeoutError,
+)
+
+
+def is_transient(exc: BaseException) -> bool:
+    """True when ``exc`` or an exception it was raised from is a ``TRANSIENT_ERRORS``.
+
+    The chain (``__cause__``, else ``__context__``) is followed, as a driver error may be wrapped
+    in another exception; the decision is made on types only, never on a message.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, TRANSIENT_ERRORS):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
+PROCESSING_FAILED = "processing_failed"  # any permanent error without a more specific code
+
+
 class InputUnavailable(Exception):
     """Prepared inputs that can never give a metric; ``code`` is written literally at each raise
     site and stored as ``details.reason`` with status ``unavailable`` (never derived from a
-    message). Anything else that fails (the database, Evidently) is left pending and retried."""
+    message). ``run_once`` writes any other permanent error as ``processing_failed`` and leaves
+    only transient failures (``is_transient``) pending."""
 
     def __init__(self, code: str):
         super().__init__(code)
         self.code = code
 
 
-def _is_feature_value(value, indicator: bool) -> bool:
-    """True for a finite JSON number a float can hold. A boolean is accepted only as a 0/1
-    indicator (a categorical column), never as an amount or another magnitude."""
+def _is_number(value) -> bool:
+    """True for a finite JSON number a float can hold (never a boolean)."""
     if isinstance(value, bool):
-        return indicator
+        return False
     if isinstance(value, int):
         try:
             return math.isfinite(float(value))
@@ -293,8 +341,45 @@ def _is_feature_value(value, indicator: bool) -> bool:
     return isinstance(value, float) and math.isfinite(value)
 
 
+def _is_count(value) -> bool:
+    """True for an integer of at least 1 (never a boolean)."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def _is_feature_value(value, indicator: bool) -> bool:
+    """True for a finite JSON number a float can hold. A boolean is accepted only in a 0/1
+    indicator column (see ``_indicator_columns``), never as an amount, a digit or a count."""
+    if isinstance(value, bool):
+        return indicator
+    return _is_number(value)
+
+
+def _is_zero_or_one(value) -> bool:
+    return isinstance(value, bool) or (_is_number(value) and value in (0, 1))
+
+
+def _indicator_columns(rows, categorical: list[str]) -> frozenset[str]:
+    """Categorical columns whose every reference value is 0 or 1 (JSON booleans included).
+
+    The feature code (``jerisk.features.build``) writes its indicators (accounts, users, flags)
+    as 0/1 values and every other categorical column (first digit, line counts, tax rates) with
+    other values too, so the reference itself tells the indicators apart; this module never
+    imports ``jerisk``. Malformed rows are ignored here and rejected by ``_features``.
+    """
+    return frozenset(
+        c
+        for c in categorical
+        if all(isinstance(r.features, dict) and _is_zero_or_one(r.features.get(c)) for r in rows)
+    )
+
+
 def _features(
-    rows, numerical: list[str], categorical: list[str], empty_code: str, index=None
+    rows,
+    numerical: list[str],
+    categorical: list[str],
+    empty_code: str,
+    indicators: frozenset[str],
+    index=None,
 ) -> pd.DataFrame:
     """Feature rows as a numeric frame of ``numerical + categorical``, validated value by value
     before pandas sees them, so that no stored value can be coerced (a boolean amount), overflow
@@ -309,7 +394,6 @@ def _features(
     expected = set(columns)
     if any(expected - set(row.features) for row in rows):
         raise InputUnavailable("features_missing")
-    indicators = set(categorical)
     if not all(
         _is_feature_value(row.features[c], c in indicators) for row in rows for c in columns
     ):
@@ -339,13 +423,52 @@ def _write_nulls(engine, prepared, kind: str, metrics: tuple[str, ...], details,
 
 
 def _reason(row) -> dict:
-    """The pass's literal ``reason`` code, when it has one (``unavailable`` passes)."""
-    reason = (row.details or {}).get("reason")
-    return {} if reason is None else {"reason": reason}
+    """The row's literal ``reason`` code, when it has one (``unavailable`` passes).
+
+    ``details`` must be a JSON object and its ``reason``, when present, a string: a stored value
+    of another shape is the permanent ``details_invalid``."""
+    if not isinstance(row.details, dict):
+        raise InputUnavailable("details_invalid")
+    reason = row.details.get("reason")
+    if reason is None:
+        return {}
+    if not isinstance(reason, str):
+        raise InputUnavailable("details_invalid")
+    return {"reason": reason}
+
+
+# Statuses the flows container writes; any other stored status is the permanent status_invalid.
+DATA_STATUSES = ("ok", "insufficient_data", UNAVAILABLE)
+PERFORMANCE_STATUSES = ("ok", "insufficient_data", "single_class", UNAVAILABLE)
+CALIBRATION_STATUSES = ("ok", UNAVAILABLE)
+
+
+def _status(row, allowed: tuple[str, ...]) -> str:
+    if row.status not in allowed:
+        raise InputUnavailable("status_invalid")
+    return row.status
+
+
+def _columns(ref) -> tuple[list[str], list[str]]:
+    """The stored column lists: two lists of strings, not both empty, no name twice (within a
+    list or across both); anything else (null, a string, a nested list) is ``columns_invalid``.
+    """
+    numerical, categorical = ref.numerical_columns, ref.categorical_columns
+    if not isinstance(numerical, list) or not isinstance(categorical, list):
+        raise InputUnavailable("columns_invalid")
+    columns = numerical + categorical
+    if (
+        not columns
+        or not all(isinstance(c, str) for c in columns)
+        or len(set(columns)) != len(columns)
+    ):
+        raise InputUnavailable("columns_invalid")
+    return numerical, categorical
 
 
 def _reference(engine, version: str, references: dict):
-    """``(numerical, categorical, reference features)`` of a version, cached per run."""
+    """``(numerical, categorical, indicators, reference features)`` of a version, cached per
+    run (an ``InputUnavailable`` included)."""
     if version not in references:
         with engine.connect() as conn:
             ref = conn.execute(
@@ -361,9 +484,10 @@ def _reference(engine, version: str, references: dict):
         try:
             if ref is None:
                 raise InputUnavailable("reference_missing")
-            numerical, categorical = list(ref.numerical_columns), list(ref.categorical_columns)
-            frame = _features(rows, numerical, categorical, "reference_missing")
-            references[version] = (numerical, categorical, frame)
+            numerical, categorical = _columns(ref)
+            indicators = _indicator_columns(rows, categorical)
+            frame = _features(rows, numerical, categorical, "reference_missing", indicators)
+            references[version] = (numerical, categorical, indicators, frame)
         except InputUnavailable as exc:
             references[version] = exc
     cached = references[version]
@@ -376,29 +500,36 @@ DRIFT_METRICS = ("drift_share", "drifted_columns")
 CLASSIFICATION_METRICS = ("precision", "recall")
 
 
+def _drift_details(prepared) -> dict:
+    return {"model_version": prepared.model_version, "evidently_version": EVIDENTLY_VERSION}
+
+
+def drift_unavailable(engine, prepared, code: str) -> None:
+    """Write the ``drift`` rows of a data pass as ``unavailable`` with the literal ``code``."""
+    details = {**_drift_details(prepared), "reason": code}
+    _write_nulls(engine, prepared, DRIFT, DRIFT_METRICS, details, UNAVAILABLE)
+
+
 def drift_pass(engine, prepared, references: dict) -> None:
     """Write the ``drift`` rows of one data pass."""
-    details = {
-        "model_version": prepared.model_version,
-        "evidently_version": EVIDENTLY_VERSION,
-        **_reason(prepared),
-    }
-    if prepared.status != "ok":
-        _write_nulls(engine, prepared, DRIFT, DRIFT_METRICS, details)
-        return
     try:
-        numerical, categorical, reference = _reference(engine, prepared.model_version, references)
+        details = {**_drift_details(prepared), **_reason(prepared)}
+        if _status(prepared, DATA_STATUSES) != "ok":
+            _write_nulls(engine, prepared, DRIFT, DRIFT_METRICS, details)
+            return
+        numerical, categorical, indicators, reference = _reference(
+            engine, prepared.model_version, references
+        )
         with engine.connect() as conn:
             rows = conn.execute(
                 sa.select(monitoring_window_rows.c.features).where(
                     monitoring_window_rows.c.window_end == prepared.window_end
                 )
             ).all()
-        current = _features(rows, numerical, categorical, "window_empty")
+        current = _features(rows, numerical, categorical, "window_empty", indicators)
     except InputUnavailable as exc:
         logger.warning("window %s: drift unavailable (%s)", prepared.window_end, exc.code)
-        unavailable = {**details, "reason": exc.code}
-        _write_nulls(engine, prepared, DRIFT, DRIFT_METRICS, unavailable, UNAVAILABLE)
+        drift_unavailable(engine, prepared, exc.code)
         return
     result = drift_result(current, reference, numerical, categorical)
     full = {**details, "n_current": len(current), "n_reference": len(reference)}
@@ -428,32 +559,41 @@ def _labelled(rows) -> pd.DataFrame:
     return frame
 
 
-def classification_pass(engine, prepared) -> None:
-    """Write the ``classification`` rows of one performance pass."""
-    details = {
+def _classification_details(prepared) -> dict:
+    return {
         "model_version": prepared.model_version,
         "evidently_version": EVIDENTLY_VERSION,
         "prediction_threshold": PREDICTION_THRESHOLD,
-        **_reason(prepared),
     }
-    if prepared.status != "ok":
-        _write_nulls(engine, prepared, CLASSIFICATION, CLASSIFICATION_METRICS, details)
-        return
+
+
+def classification_unavailable(engine, prepared, code: str) -> None:
+    """Write the ``classification`` rows of a performance pass as ``unavailable`` with the
+    literal ``code``."""
+    details = {**_classification_details(prepared), "reason": code}
+    _write_nulls(engine, prepared, CLASSIFICATION, CLASSIFICATION_METRICS, details, UNAVAILABLE)
+
+
+def classification_pass(engine, prepared) -> None:
+    """Write the ``classification`` rows of one performance pass."""
     r, lab = monitoring_window_rows, monitoring_window_labels
-    with engine.connect() as conn:
-        rows = conn.execute(
-            sa.select(r.c.score, lab.c.label)
-            .join(lab, (lab.c.window_end == r.c.window_end) & (lab.c.posting_id == r.c.posting_id))
-            .where(r.c.window_end == prepared.window_end)
-        ).all()
     try:
+        details = {**_classification_details(prepared), **_reason(prepared)}
+        if _status(prepared, PERFORMANCE_STATUSES) != "ok":
+            _write_nulls(engine, prepared, CLASSIFICATION, CLASSIFICATION_METRICS, details)
+            return
+        with engine.connect() as conn:
+            rows = conn.execute(
+                sa.select(r.c.score, lab.c.label)
+                .join(
+                    lab, (lab.c.window_end == r.c.window_end) & (lab.c.posting_id == r.c.posting_id)
+                )
+                .where(r.c.window_end == prepared.window_end)
+            ).all()
         labelled = _labelled(rows)
     except InputUnavailable as exc:
         logger.warning("window %s: classification unavailable (%s)", prepared.window_end, exc.code)
-        unavailable = {**details, "reason": exc.code}
-        _write_nulls(
-            engine, prepared, CLASSIFICATION, CLASSIFICATION_METRICS, unavailable, UNAVAILABLE
-        )
+        classification_unavailable(engine, prepared, exc.code)
         return
     result = classification_result(labelled)
     full = {**details, "n": result["n"], "predicted_positive": result["predicted_positive"]}
@@ -474,10 +614,20 @@ def calibrated_threshold(shares: list[float], q: float) -> float:
     return float(np.quantile(np.asarray(shares, dtype=float), q))
 
 
+def _check_calibration_parameters(calibration) -> None:
+    """``q`` a finite number in [0, 1]; ``n_windows`` and ``window_size`` integers >= 1."""
+    q = calibration.q
+    if not (_is_number(q) and 0 <= q <= 1):
+        raise InputUnavailable("calibration_invalid")
+    if not (_is_count(calibration.n_windows) and _is_count(calibration.window_size)):
+        raise InputUnavailable("calibration_invalid")
+
+
 def _calibration_inputs(engine, calibration, references: dict):
     """Reference, population features and windows of a calibration, validated."""
+    _check_calibration_parameters(calibration)
     version = calibration.model_version
-    numerical, categorical, reference = _reference(engine, version, references)
+    numerical, categorical, indicators, reference = _reference(engine, version, references)
     with engine.connect() as conn:
         population = conn.execute(
             sa.select(monitoring_calibration_rows).where(
@@ -494,8 +644,14 @@ def _calibration_inputs(engine, calibration, references: dict):
         numerical,
         categorical,
         "calibration_missing",
+        indicators,
         index=[r.posting_id for r in population],
     )
+    if any(
+        not isinstance(w.posting_ids, list) or not all(isinstance(p, str) for p in w.posting_ids)
+        for w in windows
+    ):
+        raise InputUnavailable("calibration_invalid")
     if len(windows) != calibration.n_windows or any(
         len(w.posting_ids) != calibration.window_size for w in windows
     ):
@@ -503,47 +659,64 @@ def _calibration_inputs(engine, calibration, references: dict):
     known = set(features.index)
     if any(not set(w.posting_ids) <= known for w in windows):
         raise InputUnavailable("calibration_ids_missing")
+    # The flows container draws a window with replacement only when the population is smaller
+    # than a window (jerisk.features.digits.calibration_windows), as a production window never
+    # holds an entry twice. Otherwise a repeated id is a corrupted window, not a normal one.
+    if len(known) >= calibration.window_size and any(
+        len(set(w.posting_ids)) != len(w.posting_ids) for w in windows
+    ):
+        raise InputUnavailable("calibration_invalid")
     return numerical, categorical, reference, features, windows
 
 
-def threshold_pass(engine, calibration, references: dict) -> None:
-    """Write the drift-share threshold of one version, once, from its calibration windows."""
+def _write_threshold(engine, calibration, value, status: str, details: dict) -> None:
     row = {
         "model_version": calibration.model_version,
         "metric": "drift_share",
+        "value": value,
+        "status": status,
         "q": calibration.q,
         "n_windows": calibration.n_windows,
         "window_size": calibration.window_size,
         "seed": calibration.seed,
+        "details": details,
         "created_at": datetime.now(UTC),
     }
-    details = {"evidently_version": EVIDENTLY_VERSION, **_reason(calibration)}
-    inputs = None
-    if calibration.status == "ok":
-        try:
-            inputs = _calibration_inputs(engine, calibration, references)
-        except InputUnavailable as exc:
-            logger.warning("version %s: threshold unavailable (%s)", row["model_version"], exc.code)
-            details |= {"reason": exc.code}
-    if inputs is None:
-        row |= {"value": None, "status": UNAVAILABLE, "details": details}
-    else:
-        numerical, categorical, reference, features, windows = inputs
-        started = time.monotonic()
-        shares = [
-            drift_result(features.loc[list(w.posting_ids)], reference, numerical, categorical)[
-                "share"
-            ]
-            for w in windows
-        ]
-        details |= {"shares": shares, "seconds": round(time.monotonic() - started, 1)}
-        row |= {
-            "value": calibrated_threshold(shares, calibration.q),
-            "status": "ok",
-            "details": details,
-        }
     with engine.begin() as conn:
         conn.execute(_insert_ignoring_conflicts(conn, monitoring_thresholds), row)
+
+
+def threshold_unavailable(engine, calibration, code: str) -> None:
+    """Write a version's threshold as ``unavailable`` with the literal ``code``."""
+    details = {"evidently_version": EVIDENTLY_VERSION, "reason": code}
+    _write_threshold(engine, calibration, None, UNAVAILABLE, details)
+
+
+def threshold_pass(engine, calibration, references: dict) -> None:
+    """Write the drift-share threshold of one version, once, from its calibration windows."""
+    try:
+        details = {"evidently_version": EVIDENTLY_VERSION, **_reason(calibration)}
+        if _status(calibration, CALIBRATION_STATUSES) != "ok":
+            _write_threshold(engine, calibration, None, UNAVAILABLE, details)
+            return
+        numerical, categorical, reference, features, windows = _calibration_inputs(
+            engine, calibration, references
+        )
+    except InputUnavailable as exc:
+        logger.warning(
+            "version %s: threshold unavailable (%s)", calibration.model_version, exc.code
+        )
+        threshold_unavailable(engine, calibration, exc.code)
+        return
+    started = time.monotonic()
+    shares = [
+        drift_result(features.loc[list(w.posting_ids)], reference, numerical, categorical)["share"]
+        for w in windows
+    ]
+    details |= {"shares": shares, "seconds": round(time.monotonic() - started, 1)}
+    _write_threshold(
+        engine, calibration, calibrated_threshold(shares, calibration.q), "ok", details
+    )
 
 
 def _pending_thresholds(conn) -> list:
@@ -554,13 +727,41 @@ def _pending_thresholds(conn) -> list:
     return conn.execute(sa.select(c).where(~sa.exists(written)).order_by(c.c.model_version)).all()
 
 
+def _process(item, step, unavailable) -> bool:
+    """Run ``step(item)``; True when the item is written (``unavailable`` included).
+
+    A transient failure leaves the item pending for the next run. Any other failure is
+    permanent: it is logged with its traceback and the item is written once through
+    ``unavailable(item, "processing_failed")``, so it is never retried.
+    """
+    key = tuple(item)[:2]
+    try:
+        step(item)
+        return True
+    except Exception as exc:
+        if is_transient(exc):
+            logger.warning("Evidently step for %s failed transiently; retrying next run", key)
+            return False
+        logger.exception("Evidently step for %s failed permanently; written unavailable", key)
+    try:
+        unavailable(item, PROCESSING_FAILED)
+        return True
+    except Exception as exc:
+        # Writing the unavailable rows failed too: the item stays pending and is retried.
+        if is_transient(exc):
+            logger.warning("could not write %s as unavailable; retrying next run", key)
+        else:
+            logger.exception("could not write %s as unavailable; retrying next run", key)
+        return False
+
+
 def run_once(engine) -> tuple[int, int, int]:
     """Process every pending pass, then every pending calibration.
 
     Returns ``(drift passes, classification passes, thresholds)`` written, ``unavailable`` rows
-    included. Permanent input failures are written as ``unavailable`` by the passes themselves
-    (``InputUnavailable``); any other failure (database unreachable, an Evidently error) is
-    logged and left pending, and the next run retries it.
+    included. Only a transient failure (``is_transient``) leaves an item pending for the next
+    run; every permanent one is written as ``unavailable`` once (see ``_process``) and the loop
+    moves on to the next item.
     """
     references: dict = {}
     done = [0, 0, 0]
@@ -569,17 +770,26 @@ def run_once(engine) -> tuple[int, int, int]:
         classification_pending = _pending(conn, PERFORMANCE_PASS, CLASSIFICATION)
         threshold_pending = _pending_thresholds(conn)
     steps = (
-        (drift_pending, lambda p: drift_pass(engine, p, references)),
-        (classification_pending, lambda p: classification_pass(engine, p)),
-        (threshold_pending, lambda c: threshold_pass(engine, c, references)),
+        (
+            drift_pending,
+            lambda p: drift_pass(engine, p, references),
+            lambda p, code: drift_unavailable(engine, p, code),
+        ),
+        (
+            classification_pending,
+            lambda p: classification_pass(engine, p),
+            lambda p, code: classification_unavailable(engine, p, code),
+        ),
+        (
+            threshold_pending,
+            lambda c: threshold_pass(engine, c, references),
+            lambda c, code: threshold_unavailable(engine, c, code),
+        ),
     )
-    for i, (pending, step) in enumerate(steps):
+    for i, (pending, step, unavailable) in enumerate(steps):
         for item in pending:
-            try:
-                step(item)
+            if _process(item, step, unavailable):
                 done[i] += 1
-            except Exception:
-                logger.exception("Evidently step failed for %s; retrying next run", tuple(item)[:2])
     return done[0], done[1], done[2]
 
 

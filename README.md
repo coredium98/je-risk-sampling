@@ -196,9 +196,15 @@ that model. It also runs the first-digit test and, once the audit labels are rel
 (`LABEL_DELAY_SEC` + 60 s after the window closes), the top-K hit rate at the 1% budget. All
 of it is written to Postgres. A window with fewer than 300 entries is `insufficient_data`
 without any model being loaded. A metric that cannot be computed (for example the digit test)
-is `unavailable` on its own, with a reason code. A whole window that cannot be measured for good (model version missing, code digest mismatch, …) is
-written as `unavailable` with a reason code, and monitoring moves on. Training runs one at a
-time and never holds monitoring up.
+is `unavailable` on its own, with a reason code. Only a transient failure (Postgres or the
+MLflow server unreachable, a lost connection, an HTTP 5xx answer) is retried: nothing is
+written and the next run starts again from the same window. Every other failure is permanent:
+the window is written once as `unavailable` with a reason code (`model_missing`,
+`code_digest_mismatch`, `bundle_invalid`, `model_invalid`, …, or `processing_failed` for an
+unexpected error, logged with its traceback), and monitoring moves on to the next window. A
+failure before the window's scoring version is known is the one exception: it stops that run's
+windows and fails the Prefect run, and the next run tries the window again. Training runs one
+at a time and never holds monitoring up.
 
 The `monitoring` container runs Evidently 0.7.23 on pandas 2. Evidently does not support
 pandas 3 yet ([evidently#1974](https://github.com/evidentlyai/evidently/issues/1974)), so it
@@ -208,6 +214,12 @@ reads the prepared windows and writes these metrics to `monitoring_metrics`:
 - the drift share (`DataDriftPreset`, the window against the model version's 2023 reference
   features);
 - precision and recall of `score >= 0.5` against the released labels.
+
+The same rule holds here: only a database that cannot be reached leaves a window pending for
+the next run. Prepared data that can never give a metric (for example `features_invalid`,
+`columns_invalid`, `calibration_invalid`) and any other error, Evidently's included
+(`processing_failed`), are written once as `unavailable` with that reason code and never
+retried, so they hold up neither the next window nor a later run.
 
 For each model version it also calibrates the drift-share threshold on normal traffic, the
 same way the first-digit threshold is calibrated. It takes 200 windows of 300 label-0 entries

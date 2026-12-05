@@ -9,6 +9,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 import stat
 import subprocess
@@ -92,20 +93,65 @@ def _write_bundle(bundle: ReferenceBundle, directory: Path) -> None:
         (directory / name).write_text(json.dumps(payload, indent=2) + "\n")
 
 
-def parse_digit_profile(payload: dict) -> np.ndarray:
-    """The nine first-digit shares of a ``digit_profile.json`` payload, layout checked."""
+def _json_number(value, what: str) -> float:
+    """``value`` as a float when it is a finite JSON number; never a boolean, a string or null
+    (``float()`` would read ``true`` as 1.0 and ``"0.012"`` as 0.012)."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise TypeError(f"{what}: expected a JSON number, got {type(value).__name__}")
+    try:
+        number = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{what}: an integer beyond float range") from exc
+    if not math.isfinite(number):  # json.loads accepts the NaN and Infinity tokens
+        raise ValueError(f"{what}: expected a finite number, got {number}")
+    return number
+
+
+def _json_object(payload, name: str) -> dict:
     # A JSON root that is not an object (a list, null, ...) is a wrong type; load_version_bundle
-    # records TypeError and ValueError alike as the permanent bundle_invalid.
+    # records every permanent decoding error alike as bundle_invalid.
     if not isinstance(payload, dict):
-        raise TypeError(f"digit_profile.json: expected a JSON object, got {type(payload).__name__}")
+        raise TypeError(f"{name}: expected a JSON object, got {type(payload).__name__}")
+    return payload
+
+
+def parse_digit_profile(payload: dict) -> np.ndarray:
+    """The nine first-digit shares of a ``digit_profile.json`` payload: nine finite JSON numbers,
+    none negative, summing to one (as ``jerisk.features.digits`` requires of a reference)."""
+    payload = _json_object(payload, "digit_profile.json")
     if payload.get("digits") != DIGITS:
         raise ValueError(
             f"digit_profile.json: expected digits {DIGITS}, got {payload.get('digits')}"
         )
-    profile = np.asarray(payload.get("profile"), dtype=float)
-    if profile.shape != (9,):
-        raise ValueError(f"digit_profile.json: expected 9 digit shares, got shape {profile.shape}")
+    shares = payload.get("profile")
+    if not isinstance(shares, list) or len(shares) != 9:
+        raise ValueError("digit_profile.json: expected a list of 9 digit shares")
+    profile = np.asarray([_json_number(v, "digit_profile.json share") for v in shares])
+    if (profile < 0).any() or not np.isclose(profile.sum(), 1):
+        raise ValueError("digit_profile.json: expected 9 nonnegative digit shares summing to one")
     return profile
+
+
+def parse_mad_threshold(payload: dict) -> float:
+    """The first-digit MAD threshold of a ``mad_threshold.json`` payload, in [0, 1]: a mean
+    absolute difference of shares is never negative and never above 1."""
+    value = _json_number(
+        _json_object(payload, "mad_threshold.json").get("mad_threshold"), "mad_threshold"
+    )
+    if not 0 <= value <= 1:
+        raise ValueError(f"mad_threshold: expected a value in [0, 1], got {value}")
+    return value
+
+
+def parse_production_k_fraction(payload: dict) -> float:
+    """The review budget of a ``production_k_fraction.json`` payload, in (0, 1]."""
+    value = _json_number(
+        _json_object(payload, "production_k_fraction.json").get("production_k_fraction"),
+        "production_k_fraction",
+    )
+    if not 0 < value <= 1:
+        raise ValueError(f"production_k_fraction: expected a value in (0, 1], got {value}")
+    return value
 
 
 def load_reference_bundle(version: str) -> ReferenceBundle:
@@ -118,17 +164,14 @@ def load_reference_bundle(version: str) -> ReferenceBundle:
             )
         )
 
-        def read(name: str, key: str | None = None):
-            payload = json.loads((root / name).read_text())
-            return payload if key is None else payload[key]
+        def read(name: str):
+            return json.loads((root / name).read_text())
 
         return ReferenceBundle(
             reference_features=pd.read_parquet(root / "reference_features.parquet"),
             digit_profile=parse_digit_profile(read("digit_profile.json")),
-            mad_threshold=float(read("mad_threshold.json", "mad_threshold")),
-            production_k_fraction=float(
-                read("production_k_fraction.json", "production_k_fraction")
-            ),
+            mad_threshold=parse_mad_threshold(read("mad_threshold.json")),
+            production_k_fraction=parse_production_k_fraction(read("production_k_fraction.json")),
         )
 
 
