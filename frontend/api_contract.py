@@ -42,6 +42,12 @@ def message_for(code: object) -> str:
     return ERROR_MESSAGES["field_invalid"]
 
 
+# Frontend-only: the API answered field_invalid for a header field the user left empty. The
+# frontend sets this code itself from the empty input, never from the API's message text.
+FIELD_REQUIRED_CODE = "field_required"
+FIELD_REQUIRED_MESSAGE = "This field is required"
+
+
 POSTING_ID_UNKNOWN_CODE = "posting_id_unknown"
 POSTING_ID_UNKNOWN_MESSAGE = "No scored entry has this posting ID."
 
