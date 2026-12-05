@@ -763,3 +763,13 @@ def test_valid_bundle_values_are_accepted():
     assert parse_mad_threshold({"mad_threshold": 0}) == 0.0
     assert parse_production_k_fraction({"production_k_fraction": 0.01}) == 0.01
     assert parse_production_k_fraction({"production_k_fraction": 1}) == 1.0
+
+
+def test_replacing_alias_preserves_unfinished_predecessor_promotion(register_fake):
+    _, previous, promoted, _ = register_fake()
+    assert promoted
+    registry = client()
+    registry.delete_model_version_tag(REGISTERED_MODEL, previous, "promoted")
+    _, successor, promoted, _ = register_fake()
+    assert promoted and successor != previous
+    assert registry.get_model_version(REGISTERED_MODEL, previous).tags["promoted"] == "true"

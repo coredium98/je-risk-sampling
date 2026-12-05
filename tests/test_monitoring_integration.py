@@ -15,7 +15,7 @@ import pytest
 import sqlalchemy as sa
 from conftest import FIXTURE
 from test_api_integration import DATABASE_URL
-from test_monitoring_metrics import fill_window
+from test_monitoring_metrics import fill_window, no_submission
 
 from jerisk.data.download import load_ledger
 from jerisk.data.split import holdout_split, split_by_year
@@ -63,6 +63,7 @@ def test_windows_prepared_on_postgres_get_their_evidently_rows(engine):
         load_bundle=lambda v: bundle,
         load_holdout=lambda v: holdout,
         label_delay_sec=180,
+        submit_training=no_submission,
     )
     ends = [t0 + timedelta(minutes=5), t0 + timedelta(minutes=10)]
     # Traffic left by an interrupted earlier run on the same stack may add windows before t0.

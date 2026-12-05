@@ -139,14 +139,32 @@ CREATE TABLE monitoring_window_labels (
 CREATE TABLE retraining_events (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     window_end timestamptz NOT NULL UNIQUE,
-    state text NOT NULL CHECK (state IN ('claimed', 'trained', 'failed')),
+    state text NOT NULL
+        CHECK (state IN ('claimed', 'submitted', 'training', 'trained', 'failed')),
     claimed_at timestamptz NOT NULL DEFAULT now(),
     finished_at timestamptz,
     reasons jsonb NOT NULL DEFAULT '[]',
     run_id text,
     new_version text,
-    promoted boolean
+    promoted boolean,
+    attempt smallint NOT NULL DEFAULT 1,
+    flow_run_id text,
+    submitted_at timestamptz,
+    started_at timestamptz,
+    attempt_started_at timestamptz,
+    registering_at timestamptz,
+    state_read_error text
 );
+
+CREATE TABLE retraining_decision_errors (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    occurred_at timestamptz NOT NULL,
+    window_end timestamptz,
+    code text NOT NULL,
+    details jsonb NOT NULL DEFAULT '{}'
+);
+CREATE UNIQUE INDEX retraining_decision_errors_window_code
+    ON retraining_decision_errors (window_end, code);
 
 CREATE TABLE working_papers (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

@@ -449,8 +449,13 @@ def register_and_promote(
     bundle: ReferenceBundle,
     holdout_lines: pd.DataFrame,
     random_rate: float,
+    version_tags: dict[str, str] | None = None,
 ) -> tuple[str, bool, str]:
     """Log ``model`` and ``bundle`` on run ``run_id``, register it, and apply the gate.
+
+    ``version_tags`` are set on the model version when it is created (``register_model``), so
+    a version is never visible without them (Task 9b: the retraining event it belongs to). They
+    play no part in the gate.
 
     Provenance: registration is refused (``ValueError``, nothing logged or registered) unless the
     run carries a nonempty ``holdout_hash`` tag equal to the identity of ``holdout_lines``, a
@@ -533,7 +538,9 @@ def register_and_promote(
                 mlflow.log_artifacts(tmp, artifact_path=BUNDLE_DIR)
             mlflow.log_metric("packaged_holdout_topk_hit_rate", candidate_metric)
 
-        version = str(mlflow.register_model(info.model_uri, REGISTERED_MODEL).version)
+        version = str(
+            mlflow.register_model(info.model_uri, REGISTERED_MODEL, tags=version_tags).version
+        )
         if decision.promoted:
             now = _production_version(client)
             if now != current:
@@ -543,7 +550,15 @@ def register_and_promote(
                     f"production alias moved from version {current} to {now} during registration",
                 )
             else:
+                if current is not None:
+                    previous = client.get_model_version(REGISTERED_MODEL, current)
+                    if "promoted" not in previous.tags:
+                        # Preserve evidence if its worker died after moving the alias.
+                        client.set_model_version_tag(REGISTERED_MODEL, current, "promoted", "true")
                 client.set_registered_model_alias(REGISTERED_MODEL, PRODUCTION_ALIAS, version)
+        client.set_model_version_tag(
+            REGISTERED_MODEL, version, "promoted", str(decision.promoted).lower()
+        )
     tags = {
         "promoted": str(decision.promoted).lower(),
         "promotion_code": decision.code,
@@ -551,5 +566,6 @@ def register_and_promote(
     }
     for key, value in tags.items():
         client.set_tag(run_id, key, value)
-        client.set_model_version_tag(REGISTERED_MODEL, version, key, value)
+        if key != "promoted":
+            client.set_model_version_tag(REGISTERED_MODEL, version, key, value)
     return version, decision.promoted, decision.reason

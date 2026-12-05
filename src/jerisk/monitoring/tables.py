@@ -19,6 +19,17 @@ Prepared data, read by the ``monitoring`` container (Evidently, pandas 2, no ``j
   for an ``insufficient_data`` window), written with the data pass;
   ``monitoring_window_labels``: the labels released by the performance pass.
 
+Written by the retraining rule (``jerisk.monitoring.rules``):
+
+- ``retraining_events``: one row per claimed window (``UNIQUE(window_end)``), ``state``
+  ``claimed`` -> ``submitted`` -> ``training`` -> ``trained`` or ``failed``, with literal
+  reason codes in ``reasons``, the submission ``attempt`` and its Prefect ``flow_run_id``, and
+  ``attempt_started_at`` (when the current attempt began: the claim or its resubmission), and
+  ``registering_at`` (when the worker passed its final check before registration);
+- ``retraining_decision_errors``: one row per window and literal code
+  (``UNIQUE(window_end, code)``) for a decision that failed permanently; a window with such a
+  row is skipped by later decisions.
+
 Features are stored as one JSON object per entry: the feature columns depend on the model
 version (its account and user vocabularies), so a fixed relational layout cannot hold them, and
 one row per entry keeps the labels a plain join on ``(window_end, posting_id)``.
@@ -174,6 +185,52 @@ monitoring_window_labels = sa.Table(
     sa.Column("window_end", _TS, primary_key=True),
     sa.Column("posting_id", sa.Text, primary_key=True),
     sa.Column("label", sa.Integer, nullable=False),
+)
+
+retraining_events = sa.Table(
+    "retraining_events",
+    metadata,
+    sa.Column(
+        "id",
+        sa.BigInteger().with_variant(sa.Integer(), "sqlite"),  # SQLite autoincrements INTEGER
+        sa.Identity(always=True),
+        primary_key=True,
+    ),
+    sa.Column("window_end", _TS, nullable=False, unique=True),
+    sa.Column("state", sa.Text, nullable=False),
+    sa.Column("claimed_at", _TS, nullable=False),
+    sa.Column("finished_at", _TS),
+    sa.Column("reasons", _JSON, nullable=False),
+    sa.Column("run_id", sa.Text),
+    sa.Column("new_version", sa.Text),
+    sa.Column("promoted", sa.Boolean),
+    sa.Column("attempt", sa.SmallInteger, nullable=False, server_default="1"),
+    sa.Column("flow_run_id", sa.Text),
+    sa.Column("submitted_at", _TS),
+    sa.Column("started_at", _TS),
+    sa.Column("attempt_started_at", _TS),
+    sa.Column("registering_at", _TS),
+    sa.Column("state_read_error", sa.Text),
+    sa.CheckConstraint(
+        "state IN ('claimed', 'submitted', 'training', 'trained', 'failed')",
+        name="retraining_state",
+    ),
+)
+
+retraining_decision_errors = sa.Table(
+    "retraining_decision_errors",
+    metadata,
+    sa.Column(
+        "id",
+        sa.BigInteger().with_variant(sa.Integer(), "sqlite"),
+        sa.Identity(always=True),
+        primary_key=True,
+    ),
+    sa.Column("occurred_at", _TS, nullable=False),
+    sa.Column("window_end", _TS),
+    sa.Column("code", sa.Text, nullable=False),
+    sa.Column("details", _JSON, nullable=False),
+    sa.Index("retraining_decision_errors_window_code", "window_end", "code", unique=True),
 )
 
 

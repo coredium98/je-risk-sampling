@@ -61,6 +61,7 @@ flowchart LR
     pg -->|predictions + released labels| mon
     reg -->|reference bundle| mon
     mon -->|metrics| pg
+    mon -->|drift alert: claim window, start training on released labels| train
     prom --> graf
     pg --> graf
     graf -->|webhook| sink
@@ -332,6 +333,153 @@ While a version's threshold is pending, windows still get their drift share, jud
 
 Follow it with `docker compose logs -f monitoring`.
 
+#### Retraining
+
+At the end of each monitoring run, the `flows` container applies the retraining rule
+(`jerisk.monitoring.rules`). It fires exactly when the "Possible manipulation — investigate"
+population alert would at the moment of the claim, judged by the database clock once the claim
+lock is held. The latest window with an `ok` data pass and an `ok` drift share must be at most
+15 minutes old at that moment, have at least 600 entries and a known model version, and follow a
+data pass of the same version 5 minutes earlier. Its drift share must be strictly above that
+version's `drift_share` threshold (status `ok`, `alerts = true`). A measurement that expires,
+or a newer normal measurement that lands, while the run waits for the lock prevents the claim.
+The first-digit test never triggers retraining: a digit `fail` on the triggering window is only
+recorded, as the reason `digit_fail`.
+
+Claim: in one transaction under a Postgres advisory lock, the monitoring run reads the database
+clock (`clock_timestamp()`, after the lock wait), decides, and writes a `claimed` row in
+`retraining_events` (one per window, `UNIQUE(window_end)`).
+
+States: `claimed` → `submitted` → `training` → `trained` | `failed`.
+
+- `claimed`: decided, not yet accepted by Prefect.
+- `submitted`: Prefect returned the flow run (`flow_run_id`, `submitted_at`) of this `attempt`.
+- `training`: a worker owns the event (`started_at`, its own `flow_run_id`, then the MLflow
+  `run_id`, and `registering_at` once it passes its last check before registration).
+- `trained`: the version is registered (`new_version`, `promoted`).
+- `failed`: a literal code is appended to `reasons`.
+
+Submission: the monitoring run starts the `training` deployment without waiting
+(`run_deployment(..., timeout=0)`), so training never holds the monitoring slot. Its parameters
+are the event id, `claimed_at` and `attempt`, and its idempotency key is
+`retraining-event-{id}-{claimed_at}-{attempt}`, so Prefect returns the existing run when the
+same attempt is submitted again. Timeouts, temporary connection failures, 5xx, 408 and 429 leave the event `claimed`.
+Permanent errors, including invalid client configuration and untrusted certificates, record
+`submit_failed` once.
+
+Reconciliation: every monitoring run first settles the events in progress, then decides, then
+submits.
+
+- Every `claimed` event whose current attempt has not expired is submitted with its current
+  key. That covers a new claim, a claim whose reply was lost, a submission that failed or whose
+  reply was lost, and a resubmitted attempt.
+- A `submitted` or `training` event whose flow run has ended, or whose current attempt has
+  expired, is looked up in MLflow by its tags (`retraining_event_id`,
+  `retraining_claimed_at`). If a version is found, the event becomes `trained` from it, even
+  when the worker's own final write was lost. If the promotion tag is missing, reconciliation
+  defers while the writer holds the promotion lock, then rereads the version under that lock
+  before consulting the alias. When no version is found:
+  - an expired attempt gives `claim_expired`;
+  - a run that ended before the worker passed its last check before registration
+    (`registering_at` empty: `submitted`, or `training` stopped before registering) is
+    resubmitted with the next attempt: nothing was registered;
+  - a run that ended while `training` past that last check gives `training_lost`.
+- A `failed` event whose last reason is `claim_expired`, `training_lost` or
+  `reconciliation_failed`, and that recorded an MLflow run, is looked up again for 24 hours
+  after failure (`finished_at`). Its worker had passed its first ownership check and may have
+  registered after the failure was recorded: for example a worker that Prefect marked CRASHED
+  (a lost heartbeat) while it was still registering. If a version is found, the event becomes
+  `trained` from it. This is the only way out of `failed`. If that lookup itself fails with a
+  permanent error, the event gets `registry_lookup_failed`, which is not in that list, so it
+  is not looked up again.
+
+A `submitted` event is left behind when the worker gave it back after a transient failure, or
+when the run ended before it started. A `training` event that never reached registration is
+left behind when the worker could not write its outcome, for example during a database outage
+longer than its retries. For permanent worker failures, Prefect also stores a named Failed
+state (`training_failed` or `no_released_labels`). Reconciliation restores that disposition
+if the PostgreSQL failure write was lost. A lost release after a transient error permits
+another attempt with the same cutoff.
+
+Each event is reconciled on its own. A transient error leaves the event for the next run.
+A permanent Prefect state-read error records `prefect_state_unreadable` once for the
+attempt and fails that monitoring run. The worker retains ownership. Later passes skip
+the Prefect read until expiry, when registry reconciliation resumes. Any other permanent error marks that
+event `failed` with `reconciliation_failed` (the error type is logged, never used as a code), the other events
+are still settled, and the run ends Failed once. The next run no longer selects that event, so
+the same error does not fail every run.
+
+Each event has at most three distinct attempts (`MAX_ATTEMPTS`), all with the original
+training cutoff, `claimed_at`. Retrying a submission uses the same attempt key. When a third
+retryable attempt ends without registering a version, the event records `retries_exhausted`.
+
+Expiry: each attempt has 60 minutes in total (`CLAIM_EXPIRY`), counted from when the attempt
+was created (`attempt_started_at`): the claim for attempt 1, the resubmission for attempts 2
+and 3. Submitting the attempt does not restart the clock: `submitted_at` is recorded but is not
+used for expiry. Ownership, the checks before registration, reconciliation and the cooldown all
+use this per-attempt expiry. The training cutoff stays `claimed_at`.
+
+Ownership: before reading any data, the worker takes the event in one conditional update. The
+event must be `claimed` or `submitted`, with the worker's `claimed_at` and `attempt`, and its
+current attempt must not have expired by the database clock. Otherwise the worker trains nothing
+and fails with one of these codes:
+
+- `claim_expired`: the attempt expired; the event is marked failed if it was still waiting;
+- `retraining_event_already_started`: another run owns or trained it, which covers a rerun
+  after a lost final write;
+- `retraining_event_superseded`: another `claimed_at` (a database reset) or attempt;
+- `retraining_event_invalid`: anything else.
+
+The worker checks ownership again once the experiments have selected a run and again just
+before registration. If the check fails, nothing is registered. Before that last check, a
+transient training error gives the event back to `submitted`, so it is resubmitted, and any
+other error marks it `failed` with `training_failed`. After the last check, a version may
+already be registered, so an error leaves the event `training` and reconciliation settles it
+from the registry: `trained` when the tagged version exists, `training_lost` otherwise.
+
+Cooldown: no window is claimed while a `trained` or `failed` event finished less than 15
+minutes ago, or a `claimed`, `submitted` or `training` event's current attempt is less than 60
+minutes old (`CLAIM_EXPIRY`). These ages are measured at the claim's own time, read from the
+database clock under the lock. A failure waits the same 15 minutes as a success, so a failure
+that would repeat is not retried on every window. Failures include `submit_failed`,
+`training_failed`, `no_released_labels`, `claim_expired`, `training_lost`,
+`retries_exhausted`, `reconciliation_failed` and `registry_lookup_failed`. An expired event
+never blocks, so a training run that died without reporting does not stop retraining for good.
+A claimed window keeps its event and is never claimed again. One event can block claims for at
+most about 3 hours 15 minutes: 3 attempts of at most 60 minutes each from their creation, then
+the 15-minute cooldown after the event ends. The end of the last attempt is recorded by the next
+monitoring run (every 2 minutes), so the figure can grow by up to one such interval.
+
+Training should finish within 60 minutes of its attempt's creation, waiting for submission
+included. A run whose attempt
+expires before its last ownership check registers nothing. A run that passed that check
+registers its version even if the expiry is recorded meanwhile: the event is first `failed`
+with `claim_expired`, then becomes `trained` when the next monitoring run finds the tagged
+version.
+
+Decision errors: a permanent error while judging a window is recorded once in
+`retraining_decision_errors` as `(window_end, 'decision_failed')`, with a unique index on
+`(window_end, code)`, and the run ends Failed. While that window is still the latest measured
+one, later runs do not trigger and log the reason `window_decision_failed` (nothing more is
+written): like the alert,
+the rule never falls back to an older window, so only a newer measured window can trigger. A
+permanent error before any window is identified is
+recorded with `window_end` null, at most once per hour, and every such run ends Failed. A
+transient error records nothing and is decided again next run.
+
+Released labels only: the training run reads the stored entries whose ground truth was released
+by the event's `claimed_at`, one row per stored line with the entry's label and marking
+(injected entries included). A transient read error is retried 3 times. If the error persists,
+the event goes back to `submitted` and the next attempt reads with the same cutoff. The lines
+join the training part of the R and RT tier sets, as in `training_flow`; the frozen 2023 holdout
+does not change. The event then becomes `trained` or `failed` with `training_failed`. When no
+label was released by the claim, nothing is trained and the event is `failed` with
+`no_released_labels`.
+
+Retrained is not promoted: every retraining registers a new version of `je-risk`, and the
+promotion gate moves the `production` alias only when the candidate's holdout top-K hit rate is
+at least production's. Until then the API keeps serving the current production version.
+
 The monitoring tables are created by `db/init.sql`, and Postgres runs that script only when
 its volume is created. On a stack started before monitoring was added, or with an earlier
 version of this monitoring schema (its tables exist but `monitoring_references` has no
@@ -358,12 +506,54 @@ ALTER TABLE monitoring_thresholds ALTER COLUMN alerts DROP DEFAULT;
 
 A volume with the earlier schema (no `indicator_columns`) still needs `docker compose down -v`.
 
+A volume created from `main` before the retraining reconciliation (PR #31) has
+`retraining_events` with only the states `claimed`, `trained` and `failed`, none of the new
+columns, and no `retraining_decision_errors` table. On such a volume the retraining step fails on
+every monitoring run: its first query, the reconciliation's read of the events in progress,
+fails with `column retraining_events.attempt does not exist` (SQLSTATE 42703, undefined column,
+a permanent error). The data and performance passes still run first, and only the run ends
+Failed (checked on 2026-12-05 with one `retraining_step` against a throwaway Postgres 16 built
+from `main`'s `db/init.sql`). Bring the volume up to date once before starting the new images,
+in `docker compose exec postgres psql -U jerisk -d jerisk` (checked on 2026-12-05: the result
+matches a fresh `db/init.sql` on Postgres 16, and the same `retraining_step` then completes):
+
+```sql
+BEGIN;
+ALTER TABLE retraining_events DROP CONSTRAINT retraining_events_state_check;
+ALTER TABLE retraining_events ADD CONSTRAINT retraining_events_state_check
+    CHECK (state IN ('claimed', 'submitted', 'training', 'trained', 'failed'));
+ALTER TABLE retraining_events
+    ADD COLUMN attempt smallint NOT NULL DEFAULT 1,
+    ADD COLUMN flow_run_id text,
+    ADD COLUMN submitted_at timestamptz,
+    ADD COLUMN started_at timestamptz,
+    ADD COLUMN attempt_started_at timestamptz,
+    ADD COLUMN registering_at timestamptz,
+    ADD COLUMN state_read_error text;
+CREATE TABLE retraining_decision_errors (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    occurred_at timestamptz NOT NULL,
+    window_end timestamptz,
+    code text NOT NULL,
+    details jsonb NOT NULL DEFAULT '{}'
+);
+CREATE UNIQUE INDEX retraining_decision_errors_window_code
+    ON retraining_decision_errors (window_end, code);
+COMMIT;
+```
+
+If the earlier Task 9b migration already added `registering_at`, only the read-error marker
+is new: `ALTER TABLE retraining_events ADD COLUMN IF NOT EXISTS state_read_error text;`.
+
+Alternatively, `docker compose down -v` recreates the volumes from `db/init.sql`; this deletes
+the stack's data.
+
 #### See the drift alert
 
 1. Start the stack with `docker compose up -d`. On a fresh stack, wait for bootstrap to promote a model and the simulator to start replaying the ledger. The simulator defaults to drift off. If reusing a stack, run `docker compose exec simulator sh -c 'echo off > /control/drift'` to override a saved toggle.
 2. Open [Population monitoring](http://localhost:3000/d/je-risk-population/population-monitoring) in Grafana. Leave drift off for at least ten minutes of scored traffic. Wait until **Population drift** shows both a measured share and the calibrated threshold. First-start calibration and delayed audit labels take additional time. **Window status** gives the pass result and recorded reason for missing measurements.
 3. Run `docker compose exec simulator sh -c 'echo on > /control/drift'`. The simulator checks the file once a minute. Allow a complete five-minute window after the switch, then allow for the two-minute Prefect schedule and the Evidently worker’s 120-second polling interval. First-time calibration adds processing time. Watch **Population drift** and **Drift alert** together. To check delivery, run `docker compose logs alert-sink | grep 'Possible manipulation'`. Use the same toggle command with `off` to return to ordinary traffic.
-4. Every 30 seconds the rule compares the latest fully measured five-minute window with its scoring version's threshold. If a newer window is pending, has fewer than 300 entries, or lacks an OK data pass or OK drift measurement, the rule skips it. An earlier crossing stays firing through 15 minutes from that crossing’s window end. Skipped windows do not extend the deadline. At the next evaluation, a newer measured normal result, a measured window with 300–599 entries, or expiry of the earlier measurement clears the alert. It requires a measured drift share, a usable threshold, at least 600 entries (the study's evaluation size), and the same version in the preceding window. Equality is normal. A slow replay can produce a plotted measurement without enough entries to alert. First-digit MAD is a dashboard signal only. **Retraining events** reads recorded events; Task 9b will supply the writer.
+4. Every 30 seconds the rule compares the latest fully measured five-minute window with its scoring version's threshold. If a newer window is pending, has fewer than 300 entries, or lacks an OK data pass or OK drift measurement, the rule skips it. An earlier crossing stays firing through 15 minutes from that crossing’s window end. Skipped windows do not extend the deadline. At the next evaluation, a newer measured normal result, a measured window with 300–599 entries, or expiry of the earlier measurement clears the alert. It requires a measured drift share, a usable threshold, at least 600 entries (the study's evaluation size), and the same version in the preceding window. Equality is normal. A slow replay can produce a plotted measurement without enough entries to alert. First-digit MAD is a dashboard signal only. **Retraining events** lists the events written by the retraining rule (see [Retraining](#retraining)): the same criteria claim the window and start training.
 
 Default-stack replay on 2026-12-05, model version 1. Each row covers five minutes. Injected counts use scored posting IDs joined to simulator ground truth.
 

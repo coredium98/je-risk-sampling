@@ -44,6 +44,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
+import httpx
 import mlflow
 import numpy as np
 import pandas as pd
@@ -56,11 +57,14 @@ from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST, ErrorCode
 from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
 from mlflow.utils import rest_utils
 from prefect import flow
+from prefect.deployments import run_deployment
+from prefect.exceptions import ObjectNotFound
 from sqlalchemy.engine import Engine
 
 from jerisk.data.download import DownloadHTTPError, fetch_dib, load_ledger
 from jerisk.data.schema import TRAINING_COLUMNS
 from jerisk.data.split import entry_ids_hash, holdout_split, split_by_year
+from jerisk.deployment_names import TRAINING_DEPLOYMENT
 from jerisk.features.build import indicator_columns
 from jerisk.features.digits import (
     CALIBRATION_N_WINDOWS,
@@ -89,8 +93,34 @@ from jerisk.monitoring.metrics import (
     tumbling_windows,
     window_features,
 )
+from jerisk.monitoring.rules import (
+    CLAIM_EXPIRY,
+    CLAIMED,
+    CLAIMED_AT_TAG,
+    EVENT_TAG,
+    FAILED,
+    LATE_LOOKUP_REASONS,
+    MAX_ATTEMPTS,
+    SUBMITTED,
+    TRAINING,
+    ClaimedEvent,
+    RetrainDecisionFailed,
+    active_events,
+    claim_stamp,
+    decide_and_claim,
+    expired_registrations,
+    expiry_anchor,
+    is_expired,
+    mark_failed,
+    mark_submitted,
+    record_decision_error,
+    record_registry_outcome,
+    record_state_read_failure,
+    resubmit,
+)
 from jerisk.registry import (
     PACKAGE_DIR,
+    PRODUCTION_ALIAS,
     REGISTERED_MODEL,
     ArtifactTransferError,
     ReferenceBundle,
@@ -98,8 +128,9 @@ from jerisk.registry import (
     code_digest,
     download_keeping_transfer_errors,
     load_reference_bundle_at,
+    promotion_lock,
 )
-from jerisk.training.flow import DEFAULT_CACHE_DIR
+from jerisk.training.flow import DEFAULT_CACHE_DIR, training_flow
 from jerisk.training.risk_model import RiskModel
 
 logger = logging.getLogger(__name__)
@@ -125,6 +156,7 @@ DIGIT_DECISION = "false_alarm_rate_above_bound"
 class MonitoringRun:
     data_passes: list[datetime] = field(default_factory=list)  # window ends written this run
     performance_passes: list[datetime] = field(default_factory=list)
+    retraining_event: int | None = None  # the retraining event claimed this run, if any
 
 
 class Unavailable(Exception):
@@ -1244,6 +1276,607 @@ def _cached(load: Callable[[str], object]) -> Callable[[str], object]:
     return get
 
 
+# --- retraining: submission, reconciliation, decision ---------------------------------------
+
+# Prefect flow-run states after which the run does nothing more (StateType values).
+TERMINAL_FLOW_RUN_STATES = frozenset({"COMPLETED", "FAILED", "CRASHED", "CANCELLED"})
+
+
+def training_idempotency_key(claimed: ClaimedEvent) -> str:
+    """The Prefect idempotency key of one submission: the event id, its ``claimed_at`` (the id
+    alone restarts at 1 when the jerisk database is reset while Prefect keeps its runs) and the
+    attempt (a resubmission after a transient worker failure is a new run)."""
+    return f"retraining-event-{claimed.id}-{claim_stamp(claimed.claimed_at)}-{claimed.attempt}"
+
+
+def submit_training_deployment(claimed: ClaimedEvent) -> str:
+    """Start the ``training`` deployment for one attempt of an event, without waiting; the
+    flow run id.
+
+    ``timeout=0`` returns as soon as the flow run is created: a 15-30 minute training run must
+    never hold the monitoring slot (``jerisk.flows_runner``). ``as_subflow=False`` keeps the
+    training run independent of this monitoring run, so cancelling one never cancels the other.
+    The idempotency key (``training_idempotency_key``) makes the server return the existing
+    run when the same attempt is submitted again (Prefect 3.9.6:
+    ``create_flow_run_from_deployment`` with ``idempotency_key``), so a submission whose reply
+    was lost can be repeated safely. Parameters are JSON: ``claimed_at`` is an ISO string.
+    """
+    flow_run = run_deployment(
+        f"{training_flow.name}/{TRAINING_DEPLOYMENT}",
+        parameters={
+            "retraining_event_id": claimed.id,
+            "claimed_at": to_utc(claimed.claimed_at).isoformat(),
+            "attempt": claimed.attempt,
+        },
+        timeout=0,
+        as_subflow=False,
+        idempotency_key=training_idempotency_key(claimed),
+    )
+    return str(flow_run.id)
+
+
+def read_flow_run_state(flow_run_id: str) -> str | None:
+    """The Prefect state type of a flow run (``"RUNNING"``, ``"COMPLETED"``, ...); None when
+    the server does not know the run (``ObjectNotFound``, a 404: its database was reset)."""
+    from uuid import UUID
+
+    from prefect import get_client
+
+    with get_client(sync_client=True) as client:
+        try:
+            run = client.read_flow_run(UUID(flow_run_id))
+        except ObjectNotFound:
+            return None
+    if run.state is None:
+        return "PENDING"
+    if run.state.is_failed() and run.state.name in ("training_failed", "no_released_labels"):
+        return run.state.name
+    return run.state.type.value
+
+
+@dataclass(frozen=True)
+class RegistryOutcome:
+    run_id: str
+    version: str
+    promoted: bool
+
+
+class _PromotionPending(Exception):
+    """The candidate is visible while the promotion writer still owns the lock."""
+
+
+def find_event_version(event_id: int, claimed_at: datetime) -> RegistryOutcome | None:
+    """The registered ``je-risk`` version tagged with this event and ``claimed_at``
+    (``EVENT_TAG``, ``CLAIMED_AT_TAG``, set at registration), or None.
+
+    ``promoted`` is the version's ``promoted`` tag; when registration stopped before that tag
+    was written, whether the ``production`` alias points to the version.
+    """
+    client = mlflow.MlflowClient()
+    found = client.search_model_versions(
+        f"name = '{REGISTERED_MODEL}' and tags.{EVENT_TAG} = '{event_id}' "
+        f"and tags.{CLAIMED_AT_TAG} = '{claim_stamp(claimed_at)}'"
+    )
+    if not found:
+        return None
+    version = max(found, key=lambda v: int(v.version))
+    if "promoted" in version.tags:
+        promoted = version.tags["promoted"] == "true"
+    else:
+        # The first read can observe creation before the writer updates the alias.
+        try:
+            with promotion_lock(blocking=False):
+                tags = client.get_model_version(REGISTERED_MODEL, version.version).tags
+                if "promoted" in tags:
+                    promoted = tags["promoted"] == "true"
+                else:
+                    aliases = client.get_registered_model(REGISTERED_MODEL).aliases
+                    promoted = str(aliases.get(PRODUCTION_ALIAS)) == str(version.version)
+        except BlockingIOError as exc:
+            raise _PromotionPending from exc
+    return RegistryOutcome(version.run_id, str(version.version), promoted)
+
+
+def _http_status(exc: BaseException) -> int | None:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code
+    return None
+
+
+def submission_outcome(exc: BaseException) -> str:
+    """Classify a submission error by type and HTTP status, never by message.
+
+    - ``"refused"``: definitive. The deployment is missing (``ObjectNotFound``, which Prefect
+      raises for a 404 on the deployment) or the server answered 4xx other than 408 or 429.
+    - ``"transient"``: the server may have accepted the run or may accept it later. A
+      network error, timeout, remote protocol interruption, a 5xx, 408 or
+      429 answer, or any error ``_is_transient`` already classifies as transient.
+    - All other submission errors are definitive, including local protocol and TLS failures.
+    """
+    if _tls_failure(exc) is not None:
+        return "refused"
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(
+            current, (ObjectNotFound, httpx.UnsupportedProtocol, httpx.LocalProtocolError)
+        ):
+            return "refused"
+        status = _http_status(current)
+        if status is not None:
+            return "transient" if _is_retry_status(status) else "refused"
+        if isinstance(
+            current, (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError)
+        ):
+            return "transient"
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return "transient" if _is_transient(exc) else "refused"
+
+
+def _is_dependency_transient(exc: BaseException) -> bool:
+    """A transient error of the database, MLflow or Prefect (``_is_transient`` plus the
+    Prefect client's transport errors and retry statuses)."""
+    return submission_outcome(exc) == "transient"
+
+
+def write_retrying_once(engine: Engine, write: Callable[[sa.Connection], bool]) -> bool:
+    """``write(conn)`` in its own transaction, tried a second time after a transient error."""
+    for attempt in (1, 2):
+        try:
+            with engine.begin() as conn:
+                return write(conn)
+        except Exception as exc:
+            if attempt == 2 or not _is_transient(exc):
+                raise
+            logger.warning("retraining event write failed, retrying once", exc_info=True)
+    raise AssertionError("unreachable")
+
+
+def _flow_run_terminal(state: str | None) -> bool:
+    return state is None or state in TERMINAL_FLOW_RUN_STATES
+
+
+def _reconcile_isolated(
+    engine: Engine,
+    e,
+    settle: Callable[[], None],
+    *,
+    code: str,
+    clock,
+    errors: list,
+    last_reasons: tuple[str, ...] | None = None,
+) -> None:
+    """``settle()`` for one event, so that one event's error never stops the others.
+
+    A transient error (``_is_dependency_transient``) leaves the event for the next run. Any
+    other error marks the event ``failed`` with ``code``, the literal its caller writes
+    (``reconciliation_failed``, or ``registry_lookup_failed`` for the late registry lookup),
+    conditional on the state and attempt read (and ``last_reasons``, when given), logs the
+    error type, and is appended to ``errors``, so the run ends Failed once. A later run no
+    longer selects the event for that step, so the same error fails one run only.
+    """
+    try:
+        settle()
+    except _PromotionPending:
+        return  # Another monitoring pass reads the finalized version.
+    except Exception as exc:
+        if _is_dependency_transient(exc):
+            logger.warning(
+                "retraining event %d: reconciliation failed transiently, retried next run",
+                e.id,
+                exc_info=True,
+            )
+            return
+        logger.error(
+            "retraining event %d: reconciliation failed permanently (%s); marking it failed (%s)",
+            e.id,
+            type(exc).__name__,
+            code,
+            exc_info=exc,
+        )
+        errors.append(exc)
+        try:
+            write_retrying_once(
+                engine,
+                lambda conn: mark_failed(
+                    conn,
+                    e.id,
+                    code,
+                    states=(e.state,),
+                    attempt=e.attempt,
+                    last_reasons=last_reasons,
+                    clock=clock,
+                ),
+            )
+        except Exception:
+            logger.exception("retraining event %d could not be marked failed (%s)", e.id, code)
+
+
+def _settle_training(
+    engine: Engine,
+    e,
+    *,
+    clock,
+    read_state: Callable[[str], str | None],
+    find_version: Callable[[int, datetime], RegistryOutcome | None],
+    errors: list,
+) -> None:
+    """``reconcile_training`` for one ``submitted`` or ``training`` event."""
+    with engine.connect() as conn:
+        expired = is_expired(conn, expiry_anchor(e), clock)
+    if not expired and e.flow_run_id is not None:
+        if e.state_read_error is not None:
+            return
+        try:
+            state = read_state(e.flow_run_id)
+        except Exception as exc:
+            if _is_dependency_transient(exc):
+                raise  # left for the next run by _reconcile_isolated
+            # The error concerns Prefect, not the event, whose worker may be alive: the event
+            # is left, and its attempt's expiry bounds how long.
+            if not write_retrying_once(engine, lambda conn: record_state_read_failure(conn, e)):
+                return
+            logger.error(
+                "retraining event %d: flow run %s state unreadable (%s); left %s until its "
+                "attempt expires",
+                e.id,
+                e.flow_run_id,
+                type(exc).__name__,
+                e.state,
+                exc_info=exc,
+            )
+            errors.append(exc)
+            return
+        if state in ("training_failed", "no_released_labels"):
+            write_retrying_once(
+                engine,
+                lambda conn: mark_failed(
+                    conn, e.id, state, states=(e.state,), attempt=e.attempt, clock=clock
+                ),
+            )
+            return
+        if not _flow_run_terminal(state):
+            return
+    found = find_version(e.id, to_utc(e.claimed_at))
+    if found is not None:
+        done = write_retrying_once(
+            engine,
+            lambda conn: record_registry_outcome(
+                conn,
+                e.id,
+                state=e.state,
+                attempt=e.attempt,
+                run_id=found.run_id,
+                new_version=found.version,
+                promoted=found.promoted,
+                clock=clock,
+            ),
+        )
+        logger.info("retraining event %d recorded trained from the registry: %s", e.id, done)
+        return
+    # The worker never passed its final check before registration (``registering_at``
+    # empty), so nothing was registered and the attempt can be run again.
+    restartable = e.registering_at is None
+    if expired:
+        code = "claim_expired"
+    elif restartable and e.attempt < MAX_ATTEMPTS:
+        done = write_retrying_once(
+            engine, lambda conn: resubmit(conn, e.id, e.state, e.attempt, clock=clock)
+        )
+        if done:
+            logger.info("retraining event %d: attempt %d resubmitted", e.id, e.attempt + 1)
+        else:
+            logger.warning(
+                "retraining event %d: attempt %d not resubmitted (the event changed since it "
+                "was read); settled again next run",
+                e.id,
+                e.attempt + 1,
+            )
+        return
+    elif restartable:
+        code = "retries_exhausted"
+    else:
+        code = "training_lost"
+    write_retrying_once(
+        engine,
+        lambda conn: mark_failed(
+            conn, e.id, code, states=(e.state,), attempt=e.attempt, clock=clock
+        ),
+    )
+    logger.warning("retraining event %d failed: %s", e.id, code)
+
+
+def _settle_expired_registration(
+    engine: Engine,
+    e,
+    *,
+    clock,
+    find_version: Callable[[int, datetime], RegistryOutcome | None],
+) -> None:
+    """``reconcile_training`` for one ``failed`` event with an MLflow run and a last reason in
+    ``LATE_LOOKUP_REASONS``."""
+    found = find_version(e.id, to_utc(e.claimed_at))
+    if found is None:
+        return
+    done = write_retrying_once(
+        engine,
+        lambda conn: record_registry_outcome(
+            conn,
+            e.id,
+            state=FAILED,
+            attempt=e.attempt,
+            run_id=found.run_id,
+            new_version=found.version,
+            promoted=found.promoted,
+            last_reasons=LATE_LOOKUP_REASONS,
+            clock=clock,
+        ),
+    )
+    logger.warning(
+        "retraining event %d registered version %s after it was marked failed (%s); "
+        "recorded trained: %s",
+        e.id,
+        found.version,
+        e.reasons[-1],
+        done,
+    )
+
+
+def reconcile_training(
+    engine: Engine,
+    *,
+    clock,
+    read_state: Callable[[str], str | None],
+    find_version: Callable[[int, datetime], RegistryOutcome | None],
+    errors: list,
+) -> None:
+    """Settle ``submitted`` and ``training`` events whose flow run ended, or whose current
+    attempt expired, without the event being finished; then look again for versions
+    registered after an expiry.
+
+    For each such event, MLflow is searched for a version tagged with the event
+    (``find_version``):
+
+    - found: the event is ``trained`` from that version (``run_id``, ``new_version``,
+      ``promoted``), whatever happened to the worker's own final write;
+    - else, an expired attempt: ``failed`` with ``claim_expired``;
+    - else, the worker never passed its final check before registration (``registering_at``
+      null: ``submitted``, released by the worker after a transient failure or never started;
+      ``training``, the worker stopped before registering, its release lost): resubmitted with
+      the next attempt (``resubmit``), or ``failed`` with ``retries_exhausted`` after
+      ``MAX_ATTEMPTS``;
+    - else (``training`` past the final check, the run ended): ``failed`` with
+      ``training_lost``.
+
+    A permanent error reading a non-expired attempt's flow run state concerns Prefect, not the
+    event: it is logged and appended to ``errors`` once, and the event is left (its attempt's
+    expiry bounds this). A transient one leaves the event for the next run.
+
+    Then every ``failed`` event whose last reason is in ``LATE_LOOKUP_REASONS``
+    (``claim_expired``, ``training_lost``, ``reconciliation_failed``) and that recorded an
+    MLflow run, failed within ``EXPIRED_LOOKUP_PERIOD`` (``expired_registrations``), is looked
+    up again: its worker may have registered after the failure was recorded. A version found
+    moves it ``failed`` -> ``trained`` (``record_registry_outcome``, conditional on that state,
+    attempt and last reasons). A permanent error in that lookup closes the event with
+    ``registry_lookup_failed``, which is not in the set, so it is not looked up again.
+
+    A running or queued flow run is left alone. Every update is conditional on the state and
+    attempt read here, so a worker that moves the event meanwhile wins. Each event is settled
+    on its own (``_reconcile_isolated``).
+    """
+    with engine.connect() as conn:
+        pending = [e for e in active_events(conn) if e.state in (SUBMITTED, TRAINING)]
+        late = expired_registrations(conn, clock)
+    for e in pending:
+        _reconcile_isolated(
+            engine,
+            e,
+            lambda e=e: _settle_training(
+                engine,
+                e,
+                clock=clock,
+                read_state=read_state,
+                find_version=find_version,
+                errors=errors,
+            ),
+            code="reconciliation_failed",
+            clock=clock,
+            errors=errors,
+        )
+    for e in late:
+        _reconcile_isolated(
+            engine,
+            e,
+            lambda e=e: _settle_expired_registration(
+                engine, e, clock=clock, find_version=find_version
+            ),
+            code="registry_lookup_failed",
+            clock=clock,
+            errors=errors,
+            last_reasons=LATE_LOOKUP_REASONS,
+        )
+
+
+def _submit_claimed(engine: Engine, e, submit: Callable[[ClaimedEvent], str], *, clock, errors):
+    """``reconcile_submissions`` for one ``claimed`` event."""
+    event = ClaimedEvent(e.id, to_utc(e.claimed_at), e.attempt)
+    with engine.connect() as conn:
+        expired = is_expired(conn, expiry_anchor(e), clock)
+    code = "claim_expired" if expired else None
+    if code is None:
+        try:
+            flow_run_id = submit(event)
+        except Exception as exc:
+            outcome = submission_outcome(exc)
+            if outcome == "transient":
+                logger.warning(
+                    "retraining: submitting event %d failed transiently; it stays claimed "
+                    "and is submitted again next run",
+                    e.id,
+                    exc_info=True,
+                )
+                return
+            logger.exception("retraining: the training deployment refused event %d", e.id)
+            code = "submit_failed"
+        else:
+            write_retrying_once(
+                engine,
+                lambda conn: mark_submitted(
+                    conn, event.id, event.attempt, flow_run_id, clock=clock
+                ),
+            )
+            logger.info(
+                "retraining: event %d attempt %d submitted as flow run %s",
+                e.id,
+                e.attempt,
+                flow_run_id,
+            )
+            return
+    try:
+        write_retrying_once(
+            engine,
+            lambda conn: mark_failed(conn, event.id, code, attempt=event.attempt, clock=clock),
+        )
+    except Exception as exc:
+        logger.exception(
+            "retraining: event %d could not be marked failed (%s); it stays claimed, so no "
+            "window is claimed until it expires (%s after its attempt began)",
+            e.id,
+            code,
+            CLAIM_EXPIRY,
+        )
+        if not _is_transient(exc):
+            errors.append(exc)
+
+
+def reconcile_submissions(
+    engine: Engine, submit: Callable[[ClaimedEvent], str], *, clock, errors: list
+) -> None:
+    """Submit every ``claimed`` event (a new claim, a claim whose reply or submission was
+    lost, or a resubmitted attempt) with its current idempotency key; Prefect returns the
+    existing run for a repeated key, so a repeated submission never starts a second run.
+
+    - accepted: ``submitted`` with the flow run and ``submitted_at``;
+    - definitively refused (``submission_outcome``): ``failed`` with ``submit_failed``;
+    - transient: left ``claimed`` and logged; the next run submits again.
+
+    An event whose current attempt expired is not submitted: it is ``failed`` with
+    ``claim_expired``. If a ``failed`` mark cannot be written, the event stays ``claimed``: a
+    transient error is logged, any other is appended to ``errors``. Any other error escaping
+    one event (recording ``submitted``, for example) is handled by ``_reconcile_isolated``:
+    left for the next run when transient, else ``failed`` with ``reconciliation_failed``; the
+    other events are still submitted.
+    """
+    with engine.connect() as conn:
+        claimed = [e for e in active_events(conn) if e.state == CLAIMED]
+    for e in claimed:
+        _reconcile_isolated(
+            engine,
+            e,
+            lambda e=e: _submit_claimed(engine, e, submit, clock=clock, errors=errors),
+            code="reconciliation_failed",
+            clock=clock,
+            errors=errors,
+        )
+
+
+def _decide_and_claim(engine: Engine, *, clock, errors: list) -> int | None:
+    """``decide_and_claim``; the event id claimed, if any.
+
+    A permanent decision failure is recorded once in ``retraining_decision_errors``
+    (``decision_failed``, for the window being judged, or without a window) and appended to
+    ``errors``; later decisions skip that window. A transient failure records nothing and is
+    logged: the next run decides again. A failure of the claim itself is logged when transient
+    (the claim may have committed; reconciliation submits it) and appended otherwise.
+    """
+    try:
+        with engine.connect() as conn:
+            decision, claimed = decide_and_claim(conn, clock=clock)
+    except RetrainDecisionFailed as failure:
+        cause = failure.__cause__ or failure
+        window_end, code = failure.window_end, failure.code
+        if _is_dependency_transient(failure):
+            logger.warning("retraining decision failed, decided again next run", exc_info=True)
+            return None
+        logger.error("retraining decision failed for window %s", failure.window_end, exc_info=cause)
+        try:
+            write_retrying_once(
+                engine,
+                lambda conn: record_decision_error(
+                    conn,
+                    window_end,
+                    code,
+                    {"error_type": type(cause).__name__},
+                    clock=clock,
+                ),
+            )
+        except Exception:
+            logger.exception("retraining decision error could not be recorded")
+        errors.append(cause)
+        return None
+    except Exception as exc:
+        if _is_dependency_transient(exc):
+            logger.warning("retraining claim failed, reconciled next run", exc_info=True)
+        else:
+            logger.exception("retraining claim failed unexpectedly")
+            errors.append(exc)
+        return None
+    if not decision.trigger:
+        logger.info("retraining: not triggered (%s)", ", ".join(decision.reasons))
+        return None
+    if claimed is None:
+        logger.info("retraining: window %s not claimed (taken or cooldown)", decision.window_end)
+        return None
+    logger.info("retraining: window %s claimed as event %d", decision.window_end, claimed.id)
+    return claimed.id
+
+
+def retraining_step(
+    engine: Engine,
+    submit_training: Callable[[ClaimedEvent], str],
+    *,
+    clock=None,
+    read_flow_run_state: Callable[[str], str | None] = read_flow_run_state,
+    find_event_version: Callable[[int, datetime], RegistryOutcome | None] = find_event_version,
+) -> int | None:
+    """Apply the retraining rule; the event id claimed by this run, if any.
+
+    In order: training reconciliation (``reconcile_training``), the decision and claim
+    (``decide_and_claim``, under the lock, at the claim's clock: the database clock, or
+    ``clock()`` in tests), then submission reconciliation (``reconcile_submissions``), which
+    also submits a new claim. Transient errors are logged and left for the next run; the first
+    other error is raised once all three steps have run, so the run ends Failed.
+    """
+    errors: list[Exception] = []
+    try:
+        reconcile_training(
+            engine,
+            clock=clock,
+            read_state=read_flow_run_state,
+            find_version=find_event_version,
+            errors=errors,
+        )
+    except Exception as exc:
+        if _is_dependency_transient(exc):
+            logger.warning("retraining reconciliation failed, retried next run", exc_info=True)
+        else:
+            logger.exception("retraining reconciliation failed unexpectedly")
+            errors.append(exc)
+    claimed = _decide_and_claim(engine, clock=clock, errors=errors)
+    try:
+        reconcile_submissions(engine, submit_training, clock=clock, errors=errors)
+    except Exception as exc:
+        if _is_dependency_transient(exc):
+            logger.warning("retraining submission failed, retried next run", exc_info=True)
+        else:
+            logger.exception("retraining submission failed unexpectedly")
+            errors.append(exc)
+    if errors:
+        raise errors[0]
+    return claimed
+
+
 def run_monitoring_once(
     engine: Engine,
     now: datetime | None = None,
@@ -1253,6 +1886,10 @@ def run_monitoring_once(
     load_holdout: Callable[[str], pd.DataFrame] = load_calibration_holdout,
     size_minutes: int = WINDOW_MINUTES,
     label_delay_sec: int | None = None,
+    submit_training: Callable[[ClaimedEvent], str] = submit_training_deployment,
+    retraining_clock: Callable[[], datetime] | None = None,
+    read_flow_run_state: Callable[[str], str | None] = read_flow_run_state,
+    find_event_version: Callable[[int, datetime], RegistryOutcome | None] = find_event_version,
 ) -> MonitoringRun:
     """One monitoring pass over the database at ``engine`` (see the module docstring).
 
@@ -1275,6 +1912,13 @@ def run_monitoring_once(
     writing the ``unavailable`` pass itself) stops that loop and writes nothing, so that
     window stays pending and is retried; the performance loop still runs, and the exception is
     raised at the end too.
+
+    After both loops the retraining rule runs (``retraining_step``): it reconciles the events
+    in progress with Prefect (``read_flow_run_state``) and MLflow (``find_event_version``),
+    decides and claims at the claim's own clock (the database clock; ``retraining_clock`` in
+    tests), and submits claimed events (``submit_training`` starts the training deployment).
+    The rule's transient errors are logged and left for the next run; its first other error is
+    raised at the end like the others.
     """
     now = datetime.now(UTC) if now is None else to_utc(now)
     delay = _label_delay_sec() if label_delay_sec is None else label_delay_sec
@@ -1338,6 +1982,18 @@ def run_monitoring_once(
             break
         if done:
             result.performance_passes.append(window.end)
+    try:
+        result.retraining_event = retraining_step(
+            engine,
+            submit_training,
+            clock=retraining_clock,
+            read_flow_run_state=read_flow_run_state,
+            find_event_version=find_event_version,
+        )
+    except Exception as exc:
+        # retraining_step logs and absorbs transient errors and raises the first other one.
+        logger.exception("retraining rule failed unexpectedly")
+        unexpected.append(exc)
     logger.info(
         "monitoring: %d data pass(es), %d performance pass(es)",
         len(result.data_passes),

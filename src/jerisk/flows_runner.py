@@ -15,10 +15,11 @@ from prefect.client.schemas.objects import ConcurrencyLimitConfig, ConcurrencyLi
 from prefect.deployments.runner import RunnerDeployment
 from prefect.types.entrypoint import EntrypointType
 
+from jerisk.deployment_names import TRAINING_DEPLOYMENT
 from jerisk.monitoring.flow import monitoring_flow
 from jerisk.training.flow import training_flow
 
-DEPLOYMENT = "training"
+DEPLOYMENT = TRAINING_DEPLOYMENT
 MONITORING_DEPLOYMENT = "monitoring"
 MONITORING_INTERVAL = timedelta(minutes=2)
 
