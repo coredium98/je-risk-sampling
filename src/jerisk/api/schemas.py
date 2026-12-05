@@ -298,14 +298,15 @@ class ContributionOut(BaseModel):
 class ScoreOut(BaseModel):
     """Up to three displayable upward factors in descending order when requested.
 
-    An empty list means none qualified. An unrequested or unsupported explanation is null.
+    An empty list means none qualified. Null means the requested model family has no
+    attributions. The field is unset when no explanation was requested.
     """
 
     posting_id: str
     score: float
     band: Literal["low", "review", "high"]
     model_version: str
-    contributions: Annotated[list[ContributionOut], Field(max_length=3)] | None
+    contributions: Annotated[list[ContributionOut], Field(max_length=3)] | None = None
 
 
 class HealthOut(BaseModel):

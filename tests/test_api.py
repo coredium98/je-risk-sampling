@@ -178,7 +178,9 @@ def rows(database_url: str, table: str, posting_id: str) -> list:
 
 def test_score_valid_entry(client):
     r = client.post("/score", json=VALID)
-    assert r.status_code == 200 and 0 <= r.json()["score"] <= 1
+    body = r.json()
+    assert r.status_code == 200 and 0 <= body["score"] <= 1
+    assert "contributions" not in body
 
 
 def test_score_returns_positive_contributions(client):
@@ -255,7 +257,7 @@ def test_an_explain_failure_is_not_swallowed(client, monkeypatch, database_url):
         raise RuntimeError("explain broke")
 
     monkeypatch.setattr("jerisk.training.risk_model.RiskModel.explain_features", boom)
-    assert client.post("/score", json=VALID).json()["contributions"] is None
+    assert "contributions" not in client.post("/score", json=VALID).json()
     with pytest.raises(RuntimeError, match="explain broke"):
         client.post("/score?explain=true", json=VALID)
     engine = sa.create_engine(database_url)

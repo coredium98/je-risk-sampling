@@ -7,9 +7,9 @@ Endpoints:
   ``{"posting_id", "score", "band", "model_version", "contributions"}``. ``contributions`` holds
   up to 3 positive TreeSHAP contributions (log-odds, ``{"feature", "label", "indicator", "value",
   "contribution"}``) when requested with ``?explain=true``. No eligible upward factors gives
-  ``[]``. Isolation Forest and ordinary requests give ``null``. Validation failures answer 422 with the
-  contract body ``{"errors": [{"code", "field", "message"}]}``; no served model answers 503
-  ``{"code": "model_not_ready", "detail": "model not ready"}``.
+  ``[]``. Isolation Forest gives ``null``; ordinary requests omit the field. Validation failures
+  answer 422 with the contract body ``{"errors": [{"code", "field", "message"}]}``; no
+  served model answers 503 ``{"code": "model_not_ready", "detail": "model not ready"}``.
 - ``POST /feedback``: append an accept/overrule decision and reason for a scored posting ID.
   Answers 201 after commit, 404 for an unknown posting ID or 422 for invalid input.
 - ``POST /sample``: Build-a-sample mode (``jerisk.sampling.working_paper``). The body
@@ -284,13 +284,15 @@ def create_app(
             if items is not None:
                 contributions = [ContributionOut(**item) for item in items]
         score = float(out.loc[out["posting_id"] == posting_id, "score"].iloc[0])
-        result = ScoreOut(
+        result_fields = dict(
             posting_id=posting_id,
             score=score,
             band=band_for(score),
             model_version=served.version,
-            contributions=contributions,
         )
+        if explain:
+            result_fields["contributions"] = contributions
+        result = ScoreOut(**result_fields)
         db.store_scoring(engine, posting_id, header, lines, served.version, score, latency_ms)
         return result
 
@@ -306,6 +308,7 @@ def create_app(
     @app.post(
         SCORE_PATH,
         response_model=ScoreOut,
+        response_model_exclude_unset=True,
         openapi_extra={
             "requestBody": {
                 "required": True,
