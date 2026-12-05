@@ -95,6 +95,12 @@ services:
       TRAINING_TRIALS: ${TRAINING_TRIALS:-20}
       JERISK_DATABASE_URL: *database-url
       LABEL_DELAY_SEC: ${LABEL_DELAY_SEC:-180}
+      # MLflow's retry count and request timeout, as in docker/api.Dockerfile: at MLflow's
+      # default (7 retries, backoff factor 2) a failing registry read takes minutes before it
+      # is classified, while monitoring runs every 2 minutes. Set here rather than in the
+      # image, which the mlflow server, prefect and bootstrap share.
+      MLFLOW_HTTP_REQUEST_MAX_RETRIES: "2"
+      MLFLOW_HTTP_REQUEST_TIMEOUT: "30"
     volumes:
       - dib-cache:/root/.cache/jerisk
     depends_on:

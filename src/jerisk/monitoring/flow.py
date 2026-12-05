@@ -27,6 +27,7 @@ Model code: like the API (``jerisk.api.model_holder``), this process has already
 ``code_digest`` tag differs from the running code is refused.
 """
 
+import contextvars
 import http.client
 import logging
 import os
@@ -46,9 +47,11 @@ import pandas as pd
 import requests
 import sqlalchemy as sa
 import urllib3
+from google.protobuf.json_format import ParseError
 from mlflow.exceptions import MlflowException, RestException
 from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST, ErrorCode
 from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
+from mlflow.utils import rest_utils
 from prefect import flow
 from sqlalchemy.engine import Engine
 
@@ -132,16 +135,19 @@ class FailureWritten(Exception):
         self.written = written
 
 
-class RegistryServerError(Exception):
-    """The MLflow tracking server answered a registry read with an HTTP 5xx status. MLflow turns
-    a plain-text answer into an ``MlflowException`` whose code alone cannot be told apart from a
-    client-side error (``INTERNAL_ERROR`` is the default code of every ``MlflowException``), so
-    this is raised from it only at a registry call site (``_registry_read``). ``code`` is the
-    MLflow error code of that answer."""
+class RegistryRunMissing(MlflowException):
+    """A registered version names a tracking run that returned HTTP 404."""
 
-    def __init__(self, code: str):
-        super().__init__(code)
-        self.code = code
+
+class RegistryTransientAnswer(Exception):
+    """The MLflow tracking server answered a registry read with an HTTP status that
+    ``REGISTRY_STATUS_TABLE`` marks transient (408, 429, any 5xx). Raised only by
+    ``_registry_read``, from the ``MlflowException`` MLflow made of that answer. ``status`` is
+    the real HTTP status, read through ``_verify_rest_response_keeping_status``."""
+
+    def __init__(self, status: int):
+        super().__init__(status)
+        self.status = status
 
 
 # Failures that may clear on their own (the database, the MLflow server or the network
@@ -154,9 +160,9 @@ class RegistryServerError(Exception):
 # ``ChunkedEncodingError`` (over urllib3's ``ProtocolError`` / ``IncompleteRead``, for a chunked
 # or a Content-Length body alike); the ledger download raises ``DownloadInterrupted``, a
 # ``ConnectionError``. requests' ``ContentDecodingError`` is not listed: it is raised for a
-# complete body that does not decode, which is corrupt content. ``RegistryServerError``: a 5xx
-# answer to a registry read (``_registry_read``). A TLS failure other than a disconnect is
-# never transient, whatever wraps it (``_tls_failure``).
+# complete body that does not decode, which is corrupt content. ``RegistryTransientAnswer``:
+# a registry read answered with a transient HTTP status (``REGISTRY_STATUS_TABLE``). A TLS
+# failure other than a disconnect is never transient, whatever wraps it (``_tls_failure``).
 TRANSIENT_ERRORS = (
     sa.exc.DisconnectionError,
     sa.exc.TimeoutError,
@@ -166,7 +172,7 @@ TRANSIENT_ERRORS = (
     requests.exceptions.ChunkedEncodingError,
     urllib3.exceptions.ProtocolError,
     http.client.IncompleteRead,
-    RegistryServerError,
+    RegistryTransientAnswer,
     ConnectionError,
     TimeoutError,
 )
@@ -188,18 +194,69 @@ TRANSIENT_SQLSTATES = ("57P01", "57P02", "57P03", "40001", "40P01")
 MLFLOW_RETRY_ERROR_CODES = frozenset(
     {"TEMPORARILY_UNAVAILABLE", "DEADLINE_EXCEEDED", "REQUEST_LIMIT_EXCEEDED", "RESOURCE_EXHAUSTED"}
 )
-# The codes MLflow gives a plain-text HTTP 5xx answer: ``verify_rest_response`` raises
-# ``MlflowException(error_code=get_error_code(status))``, and ``get_error_code`` reads
-# ``mlflow.exceptions.HTTP_STATUS_TO_ERROR_CODE`` (500 INTERNAL_ERROR, 501 NOT_IMPLEMENTED, 503
-# TEMPORARILY_UNAVAILABLE, 504 DEADLINE_EXCEEDED), falling back to INTERNAL_ERROR for any other
-# status (502, 505-599). Treated as a server error only at a registry call site
-# (``_registry_read``), and INTERNAL_ERROR there only with MLflow's ``error_class``
-# ``CP_INTERNAL_ERROR``; elsewhere INTERNAL_ERROR is ambiguous and NOT_IMPLEMENTED can be a
-# client-side "unsupported".
-REGISTRY_SERVER_ERROR_CODES = frozenset(
-    {"INTERNAL_ERROR", "NOT_IMPLEMENTED", "TEMPORARILY_UNAVAILABLE", "DEADLINE_EXCEEDED"}
-)
 HTTP_RETRY_STATUSES = (408, 429)  # with every status >= 500, as MLflow retries them
+
+# How a registry read (``_registry_read``) treats the HTTP answer of the tracking server, by its
+# real status; the first row that holds the status wins. ``transient``: nothing is written and
+# the next run asks again. ``registry_denied``. ``not_found``: ``model_missing`` for the reads
+# that resolve the version (the version lookup and the ``models:/`` repository, whose reads ask
+# for that same version: ``_model_repository``), ``processing_failed`` for the run lookup, a
+# run the registered version names. ``registry_unusable``: the configured registry address
+# does not serve this client's request (any other 4xx; a 2xx or 3xx answer the client cannot
+# use, such as a 200 that is not JSON, or one MLflow accepts but that does not hold the entity
+# asked for: ``_model_version``, ``_tracking_run``, ``_model_repository``). The README states
+# the same rows.
+REGISTRY_STATUS_TABLE = (
+    ((401, 403), "registry_denied"),
+    ((404,), "not_found"),
+    (HTTP_RETRY_STATUSES, "transient"),
+    (range(500, 600), "transient"),
+    (range(400, 500), "registry_unusable"),
+    (range(200, 400), "registry_unusable"),
+)
+
+
+def registry_status_outcome(status: int) -> str:
+    """The ``REGISTRY_STATUS_TABLE`` outcome of HTTP ``status``."""
+    for statuses, outcome in REGISTRY_STATUS_TABLE:
+        if status in statuses:
+            return outcome
+    raise ValueError(f"HTTP status {status} has no registry outcome")
+
+
+# The real HTTP status of an answer MLflow refused. MLflow's ``verify_rest_response`` turns a
+# non-2xx answer into an ``MlflowException`` whose code does not say its status: a plain-text
+# 405 or 410 gets ``INTERNAL_ERROR`` (``get_error_code`` falls back to it,
+# ``mlflow/exceptions.py:62-65``), the code of a plain 500 too; a JSON answer keeps the server's
+# own code whatever its status. So ``verify_rest_response`` is wrapped once, here: inside
+# ``_registry_read`` only (the context variable is ``None`` everywhere else, so nothing is
+# recorded), each exception it raises is recorded with the status of the response it refused.
+# ``call_endpoint`` looks ``verify_rest_response`` up in its module at each call
+# (``mlflow/utils/rest_utils.py:765``), so the wrapper sees every registry and tracking read.
+# A context variable keeps concurrent reads in other threads or tasks apart. The exhaustive
+# status test (tests/test_monitoring_metrics.py) fails if an MLflow upgrade changes this path.
+_REGISTRY_ANSWERS: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "registry_answers", default=None
+)
+_MLFLOW_VERIFY_REST_RESPONSE = getattr(
+    rest_utils.verify_rest_response, "mlflow_original", rest_utils.verify_rest_response
+)
+
+
+def _verify_rest_response_keeping_status(response, endpoint, *args, **kwargs):
+    """MLflow's ``verify_rest_response``, recording the status of a refused answer inside a
+    registry read (``_REGISTRY_ANSWERS``)."""
+    try:
+        return _MLFLOW_VERIFY_REST_RESPONSE(response, endpoint, *args, **kwargs)
+    except Exception as exc:
+        answers = _REGISTRY_ANSWERS.get()
+        if answers is not None:
+            answers[id(exc)] = (exc, response.status_code)
+        raise
+
+
+_verify_rest_response_keeping_status.mlflow_original = _MLFLOW_VERIFY_REST_RESPONSE
+rest_utils.verify_rest_response = _verify_rest_response_keeping_status
 
 
 def _is_transient_database_error(exc: BaseException) -> bool:
@@ -364,13 +421,18 @@ def _is_transient(exc: BaseException) -> bool:
     error as ``__cause__`` for a timeout, as the implicit ``__context__`` otherwise), so the
     chain is followed rather than the outer type alone. A permanent TLS failure
     (``_tls_failure``) is never transient, checked first because requests reports it as a
-    ``ConnectionError``. Types, codes and statuses decide, never a message.
+    ``ConnectionError``. An ``Unavailable`` ends the walk: it is a decision already made, and
+    a registry refusal is raised from MLflow's exception, whose code can look temporary (a JSON
+    405 whose ``error_code`` is ``INTERNAL_ERROR``). Types, codes and statuses decide, never a
+    message.
     """
     if _tls_failure(exc) is not None:
         return False
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
+        if isinstance(current, (Unavailable, RegistryRunMissing)):
+            return False  # a failure already decided permanent, whatever it was raised from
         if (
             isinstance(current, TRANSIENT_ERRORS)
             or _is_transient_database_error(current)
@@ -400,68 +462,126 @@ def _is_missing_artifact(exc: BaseException) -> bool:
     return isinstance(exc, FileNotFoundError) or _is_missing(exc)
 
 
-def _is_denied(exc: BaseException) -> bool:
-    """HTTP 401 or 403 from the MLflow tracking server (``UNAUTHENTICATED``,
-    ``PERMISSION_DENIED``, ...)."""
-    return isinstance(exc, MlflowException) and exc.get_http_status_code() in (401, 403)
+def _answered_status(exc: BaseException, answers: dict) -> int | None:
+    """The HTTP status recorded for ``exc``, or for an error it was raised from, or ``None``
+    when no answer of the tracking server is behind it."""
+    seen = set()
+    current = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        recorded = answers.get(id(current))
+        if recorded is not None and recorded[0] is current:
+            return recorded[1]
+        current = current.__cause__ or current.__context__
+    return None
 
 
-def _registry_read(read: Callable[[], object]):
+def _registry_read(read: Callable[[], object], missing: str | None = None):
     """``read()``, a tracking or registry metadata read, with its failure classified at this
     call site, where it can only come from the tracking server or the way to it:
 
     - a permanent TLS failure is ``tls_untrusted`` or ``tls_failed`` (``_raise_if_tls_failed``);
-    - HTTP 401 or 403 is ``registry_denied``;
-    - a transient failure propagates as it is (a refused connection included: MLflow's
-      transport wrapper keeps the requests error as its implicit ``__context__``);
-    - an ``MlflowException`` whose code is one MLflow gives an HTTP 5xx answer
-      (``REGISTRY_SERVER_ERROR_CODES``) raises ``RegistryServerError``, which is transient. For
-      ``INTERNAL_ERROR`` that also needs MLflow's ``error_class`` ``CP_INTERNAL_ERROR``, which
-      ``verify_rest_response`` sets for a plain-text non-2xx answer
-      (``mlflow/utils/rest_utils.py:469-474``, ``mlflow/error_classification.py:175``);
-    - ``INTERNAL_ERROR`` with ``error_class`` ``CLIENT_INTERNAL_ERROR`` (the default of
-      ``MlflowException``, ``mlflow/exceptions.py:104-108``, ``error_classification.py:142``) is
-      ``registry_unusable``: the client could not use what it got (a 200 that is not JSON,
-      such as a proxy's login page, ``rest_utils.py:486``; a redirect loop, wrapped at
-      ``rest_utils.py:398``; a download URI whose scheme has no artifact repository). A
-      configuration error, permanent;
-    - anything else propagates (an HTTP 404 included, for the caller to name).
+    - an HTTP answer, plain text or JSON, is classified by its real status alone
+      (``REGISTRY_STATUS_TABLE``): transient raises ``RegistryTransientAnswer``; 401 and 403
+      are ``registry_denied``; 404 is ``missing`` when the caller names one, and propagates
+      otherwise (``processing_failed``); any other 4xx, and a 2xx or 3xx answer the client
+      cannot use, is ``registry_unusable``. A JSON 500 is a server failure even though its
+      ``error_class`` is ``CLIENT_INTERNAL_ERROR``: the MLflow server wraps any unexpected
+      exception as ``INTERNAL_ERROR`` (``mlflow/store/db/utils.py:189-191``) and serializes it
+      with that default class (``mlflow/exceptions.py:104-108``) and status 500
+      (``mlflow/server/handlers.py:1444-1447``);
+    - a 200 MLflow accepted but whose JSON has a field of the wrong type (protobuf's
+      ``ParseError``) is ``registry_unusable``;
+    - without an HTTP answer: a transient failure propagates as it is (a refused connection
+      included: MLflow's transport wrapper keeps the requests error as its implicit
+      ``__context__``, ``rest_utils.py:398``); ``RESOURCE_DOES_NOT_EXIST`` from a store read
+      without HTTP (a ``sqlite:`` tracking URI) is ``missing`` when the caller names one; an
+      ``MlflowException`` with MLflow's default
+      ``error_class`` ``CLIENT_INTERNAL_ERROR`` is ``registry_unusable`` (a redirect loop,
+      wrapped at ``rest_utils.py:398``; a download URI whose scheme has no artifact
+      repository); anything else propagates (``processing_failed``).
 
     Refusals are dependency refusals, not errors in this code, so they do not fail the run."""
+    answers: dict = {}
+    token = _REGISTRY_ANSWERS.set(answers)
     try:
         return read()
     except Exception as exc:
         _raise_if_tls_failed(exc)
-        if _is_denied(exc):
-            raise Unavailable("registry_denied") from exc
+        status = _answered_status(exc, answers)
+        if status is not None:
+            outcome = registry_status_outcome(status)
+            if outcome == "transient":
+                raise RegistryTransientAnswer(status) from exc
+            if outcome == "registry_denied":
+                raise Unavailable("registry_denied") from exc
+            if outcome == "registry_unusable":
+                raise Unavailable("registry_unusable") from exc
+            if missing is not None:  # outcome "not_found"
+                raise Unavailable(missing) from exc
+            raise RegistryRunMissing(
+                "The registered version references a missing tracking run (HTTP 404).",
+                error_code=RESOURCE_DOES_NOT_EXIST,
+            ) from exc
+        if isinstance(exc, ParseError):  # a 200 MLflow accepted but could not parse
+            raise Unavailable("registry_unusable") from exc
         if _is_transient(exc) or not isinstance(exc, MlflowException):
             raise
-        if exc.error_code == "INTERNAL_ERROR":
-            if exc.error_class == "CP_INTERNAL_ERROR":
-                raise RegistryServerError(exc.error_code) from exc
-            if exc.error_class == "CLIENT_INTERNAL_ERROR":
-                raise Unavailable("registry_unusable") from exc
-            raise
-        if exc.error_code in REGISTRY_SERVER_ERROR_CODES:
-            raise RegistryServerError(exc.error_code) from exc
+        if missing is not None and exc.error_code == _MISSING:  # a store read without HTTP
+            raise Unavailable(missing) from exc
+        if exc.error_class == "CLIENT_INTERNAL_ERROR":
+            raise Unavailable("registry_unusable") from exc
         raise
+    finally:
+        _REGISTRY_ANSWERS.reset(token)
 
 
 def _model_version(client: mlflow.MlflowClient, version: str):
-    """The registered version (``_registry_read``), with HTTP 404 (``RESOURCE_DOES_NOT_EXIST``,
-    or ``ENDPOINT_NOT_FOUND`` for a plain-text 404) as ``model_missing``. Anything else that is
-    neither transient nor a refusal is written ``processing_failed`` by the pass."""
-    try:
-        return _registry_read(lambda: client.get_model_version(REGISTERED_MODEL, version))
-    except MlflowException as exc:
-        if exc.get_http_status_code() == 404:
-            raise Unavailable("model_missing") from exc
-        raise
+    """The registered version (``_registry_read``), with an HTTP 404 answer as
+    ``model_missing``. MLflow accepts a 200 whose body is empty or ``200 OK`` as ``{}``
+    (``mlflow/utils/rest_utils.py:451-455``) and ignores unknown keys, which gives an empty
+    version: a version that is not the one asked for, or names no run, is
+    ``registry_unusable``. Anything else that is neither transient nor a refusal is written
+    ``processing_failed`` by the pass."""
+    found = _registry_read(
+        lambda: client.get_model_version(REGISTERED_MODEL, version), missing="model_missing"
+    )
+    if (
+        found.name != REGISTERED_MODEL
+        or str(found.version) != str(version)
+        or not isinstance(found.run_id, str)
+        or not found.run_id
+    ):
+        raise Unavailable("registry_unusable")
+    return found
 
 
 def _tracking_run(client: mlflow.MlflowClient, run_id: str):
-    """``client.get_run(run_id)`` through ``_registry_read``."""
-    return _registry_read(lambda: client.get_run(run_id))
+    """``client.get_run(run_id)`` through ``_registry_read``; a run that is not the one asked
+    for (an empty answer included, as in ``_model_version``) is ``registry_unusable``."""
+    run = _registry_read(lambda: client.get_run(run_id))
+    if run.info.run_id != run_id:
+        raise Unavailable("registry_unusable")
+    return run
+
+
+def _model_repository(version: str):
+    """The ``models:/`` artifact repository of version ``version``. Building it is a registry
+    read: it resolves the version's download URI (``registered-models/get``,
+    ``model-versions/get-download-uri``), so a 404 means the version is not, or no longer, in
+    the registry: ``model_missing``, as for the version lookup. An empty download URI (a 200
+    ``{}``) is ``registry_unusable``: MLflow would make a local repository of the working
+    directory from it."""
+    repo = _registry_read(
+        lambda: get_artifact_repository(f"models:/{REGISTERED_MODEL}/{version}"),
+        missing="model_missing",
+    )
+    target = repo  # followed down as ``download_keeping_transfer_errors`` does
+    while getattr(target, "repo", None) is not None:
+        target = target.repo
+    if not target.artifact_uri:
+        raise Unavailable("registry_unusable")
+    return repo
 
 
 def load_scoring_model(version: str) -> RiskModel:
@@ -475,11 +595,7 @@ def load_scoring_model(version: str) -> RiskModel:
         # Downloaded here rather than by ``load_model("models:/...")`` so that a failed file
         # transfer keeps its type (``download_keeping_transfer_errors``). The model is fully
         # unpickled in memory once loaded, so its directory can go.
-        # Building a ``models:/`` repository resolves the version's download URI in the registry:
-        # a registry read.
-        repo = _registry_read(
-            lambda: get_artifact_repository(f"models:/{REGISTERED_MODEL}/{version}")
-        )
+        repo = _model_repository(version)
         with tempfile.TemporaryDirectory() as tmp:
             local = download_keeping_transfer_errors(repo, "", tmp)
             return mlflow.pyfunc.load_model(local).unwrap_python_model()
@@ -503,6 +619,8 @@ def load_version_bundle(version: str) -> ReferenceBundle:
     client = mlflow.MlflowClient()
     run_id = _model_version(client, version).run_id
     artifact_uri = _tracking_run(client, run_id).info.artifact_uri
+    if not artifact_uri:
+        raise Unavailable("registry_unusable")
     try:
         return load_reference_bundle_at(artifact_uri)
     except Exception as exc:

@@ -115,6 +115,7 @@ monitoring_passes = sa.Table(
     sa.Column("window_end", _TS, primary_key=True),
     sa.Column("kind", sa.Text, primary_key=True),
     sa.Column("model_version", sa.Text, nullable=False),
+    sa.Column("n_entries", sa.Integer, nullable=False),
     sa.Column("status", sa.Text, nullable=False),
     sa.Column("details", _JSON, nullable=False, default=dict),
 )
@@ -546,6 +547,8 @@ def drift_pass(engine, prepared, references: dict) -> None:
                     monitoring_window_rows.c.window_end == prepared.window_end
                 )
             ).all()
+        if len(rows) != prepared.n_entries:
+            raise InputUnavailable("window_rows_incomplete")
         current = _features(rows, numerical, categorical, "window_empty", indicators)
     except InputUnavailable as exc:
         logger.warning("window %s: drift unavailable (%s)", prepared.window_end, exc.code)
@@ -605,12 +608,24 @@ def classification_pass(engine, prepared) -> None:
         with engine.connect() as conn:
             rows = conn.execute(
                 sa.select(r.c.score, lab.c.label)
-                .join(
+                .outerjoin(
                     lab, (lab.c.window_end == r.c.window_end) & (lab.c.posting_id == r.c.posting_id)
                 )
                 .where(r.c.window_end == prepared.window_end)
             ).all()
-        labelled = _labelled(rows)
+            # The data pass records the original population even if rows disappeared
+            # before the performance pass was prepared.
+            passes = monitoring_passes
+            original_count = conn.scalar(
+                sa.select(passes.c.n_entries).where(
+                    passes.c.kind == DATA_PASS, passes.c.window_end == prepared.window_end
+                )
+            )
+        if len(rows) != prepared.n_entries or (
+            original_count is not None and len(rows) != original_count
+        ):
+            raise InputUnavailable("window_rows_incomplete")
+        labelled = _labelled([row for row in rows if row.label is not None])
     except InputUnavailable as exc:
         logger.warning("window %s: classification unavailable (%s)", prepared.window_end, exc.code)
         classification_unavailable(engine, prepared, exc.code)
