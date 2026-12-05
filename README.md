@@ -134,6 +134,42 @@ The training flow (`python -m jerisk.training.flow --register`) is a Prefect flo
 
 Run `docker compose down` to stop the stack and preserve its data. Adding `-v` removes the project volumes, including both databases, model artifacts, Prefect history and the downloaded ledger.
 
+## Tests
+
+CI runs these commands (`.github/workflows/ci.yml`), in three parallel jobs behind the single required `ci` check. Run them from the repository root with Python 3.11.
+
+```bash
+# Lint and unit tests (job "lint and unit tests")
+pip install -e ".[dev]"
+ruff check .
+ruff format --check .
+pytest -m "not integration"
+docker run --rm -v "$PWD/prometheus/tests:/tests:ro" --entrypoint promtool \
+  prom/prometheus:v3.16.0 test rules /tests/api-alerts.test.yml
+
+# Monitoring image tests (job "monitoring image tests")
+docker build --target test -t jerisk-monitoring:test monitoring
+docker run --rm jerisk-monitoring:test
+
+# Integration tests (job "integration tests")
+docker compose -f docker-compose.ci.yml up -d --wait
+pytest -m integration
+docker compose -f docker-compose.ci.yml down -v
+```
+
+The `docker build` line is the local equivalent of the workflow's `docker/build-push-action` step (context `monitoring`, target `test`, tag `jerisk-monitoring:test`, layer cache aside).
+
+| Test category | Test |
+|---|---|
+| Data validation: required columns present, no missing target | `tests/test_data.py::test_missing_column_fails`, `tests/test_data.py::test_missing_label_fails` |
+| Preprocessing: a known input produces the expected features | `tests/test_features.py::test_known_entry_features` |
+| Model beats a naive baseline | `tests/test_registry.py::test_registered_artifact_beats_random` |
+| Model output: valid range, and one feature moves the score the expected way | `tests/test_registry.py::test_scores_in_unit_interval`, `tests/test_registry.py::test_one_feature_moves_risk` |
+| Drift detection: injected drift is flagged and triggers retraining | `monitoring/tests/test_app.py::test_injected_window_high_drift`, `monitoring/tests/test_app.py::test_clean_window_below_and_injected_window_above_the_threshold`, `tests/test_retraining.py::test_high_drift_triggers`, `tests/test_retraining.py::test_monitoring_submits_once_per_window` |
+| Integration: the API container takes a request | `tests/test_api_integration.py::test_scored_entry_and_prediction_are_stored`, `tests/test_api_integration.py::test_metrics_count_the_requests` (run against the `docker-compose.ci.yml` stack) |
+
+The `monitoring/tests` file runs inside the monitoring image test above, not in `pytest -m "not integration"`.
+
 ## Injecting drift and monitoring
 
 Switch drift on and off with the control file described under [Traffic simulator](#traffic-simulator). The sections below cover the dashboards and alerts, the simulator, the monitoring flow, retraining, and a walk-through of the drift alert.
