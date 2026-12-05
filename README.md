@@ -1,6 +1,6 @@
 # Journal Entry Risk Sampling
 
-The goal: an MLOps system that scores journal entries for audit risk, builds reproducible risk-based samples, and monitors the population, because in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates. **Status: complete.** One `docker compose up` starts a stack that trains, registers and smoke-tests a model, then serves it through a scoring API and a frontend. The frontend also builds reproducible risk-based samples, stored as downloadable working papers. A traffic simulator replays the 2024 ledger through the API, a monitor measures drift, first-digit and model-performance metrics per window, Grafana alerts on a possible manipulation and delivers the notification to a webhook receiver, and a drift alert starts retraining on audit labels that have been released. The retrained model is promoted only if it passes the promotion gate.
+The goal: an MLOps system that scores journal entries for audit risk, builds reproducible risk-based samples, and monitors the population, because in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates. **Status: complete.** One `docker compose up` starts a stack that trains, registers and smoke-tests a model, then serves it through a scoring API and a frontend. The frontend also builds reproducible risk-based samples, stored as downloadable working papers. A traffic simulator replays the 2024 ledger through the API, a monitor measures drift, first-digit and model-performance metrics per window, Grafana alerts on a possible manipulation and delivers the notification to a webhook receiver, and when the same criteria are met the monitoring flow starts retraining on audit labels that have been released. The retrained model is promoted only if it passes the promotion gate.
 
 ## Problem
 
@@ -618,7 +618,7 @@ event counts per process. Repeat decisions increment these counters.
 
 **Flask frontend** (`frontend/app.py`, [localhost:8080](http://localhost:8080)) is the auditor's interface: score an entry, review it with Accept or Overrule and a reason, and [build a sample](#build-a-sample).
 
-**Traffic simulator** (`simulator/`) replays the 2024 ledger through the API at three entries per second, records ground truth after a delay, and can inject manipulated entries on demand. See [Traffic simulator](#traffic-simulator).
+**Traffic simulator** (`simulator/`) replays the 2024 ledger through the API at three entries per second, stores each entry's ground truth right after scoring with a delayed release time (`released_at`), and can inject manipulated entries on demand. See [Traffic simulator](#traffic-simulator).
 
 **Prometheus** (`prometheus/prometheus.yml`) scrapes the API's `/metrics` every 15 seconds. Its alert queries are tested with `promtool` in `prometheus/tests/`.
 
