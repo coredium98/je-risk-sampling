@@ -41,7 +41,7 @@
     .stamp.band-low { color: #2f6b3a; }
     .stamp.band-review { color: #8a6200; border-color: #b8860b; }
     .stamp.band-high { color: #8a1c1c; }
-    .sep { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+    .verdict .sep { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 
     #contributions { margin: 0; padding: 0; list-style-position: inside; font-size: .9rem; }
     #contributions li { padding: .4rem 0; border-bottom: 1px dotted #bdb7a8; overflow: hidden; }
@@ -75,7 +75,7 @@
 {% endif %}
 <div class="workspace">
 {% if result %}
-  <section class="paper result" aria-labelledby="result-title">
+  <section class="result" aria-labelledby="result-title">
     <h2 id="result-title">Risk score</h2>
     <p class="verdict"><span class="score">{{ result.percent }}</span><span class="sep"> &mdash; </span><span class="stamp band-{{ result.band }}">{{ result.label }}</span></p>
     {% if result.contributions is not none %}
