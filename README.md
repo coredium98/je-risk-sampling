@@ -92,7 +92,7 @@ How to read it: [docs/architecture.md](docs/architecture.md).
 
 Run `docker compose up -d` from a clean clone. An `.env` file is optional. The first start downloads and verifies the DIB ledger, runs the training matrix through Prefect, promotes the first model and scores three fixture entries. Follow progress with `docker compose logs -f flows bootstrap`. The bootstrap container exits successfully after printing `je-risk v1 promoted; smoke score ok`.
 
-On the first start, Compose prints `pull access denied` for each image tagged `:local`, then builds it. This is expected: these images are built from the repository and are not published under that tag.
+On the first start, Compose can print `pull access denied` for repository-built images tagged `:local` (in the final clean-clone run: the frontend, monitoring, alert-sink and API images), then builds them. This is expected: these images are not published under that tag.
 
 Allow **15–30 minutes for the first start** because it trains the full matrix with `TRAINING_TRIALS=20` (20 trials per model family and feature tier). On macOS Docker Desktop, the latest clean-clone run, at `7f96f9c` with no `.env` and images built from scratch, took **21 min 12 s** for `docker compose up -d` to return, after the image build, 20 trials per family/tier and promotion. The bootstrap container exited with code 0 after printing the smoke-score line. Later starts reuse a production model with a matching code digest. If the digest differs, bootstrap runs the training deployment once and checks the resulting production version before scoring.
 
