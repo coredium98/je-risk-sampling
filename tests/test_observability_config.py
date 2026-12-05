@@ -416,6 +416,24 @@ def test_population_queries_exclude_unknown_except_in_window_status():
     )
 
 
+def test_population_dashboard_shows_the_api_traffic_panels(dashboard):
+    population = json.loads((PROVISIONING / "dashboards" / "population.json").read_text())
+    ids = [panel["id"] for panel in population["panels"]]
+    assert len(ids) == len(set(ids))
+    assert population["panels"][0]["type"] == "row"
+    assert population["panels"][0]["title"] == "API traffic"
+    by_title = {panel["title"]: panel for panel in population["panels"]}
+    source = {panel["title"]: panel for panel in dashboard["panels"]}
+    for title in ("Request rate", "Latency p50 / p95", "Error rate"):
+        panel = by_title[title]
+        assert panel["datasource"]["uid"] == PROMETHEUS_UID
+        assert [t["expr"] for t in panel["targets"]] == [
+            t["expr"] for t in source[title]["targets"]
+        ]
+        assert panel["fieldConfig"] == source[title]["fieldConfig"]
+        assert all(t["datasource"]["uid"] == PROMETHEUS_UID for t in panel["targets"])
+
+
 def test_contact_point_is_the_alert_sink_webhook():
     config = load_yaml(PROVISIONING / "alerting" / "contact-points.yml")
     [contact_point] = config["contactPoints"]

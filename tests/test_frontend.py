@@ -422,8 +422,9 @@ def test_contributions_are_listed_in_words():
     ]
     html = post_form(with_contributions(items), VALID_FORM).text
     assert "Selected upward factors" in html
-    assert "Entry amount: 1,500.5" in html
-    assert "Round amount (a multiple of 100): yes" in html
+    text = re.sub(r"<[^>]+>", "", html)  # the label and its value sit in separate spans
+    assert "Entry amount: 1,500.5" in text
+    assert "Round amount (a multiple of 100): yes" in text
     assert "Entered on a weekday" in html
     assert "Entered on a weekday: no" not in html
     assert (
@@ -458,7 +459,8 @@ def test_contribution_labels_are_autoescaped():
     html = post_form(
         with_contributions([contribution("Entry <script>alert(1)</script>")]), VALID_FORM
     ).text
-    assert "Entry &lt;script&gt;alert(1)&lt;/script&gt;: 1,500.5" in html
+    text = re.sub(r"<[^>]+>", "", html)  # the label and its value sit in separate spans
+    assert "Entry &lt;script&gt;alert(1)&lt;/script&gt;: 1,500.5" in text
     assert "Entry <script>alert(1)</script>" not in html
 
 
