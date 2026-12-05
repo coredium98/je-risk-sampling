@@ -209,11 +209,12 @@ without any model being loaded. A metric that cannot be computed (for example th
 is `unavailable` on its own, with a reason code. Only a transient failure is retried:
 Postgres unreachable or refusing the connection, a lost connection or a transient SQLSTATE
 (class 08 or 53, 57P01, 57P02, 57P03, 40001, 40P01); the MLflow server, the artifact store or
-the ledger host unreachable, a TLS disconnect (EOF, reset), or the connection lost while a
-response body is received (a chunked or fixed-length body cut short); an HTTP 408, 429 or 5xx
-answer (from the registry, in plain text or JSON, from the artifact store or from the ledger
-host), or a temporary MLflow error code (`TEMPORARILY_UNAVAILABLE`, `DEADLINE_EXCEEDED`,
-`REQUEST_LIMIT_EXCEEDED`, `RESOURCE_EXHAUSTED`). A failed artifact file transfer is judged by
+the ledger host unreachable, a TLS disconnect (an EOF, a close-notify, a reset, a broken pipe
+or a timeout), or the connection lost while a response body is received (a chunked or
+fixed-length body cut short); an HTTP 408, 429 or 5xx answer (from the registry, in plain text
+or JSON, from the artifact store or from the ledger host), or a temporary MLflow error code
+(`TEMPORARILY_UNAVAILABLE`, `DEADLINE_EXCEEDED`, `REQUEST_LIMIT_EXCEEDED`,
+`RESOURCE_EXHAUSTED`). A failed artifact file transfer is judged by
 its own error, which MLflow's download would otherwise hide. Nothing is written and the next
 run starts again from the same window. A connection that fails before any session exists is
 always retried, because nothing can be written without it, not even an `unavailable` row. A
@@ -221,11 +222,14 @@ wrong password or a missing database also arrives this way: psycopg reports it w
 SQLSTATE, like an unreachable server, and does not tell these cases apart. It needs an
 operator to fix the configuration; until then no window can be recorded in that database, and
 the same error is logged on every run. Every other failure is permanent, other database errors
-and HTTP 4xx answers included, and so is every TLS failure that is not a disconnect: the
-window is written once as `unavailable` with a reason code (`model_missing`, `registry_denied`
-for a refused version or run lookup, `tls_untrusted` for a certificate the client does not
-trust, `tls_failed` for any other TLS failure such as an `https://` URL on a plain HTTP port,
-`code_digest_mismatch`, `bundle_missing`, `bundle_invalid`, `model_invalid`, …, or
+and HTTP 4xx answers included, and so is every TLS failure that is not a disconnect, and an
+answer at the registry's address that the MLflow client cannot use: the window is written once
+as `unavailable` with a reason code (`model_missing`, `registry_denied` for a refused version
+or run lookup, `registry_unusable` for a 200 that is not JSON such as a proxy's login page, a
+redirect loop or a download URI no artifact store can read, `tls_untrusted` for a certificate
+the client does not trust, `tls_failed` for any other TLS failure such as an `https://` URL on
+a plain HTTP port, `code_digest_mismatch`, `bundle_missing`, `bundle_invalid`, `model_invalid`,
+…, or
 `processing_failed` for an unexpected error, logged
 with its traceback), and monitoring moves on to the next window. A window that fails while
 it is read or while its scoring version is chosen is written the same way, as
@@ -286,7 +290,11 @@ version of this monitoring schema (its tables exist but `monitoring_references` 
 `indicator_columns` column), run `docker compose down -v` once to recreate the volumes. No
 migration is provided. This deletes the databases and the downloaded ledger, and the next
 start trains again. On a stack started before monitoring was added, the `monitoring` service
-keeps restarting until then.
+keeps restarting until then. On a volume with the earlier schema, the `flows` container fails
+to write the version's reference (SQLSTATE 42703, undefined column, a permanent error): every
+window of 300 entries or more is written `unavailable` with `processing_failed`, the run ends
+Failed, and the next runs do not retry those windows (checked on 2026-12-04 against a
+throwaway Postgres 16 with the earlier `db/init.sql`).
 
 ### Review a score
 
