@@ -1,23 +1,30 @@
 # Architecture
 
-> **Status:** the diagram matches the services in `docker-compose.yml` and the CD workflow, checked at commit
-> `4093222`. The Evidently `monitoring` container and the Prefect `monitoring_flow` are separate nodes.
+> **Status:** the diagram was checked against `docker-compose.yml`, the CD workflow
+> (`.github/workflows/cd.yml`) and the code at commit `33eb4ae`. The Evidently `monitoring` container and the Prefect `monitoring_flow` are separate nodes.
 
 The diagram lives in one place only, the [README's Architecture section](../README.md#architecture), so the two views
 cannot drift.
 
 ## How to read it
 
-- **A user's request (arrows 1–5):** Auditor → Frontend → `POST /score` on the Model API → the API calls the
-  model it holds in memory (an immutable registry version, loaded at start and swapped on refresh — no registry
-  call per request) → the score and band go back to the frontend; the raw entry and the prediction are logged
-  to PostgreSQL. Prometheus scrapes the API's `/metrics`.
+- **A user's request (arrows 1–5):** Auditor → Frontend → `POST /score?explain=true` on the Model API → the API
+  calls the model it holds in memory (an immutable registry version, loaded at start and swapped on refresh — no
+  registry call per request) → the score, the band and up to three upward factors (TreeSHAP) go back to the
+  frontend; the raw entry and the prediction are logged to PostgreSQL. The frontend also calls `POST /sample`,
+  `POST /feedback` and `GET /sample/{id}.md` on the API (the unnumbered arrow). Prometheus scrapes the API's
+  `/metrics`.
+- **Bootstrap:** `bootstrap` reads the registry's `production` alias and the model's code digest. If no
+  matching model is there it runs the training deployment once. It then loads the production model and scores
+  three fixture entries as a smoke test.
 - **Training:** the Prefect `training_flow` downloads the DIB ledger from Zenodo (checksum-verified),
   runs the experiments tracked in MLflow, registers the selected run's model artifact and promotes it to the
   `production` alias behind a promotion gate.
 - **Monitoring and drift:** the simulator replays 2024 entries (optionally with injected
-  manipulation) and releases their ground truth after a fieldwork delay. Two components share the
-  work. The Prefect `monitoring_flow` (`flows` container, `jerisk.monitoring.flow`) closes the
+  manipulation), reading the ledger from the same download cache as the `flows` container (the shared
+  `dib-cache` volume), and releases their ground truth after a fieldwork delay. Two components share the
+  work. The monitoring flow takes the model version and its reference bundle from the registry, and the
+  frozen 2023 holdout from the ledger cache (for calibration). The Prefect `monitoring_flow` (`flows` container, `jerisk.monitoring.flow`) closes the
   windows and prepares them in PostgreSQL: the data and performance passes, each window's entries
   and features, the version's reference and calibration, the first-digit test against the 2023
   reference bundle, and the released labels. The `monitoring` container (Evidently,
