@@ -15,8 +15,10 @@ Run on the full DIB data with ``python -m jerisk.training.flow --n-trials N``; a
 import argparse
 import logging
 import os
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import mlflow
@@ -39,16 +41,24 @@ from jerisk.evaluation.topk import (
     topk_recall,
 )
 from jerisk.features.build import ReferenceStats, build_entry_features, entry_labels, fit_reference
+from jerisk.monitoring.metrics import to_utc
 from jerisk.monitoring.rules import (
-    CLAIMED,
+    CLAIMED_AT_TAG,
+    EVENT_TAG,
     TRAINED,
+    TRAINING,
     NoReleasedLabels,
-    RetrainingEventInvalid,
     RetrainingEventNotClaimed,
+    RetrainingEventRefused,
+    claim_stamp,
+    confirm_ownership,
     mark_failed,
     mark_trained,
     read_event,
+    refusal_code,
+    release_ownership,
     released_training_lines,
+    take_ownership,
 )
 from jerisk.registry import build_reference_bundle, register_and_promote
 from jerisk.training.models import (
@@ -72,6 +82,13 @@ TIER_SETS: tuple[str, ...] = ("R", "RT", "RTJ")
 LOCAL_TRACKING_URI = "sqlite:///mlruns-local/mlflow.db"
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "jerisk"
 SEED = 42
+# Retraining (Task 9b): reads of the released labels tried at most this many times after a
+# transient error, waiting READ_BACKOFF_SEC * attempt between tries.
+READ_ATTEMPTS = 3
+READ_BACKOFF_SEC = 1.0
+# The worker's clock for claim expiry and its event timestamps: None is the database clock
+# (``jerisk.monitoring.rules.reference_time``); tests set a fixed clock.
+RETRAINING_CLOCK: Callable[[], datetime] | None = None
 
 # Scores the validation entries of fold ``i`` from a model fitted on its fitting entries.
 ScoreFn = Callable[[int], pd.Series]
@@ -475,6 +492,8 @@ def training_flow(
     extra_audited_lines: pd.DataFrame | None = None,
     n_trials: int = 20,
     retraining_event_id: int | None = None,
+    claimed_at: datetime | None = None,
+    attempt: int = 1,
 ) -> TrainingOutcome:
     """Matrix, selection, packaging, registration and promotion, in one Prefect flow.
 
@@ -484,20 +503,13 @@ def training_flow(
     (extras carry no JET flags), and the two baselines are fixed 2023 reference points that
     never receive them. The frozen holdout never changes. Every top-level run is tagged
     ``training_lines`` and ``extra_audited_entries`` (0 where extras are not used), and runs
-    that used them also ``extra_audited_data_sha``. The tracking location comes from ``MLFLOW_TRACKING_URI``.
+    that used them also ``extra_audited_data_sha``. The tracking location comes from
+    ``MLFLOW_TRACKING_URI``.
 
-    ``retraining_event_id`` (Task 9b, set by the monitoring flow through the ``training``
-    deployment; deployment parameters are JSON) names a ``claimed`` row of
-    ``retraining_events`` in ``JERISK_DATABASE_URL``. The extra audited lines are then the
-    stored entries whose labels were released by the event's ``claimed_at``
-    (``released_training_lines``), and the outcome is recorded on the event: ``trained`` with
-    the run, the new version and whether it was promoted, or ``failed`` with the literal code
-    ``training_failed`` (the error is re-raised). When no label was released by the claim,
-    nothing is trained: the event is ``failed`` with ``no_released_labels`` and
-    ``NoReleasedLabels`` is raised. If the event left ``claimed`` before the outcome is
-    written, ``RetrainingEventNotClaimed`` (code ``retraining_event_not_claimed``) is raised.
-    An unknown or not ``claimed`` event trains nothing and raises ``RetrainingEventInvalid``
-    (code ``retraining_event_invalid``).
+    ``retraining_event_id``, ``claimed_at`` and ``attempt`` (Task 9b, set by the monitoring
+    flow through the ``training`` deployment; deployment parameters are JSON, so
+    ``claimed_at`` arrives as an ISO string) name one attempt of a row of ``retraining_events``
+    in ``JERISK_DATABASE_URL``; see ``_retrain``.
 
     Single writer: run one ``training_flow`` per registered model at a time (see
     ``register_and_promote``).
@@ -506,49 +518,131 @@ def training_flow(
         return _train(data_path, extra_audited_lines, n_trials)
     if extra_audited_lines is not None:
         raise ValueError("pass extra_audited_lines or retraining_event_id, not both")
+    if claimed_at is None:
+        raise ValueError("retraining_event_id needs its claimed_at")
     engine = sa.create_engine(os.environ["JERISK_DATABASE_URL"], pool_pre_ping=True)
     try:
-        return _retrain(engine, retraining_event_id, data_path, n_trials)
+        return _retrain(engine, retraining_event_id, claimed_at, attempt, data_path, n_trials)
     finally:
         engine.dispose()
 
 
+def _current_flow_run_id() -> str | None:
+    """This Prefect flow run's id (``prefect.runtime.flow_run.id``), None outside a run."""
+    from prefect.runtime import flow_run
+
+    return flow_run.id
+
+
 def _retrain(
-    engine: sa.Engine, event_id: int, data_path: Path | None, n_trials: int
+    engine: sa.Engine,
+    event_id: int,
+    claimed_at: datetime,
+    attempt: int,
+    data_path: Path | None,
+    n_trials: int,
+    *,
+    flow_run_id: str | None = None,
 ) -> TrainingOutcome:
-    """Train on the lines released by the event's claim, and record the outcome on it."""
+    """Train one attempt of a retraining event on the lines released by its claim, and record
+    the outcome on it.
+
+    Ownership: before reading any data, the worker takes the event in one conditional UPDATE
+    (``take_ownership``: ``claimed`` or ``submitted``, this ``claimed_at`` and ``attempt``,
+    claim not expired) and becomes ``training`` with its own flow run id. Otherwise it trains
+    nothing and raises ``RetrainingEventRefused`` with the literal code ``refusal_code``
+    returns (``retraining_event_invalid``, ``retraining_event_already_started``,
+    ``retraining_event_superseded``, ``claim_expired``).
+
+    Data: the extra audited lines are the stored entries whose labels were released by
+    ``claimed_at`` (``released_training_lines``). A transient read error is retried up to
+    ``READ_ATTEMPTS`` times; if it persists, the event goes back to ``submitted``
+    (``release_ownership``) and the error is raised, so the monitoring flow resubmits the next
+    attempt with the same cutoff. A permanent read error marks the event ``failed`` with
+    ``training_failed``. No released label: ``failed`` with ``no_released_labels`` and
+    ``NoReleasedLabels``.
+
+    Registration: once the matrix has selected its run, and again just before registration,
+    the worker checks it still owns the event and records the MLflow run on it
+    (``confirm_ownership``); if not, nothing is registered and ``retraining_event_superseded``
+    is raised. The run and the registered version are tagged ``retraining_event_id`` and
+    ``retraining_claimed_at``, so the monitoring flow can find the version if the final write
+    is lost. A training error marks the event ``failed`` with ``training_failed`` (re-raised).
+
+    Outcome: ``trained`` with the run, the new version and whether it was promoted, written
+    once and retried once after a transient error. If that write still fails, the error is
+    raised and the monitoring flow records the outcome from MLflow later. If the event left
+    ``training`` meanwhile and was not trained by this run, ``RetrainingEventNotClaimed``
+    (``retraining_event_not_claimed``) is raised.
+    """
     # Imported here: jerisk.monitoring.flow imports this module.
-    from jerisk.monitoring.flow import write_retrying_once
+    from jerisk.monitoring.flow import _is_transient, write_retrying_once
 
-    with engine.connect() as conn:
-        event = read_event(conn, event_id)
-    if event is None or event.state != CLAIMED:
-        raise RetrainingEventInvalid(event_id)
+    clock = RETRAINING_CLOCK
+    claimed_at = to_utc(claimed_at)
+    own = flow_run_id or _current_flow_run_id()
+    if own is None:
+        raise ValueError("a retraining run needs its Prefect flow run id")
+    with engine.begin() as conn:
+        owned = take_ownership(conn, event_id, claimed_at, attempt, own, clock=clock)
+    if not owned:
+        with engine.begin() as conn:
+            code = refusal_code(conn, event_id, claimed_at, attempt, clock=clock)
+        logger.warning("retraining event %d attempt %d refused: %s", event_id, attempt, code)
+        raise RetrainingEventRefused(event_id, code)
 
-    def fail(code: str) -> None:
-        """Mark the event failed with ``code``; a failure to do so is logged, never raised,
-        so the error that ended training stays the one the run reports."""
+    def write(change: Callable[[sa.Connection], bool], what: str) -> None:
+        """A state change; a failure to write it is logged, never raised, so the error that
+        ended training stays the one the run reports."""
         try:
-            write_retrying_once(engine, lambda conn: mark_failed(conn, event_id, code))
+            write_retrying_once(engine, change)
         except Exception:
             logger.exception(
-                "retraining event %d could not be marked failed (%s); it stays claimed until "
-                "its claim expires",
+                "retraining event %d could not be %s; it stays training until reconciled",
                 event_id,
-                code,
+                what,
             )
 
-    try:
-        with engine.connect() as conn:
-            extra = released_training_lines(conn, event.claimed_at)
-    except Exception:
-        fail("training_failed")
-        raise
+    def fail(code: str) -> None:
+        write(
+            lambda conn: mark_failed(
+                conn, event_id, code, states=(TRAINING,), flow_run_id=own, clock=clock
+            ),
+            f"marked failed ({code})",
+        )
+
+    for read in range(1, READ_ATTEMPTS + 1):
+        try:
+            with engine.connect() as conn:
+                extra = released_training_lines(conn, claimed_at)
+            break
+        except Exception as exc:
+            if not _is_transient(exc):
+                fail("training_failed")
+                raise
+            if read == READ_ATTEMPTS:
+                logger.warning("retraining event %d: released labels unreadable", event_id)
+                write(lambda conn: release_ownership(conn, event_id, own), "released")
+                raise
+            logger.warning("retraining event %d: label read failed, retrying", event_id)
+            time.sleep(READ_BACKOFF_SEC * read)
     if extra.empty:
         fail("no_released_labels")
         raise NoReleasedLabels(event_id)
+
+    def guard(run_id: str) -> None:
+        confirmed = write_retrying_once(
+            engine, lambda conn: confirm_ownership(conn, event_id, own, run_id, clock=clock)
+        )
+        if not confirmed:
+            logger.warning("retraining event %d: ownership lost, not registering", event_id)
+            raise RetrainingEventRefused(event_id, "retraining_event_superseded")
+
+    tags = {EVENT_TAG: str(event_id), CLAIMED_AT_TAG: claim_stamp(claimed_at)}
     try:
-        outcome = _train(data_path, extra, n_trials)
+        outcome = _train(data_path, extra, n_trials, guard=guard, version_tags=tags)
+    except RetrainingEventRefused:
+        raise
     except Exception:
         fail("training_failed")
         raise
@@ -564,17 +658,24 @@ def _retrain(
         lambda conn: mark_trained(
             conn,
             event_id,
+            flow_run_id=own,
             run_id=outcome.run_id,
             new_version=outcome.version,
             promoted=outcome.promoted,
+            clock=clock,
         ),
     )
     if not recorded:
         # A retried write finds the event already trained when the first attempt committed
-        # but its answer was lost; that outcome is this run's, so it is recorded.
+        # but its reply was lost; that outcome is this run's, so it is accepted.
         with engine.connect() as conn:
             current = read_event(conn, event_id)
-        if current is not None and current.state == TRAINED and current.run_id == outcome.run_id:
+        if (
+            current is not None
+            and current.state == TRAINED
+            and current.run_id == outcome.run_id
+            and current.new_version == outcome.version
+        ):
             logger.info(
                 "retraining event %d was already recorded as trained by this run (run_id=%s)",
                 event_id,
@@ -582,7 +683,7 @@ def _retrain(
             )
             return outcome
         logger.error(
-            "retraining event %d left 'claimed' before its outcome was recorded "
+            "retraining event %d left 'training' before its outcome was recorded "
             "(run_id=%s version=%s)",
             event_id,
             outcome.run_id,
@@ -593,8 +694,19 @@ def _retrain(
 
 
 def _train(
-    data_path: Path | None, extra_audited_lines: pd.DataFrame | None, n_trials: int
+    data_path: Path | None,
+    extra_audited_lines: pd.DataFrame | None,
+    n_trials: int,
+    *,
+    guard: Callable[[str], None] | None = None,
+    version_tags: dict[str, str] | None = None,
 ) -> TrainingOutcome:
+    """The matrix, the final fit, registration and the gate.
+
+    ``guard(run_id)``, when given, is called once the selected run is known and again just
+    before registration; it raises to stop before anything is registered. ``version_tags`` are
+    set on the selected run as soon as it is known and on the registered version at creation.
+    """
     lines = load_ledger(data_path if data_path is not None else fetch_dib(DEFAULT_CACHE_DIR))
     train, holdout, _ = holdout_split(split_by_year(lines)[0])  # frozen holdout, fixed seed
     base_tags = {"training_lines": "2023 training part", "extra_audited_entries": "0"}
@@ -625,11 +737,19 @@ def _train(
             run_tags=extra_tags,
         )
     best = select_best(results)
+    if guard is not None:
+        guard(best.run_id)
+    if version_tags:
+        client = mlflow.MlflowClient()
+        for key, value in version_tags.items():
+            client.set_tag(best.run_id, key, value)
     model = fit_risk_model(fit_lines, best.family, best.tiers, best_params(best.run_id), SEED)
     bundle = build_reference_bundle(fit_lines, holdout, model)
     random_rate = results["baseline_random"].holdout_topk_hit_rate
+    if guard is not None:
+        guard(best.run_id)
     version, promoted, reason = register_and_promote(
-        best.run_id, model, bundle, holdout, random_rate
+        best.run_id, model, bundle, holdout, random_rate, version_tags=version_tags
     )
     return TrainingOutcome(
         version=version,

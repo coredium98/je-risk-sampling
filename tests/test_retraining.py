@@ -3,6 +3,8 @@
 The rule mirrors the "Possible manipulation — investigate" population alert. Its drift rows
 come from the ``monitoring`` container (Evidently), so these SQLite tests write the monitoring
 rows the rule reads directly; ``run_once`` exercises the hook at the end of a monitoring run.
+Prefect and the MLflow registry lookup are replaced by ``FakePrefect`` and plain functions,
+except in the tests that run ``training_flow`` against a temporary MLflow store.
 """
 
 import threading
@@ -10,11 +12,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
+import httpx
 import mlflow
 import pandas as pd
 import pytest
 import sqlalchemy as sa
 from conftest import FIXTURE
+from prefect.exceptions import ObjectNotFound
 from test_monitoring_metrics import (
     LABEL_DELAY,
     T0,
@@ -29,7 +33,7 @@ from test_monitoring_metrics import (
 )
 
 from jerisk.data.schema import TRAINING_COLUMNS, DataValidationError, validate_ledger
-from jerisk.monitoring import tables
+from jerisk.monitoring import rules, tables
 from jerisk.monitoring.metrics import to_utc
 from jerisk.monitoring.rules import (
     ALERT_MAX_AGE,
@@ -38,14 +42,18 @@ from jerisk.monitoring.rules import (
     CLAIM_EXPIRY,
     CLAIM_LOCK_KEY,
     COOLDOWN,
+    MAX_ATTEMPTS,
     ClaimedEvent,
     NoReleasedLabels,
-    RetrainingEventInvalid,
+    RetrainingEventRefused,
     claim_window,
+    decide_and_claim,
     mark_failed,
+    mark_submitted,
     mark_trained,
     released_training_lines,
     should_retrain,
+    take_ownership,
 )
 from jerisk.training.flow import training_flow
 
@@ -55,13 +63,14 @@ FIXTURES = (bundle, engine, model, parts, run_once, stream)
 W = T0  # the window judged by most tests (a 5-minute boundary)
 NOW = W + timedelta(minutes=2)
 N_TRIALS = 2
+TRANSIENT_DB = sa.exc.OperationalError("SELECT 1", {}, Exception("connection refused"))
 
 
 # --- seeding the rows the rule reads ------------------------------------------------------
 
 
-def seed_window(
-    engine,
+def seed_window_rows(
+    conn,
     end: datetime,
     *,
     version="1",
@@ -72,52 +81,56 @@ def seed_window(
     digit: str | None = None,
     performance=True,
 ):
+    passes = [{"kind": "data", "status": status}]
+    if performance:
+        passes.append({"kind": "performance", "status": "ok"})
+    for p in passes:
+        conn.execute(
+            tables.monitoring_passes.insert(),
+            {
+                "window_end": end,
+                "kind": p["kind"],
+                "window_start": end - timedelta(minutes=5),
+                "model_version": version,
+                "status": p["status"],
+                "n_entries": n,
+                "prepared_at": end,
+                "details": {},
+            },
+        )
+    if drift is not None:
+        conn.execute(
+            tables.monitoring_metrics.insert(),
+            {
+                "window_end": end,
+                "kind": "drift",
+                "metric": "drift_share",
+                "value": drift,
+                "status": drift_status,
+                "details": {"model_version": version},
+            },
+        )
+    if digit is not None:
+        conn.execute(
+            tables.monitoring_metrics.insert(),
+            {
+                "window_end": end,
+                "kind": "data",
+                "metric": "digit_mad",
+                "value": 0.02,
+                "status": digit,
+                "details": {"alerts": False},
+            },
+        )
+
+
+def seed_window(engine, end: datetime, **kwargs):
     """A data pass at ``end``; its drift row unless ``drift`` is None; optional digit row.
 
     ``performance`` also writes its performance pass, so a monitoring run leaves it alone.
     """
     with engine.begin() as conn:
-        passes = [{"kind": "data", "status": status}]
-        if performance:
-            passes.append({"kind": "performance", "status": "ok"})
-        for p in passes:
-            conn.execute(
-                tables.monitoring_passes.insert(),
-                {
-                    "window_end": end,
-                    "kind": p["kind"],
-                    "window_start": end - timedelta(minutes=5),
-                    "model_version": version,
-                    "status": p["status"],
-                    "n_entries": n,
-                    "prepared_at": end,
-                    "details": {},
-                },
-            )
-        if drift is not None:
-            conn.execute(
-                tables.monitoring_metrics.insert(),
-                {
-                    "window_end": end,
-                    "kind": "drift",
-                    "metric": "drift_share",
-                    "value": drift,
-                    "status": drift_status,
-                    "details": {"model_version": version},
-                },
-            )
-        if digit is not None:
-            conn.execute(
-                tables.monitoring_metrics.insert(),
-                {
-                    "window_end": end,
-                    "kind": "data",
-                    "metric": "digit_mad",
-                    "value": 0.02,
-                    "status": digit,
-                    "details": {"alerts": False},
-                },
-            )
+        seed_window_rows(conn, end, **kwargs)
 
 
 def seed_threshold(engine, *, version="1", value: float | None = 0.3, status="ok", alerts=True):
@@ -140,11 +153,11 @@ def seed_threshold(engine, *, version="1", value: float | None = 0.3, status="ok
         )
 
 
-def drifted(engine, drift=0.5, **kwargs):
-    """Two consecutive windows of version 1, the latest drifted above a 0.3 threshold."""
-    seed_window(engine, W - timedelta(minutes=5), drift=0.1)
-    seed_window(engine, W, drift=drift, **kwargs)
-    seed_threshold(engine)
+def drifted(engine, drift=0.5, *, end=W, version="1", **kwargs):
+    """Two consecutive windows of ``version``, the latest drifted above a 0.3 threshold."""
+    seed_window(engine, end - timedelta(minutes=5), drift=0.1, version=version)
+    seed_window(engine, end, drift=drift, version=version, **kwargs)
+    seed_threshold(engine, version=version)
 
 
 def decide(engine, now=NOW):
@@ -159,19 +172,113 @@ def claim(engine, window_end, at, reasons=("drift_above_threshold",)):
     return None if claimed is None else claimed.id
 
 
+def start(engine, event_id, at, flow_run_id="run-1"):
+    """The worker takes ownership of the event, with the clock reading ``at``."""
+    row = event(engine, event_id)
+    with engine.begin() as conn:
+        return take_ownership(
+            conn, event_id, to_utc(row["claimed_at"]), row["attempt"], flow_run_id, clock=lambda: at
+        )
+
+
+def train_event(engine, event_id, at, *, run_id="r", new_version="2", promoted=False):
+    """Move a claimed event through ``training`` to ``trained``, dated ``at``."""
+    assert start(engine, event_id, at)
+    with engine.begin() as conn:
+        assert mark_trained(
+            conn,
+            event_id,
+            flow_run_id="run-1",
+            run_id=run_id,
+            new_version=new_version,
+            promoted=promoted,
+            clock=lambda: at,
+        )
+
+
 def rows(engine, table):
     with engine.connect() as conn:
         return conn.execute(sa.select(table)).mappings().all()
 
 
 def events(engine):
+    e = tables.retraining_events
     with engine.connect() as conn:
-        return conn.execute(sa.select(tables.retraining_events)).mappings().all()
+        return conn.execute(sa.select(e).order_by(e.c.id)).mappings().all()
 
 
 def event(engine, event_id):
     (row,) = [e for e in events(engine) if e["id"] == event_id]
     return row
+
+
+def decision_errors(engine):
+    return rows(engine, tables.retraining_decision_errors)
+
+
+def http_error(status: int) -> httpx.HTTPStatusError:
+    request = httpx.Request("POST", "http://prefect/api/deployments/x/create_flow_run")
+    return httpx.HTTPStatusError(
+        str(status), request=request, response=httpx.Response(status, request=request)
+    )
+
+
+class FakePrefect:
+    """The training deployment: one flow run per idempotency key, as the Prefect server does.
+
+    ``before`` errors are raised before the run is created (nothing accepted); ``after`` errors
+    after it (the run exists, the reply is lost)."""
+
+    def __init__(self):
+        self.runs: dict[str, str] = {}
+        self.states: dict[str, str] = {}
+        self.calls: list[ClaimedEvent] = []
+        self.before: list[Exception] = []
+        self.after: list[Exception] = []
+
+    def submit(self, claimed: ClaimedEvent) -> str:
+        from jerisk.monitoring.flow import training_idempotency_key
+
+        self.calls.append(claimed)
+        if self.before:
+            raise self.before.pop(0)
+        key = training_idempotency_key(claimed)
+        if key not in self.runs:
+            self.runs[key] = f"run-{len(self.runs) + 1}"
+            self.states[self.runs[key]] = "SCHEDULED"
+        if self.after:
+            raise self.after.pop(0)
+        return self.runs[key]
+
+    def state(self, flow_run_id: str) -> str | None:
+        return self.states.get(flow_run_id)
+
+
+def no_version(event_id, claimed_at):
+    return None
+
+
+def step(engine, prefect, at, find_version=no_version):
+    """``retraining_step`` with the clock reading ``at``; the event id claimed, if any."""
+    from jerisk.monitoring.flow import retraining_step
+
+    return retraining_step(
+        engine,
+        prefect.submit,
+        clock=lambda: at,
+        read_flow_run_state=prefect.state,
+        find_event_version=find_version,
+    )
+
+
+def hooks(prefect, at, find_version=no_version):
+    """The retraining keyword arguments of ``run_once``."""
+    return {
+        "submit_training": prefect.submit,
+        "retraining_clock": lambda: at,
+        "read_flow_run_state": prefect.state,
+        "find_event_version": find_version,
+    }
 
 
 # --- the rule mirrors the population alert ----------------------------------------------
@@ -255,7 +362,6 @@ def test_newer_unmeasured_window_is_skipped(engine):
 
 def test_unknown_version_and_missing_threshold_do_not_trigger(engine):
     from jerisk.monitoring import flow as flow_module
-    from jerisk.monitoring import rules
 
     assert rules.UNKNOWN_MODEL_VERSION == flow_module.UNKNOWN_MODEL_VERSION
     seed_window(engine, W - timedelta(minutes=5), version="unknown")
@@ -289,6 +395,39 @@ def test_window_without_ok_drift_is_not_measured(engine):
     assert decide(engine).reasons == ["no_measured_window"]
 
 
+# --- finding 1: the decision is made at claim time, inside the lock ----------------------
+
+
+def test_decide_and_claim_judges_at_the_claim_clock(engine):
+    drifted(engine)
+    with engine.connect() as conn:
+        decision, claimed = decide_and_claim(conn, clock=lambda: NOW)
+    assert decision.trigger and claimed is not None
+    row = event(engine, claimed.id)
+    assert (row["state"], row["attempt"]) == ("claimed", 1)
+    assert to_utc(row["claimed_at"]) == NOW == claimed.claimed_at
+    assert claimed.attempt == 1
+
+
+def test_measurement_expired_by_claim_time_is_not_claimed(engine):
+    """The window was fresh when the run started, but stale when the claim is decided."""
+    drifted(engine)
+    assert decide(engine, NOW).trigger
+    prefect = FakePrefect()
+    assert step(engine, prefect, W + ALERT_MAX_AGE + timedelta(microseconds=1)) is None
+    assert (events(engine), prefect.calls) == ([], [])
+
+
+def test_newer_normal_measurement_by_claim_time_is_not_claimed(engine):
+    """A newer normal window measured after the run started clears the decision."""
+    drifted(engine)
+    seed_window(engine, W + timedelta(minutes=5), drift=0.1)
+    assert decide(engine, NOW).trigger  # at the run's start the newer window did not exist yet
+    prefect = FakePrefect()
+    assert step(engine, prefect, W + timedelta(minutes=6)) is None
+    assert (events(engine), prefect.calls) == ([], [])
+
+
 # --- the claim and the cooldown -----------------------------------------------------------
 
 
@@ -296,19 +435,21 @@ def test_cooldown_blocks_second_claim(engine):
     first = claim(engine, W, NOW)
     assert first is not None
     assert claim(engine, W + timedelta(minutes=5), NOW + timedelta(minutes=5)) is None
-    with engine.begin() as conn:
-        assert mark_trained(
-            conn,
-            first,
-            clock=lambda: NOW + timedelta(minutes=10),
-            run_id="r1",
-            new_version="2",
-            promoted=False,
-        )
+    train_event(engine, first, NOW + timedelta(minutes=10))
     # Trained 10 minutes ago: still within the 15-minute cooldown.
     assert claim(engine, W + timedelta(minutes=15), NOW + timedelta(minutes=20)) is None
     later = claim(engine, W + timedelta(minutes=25), NOW + timedelta(minutes=26))
     assert later is not None and later != first
+
+
+@pytest.mark.parametrize("state", ["submitted", "training"])
+def test_submitted_and_training_events_block_like_claimed(engine, state):
+    first = claim(engine, W, NOW)
+    with engine.begin() as conn:
+        conn.execute(tables.retraining_events.update().values(state=state, flow_run_id="run-1"))
+    assert claim(engine, W + timedelta(minutes=5), NOW + timedelta(minutes=59)) is None
+    assert claim(engine, W + timedelta(minutes=60), NOW + CLAIM_EXPIRY) is not None
+    assert event(engine, first)["state"] == state
 
 
 def test_failed_event_within_cooldown_blocks(engine):
@@ -363,13 +504,19 @@ def test_same_window_claimed_once(engine):
     assert len(events(engine)) == 1
 
 
-def test_mark_only_moves_a_claimed_event(engine):
+def test_mark_only_moves_an_event_in_the_expected_state(engine):
     first = claim(engine, W, NOW)
     with engine.begin() as conn:
-        assert mark_failed(conn, first, "submit_failed", clock=lambda: NOW)
-        assert not mark_trained(
-            conn, first, clock=lambda: NOW, run_id="r", new_version="2", promoted=True
+        assert not mark_trained(  # trained only from training, by its own flow run
+            conn,
+            first,
+            flow_run_id="run-1",
+            clock=lambda: NOW,
+            run_id="r",
+            new_version="2",
+            promoted=True,
         )
+        assert mark_failed(conn, first, "submit_failed", clock=lambda: NOW)
         assert not mark_failed(conn, first, "training_failed", clock=lambda: NOW)
         assert not mark_failed(conn, 999, "training_failed", clock=lambda: NOW)
     assert event(engine, first)["reasons"] == ["drift_above_threshold", "submit_failed"]
@@ -377,13 +524,12 @@ def test_mark_only_moves_a_claimed_event(engine):
 
 def test_claim_at_exact_cooldown_and_expiry_boundaries(engine):
     """Strict ``>``: an event exactly ``COOLDOWN`` / ``CLAIM_EXPIRY`` old no longer blocks."""
-    first = claim(engine, W, NOW)
+    claim(engine, W, NOW)
     assert claim(engine, W + timedelta(minutes=5), NOW + CLAIM_EXPIRY) is not None
     with engine.begin() as conn:
         conn.execute(tables.retraining_events.delete())
     first = claim(engine, W, NOW)
-    with engine.begin() as conn:
-        mark_trained(conn, first, clock=lambda: NOW, run_id="r", new_version="2", promoted=False)
+    train_event(engine, first, NOW)
     assert claim(engine, W + timedelta(minutes=5), NOW + COOLDOWN - timedelta(seconds=1)) is None
     assert claim(engine, W + timedelta(minutes=10), NOW + COOLDOWN) is not None
 
@@ -391,15 +537,7 @@ def test_claim_at_exact_cooldown_and_expiry_boundaries(engine):
 def test_event_finished_after_the_runs_now_blocks(engine):
     """Training that finished while a monitoring run was busy still starts the cooldown."""
     first = claim(engine, W, NOW - timedelta(minutes=30))
-    with engine.begin() as conn:
-        mark_trained(
-            conn,
-            first,
-            clock=lambda: NOW + timedelta(seconds=30),
-            run_id="r",
-            new_version="2",
-            promoted=False,
-        )
+    train_event(engine, first, NOW + timedelta(seconds=30))
     assert claim(engine, W + timedelta(minutes=5), NOW) is None
 
 
@@ -485,65 +623,179 @@ def test_no_released_labels_gives_empty_lines_with_the_columns(engine):
 
 def test_monitoring_submits_once_per_window(engine, run_once):
     drifted(engine, digit="fail")
-    submitted: list[ClaimedEvent] = []
-    first = run_once(engine, NOW, submit_training=submitted.append)
-    second = run_once(engine, NOW + timedelta(minutes=1), submit_training=submitted.append)
+    prefect = FakePrefect()
+    later = NOW + timedelta(minutes=1)
+    first = run_once(engine, NOW, **hooks(prefect, NOW))
+    second = run_once(engine, later, **hooks(prefect, later))
     (row,) = events(engine)
-    assert [c.id for c in submitted] == [row["id"]]
-    assert submitted[0].claimed_at == to_utc(row["claimed_at"])
+    assert [c.id for c in prefect.calls] == [row["id"]]
+    assert prefect.calls[0].claimed_at == to_utc(row["claimed_at"])
+    assert prefect.calls[0].attempt == 1
     assert (first.retraining_event, second.retraining_event) == (row["id"], None)
-    assert row["state"] == "claimed"
+    assert (row["state"], row["flow_run_id"]) == ("submitted", "run-1")
+    assert to_utc(row["submitted_at"]) == NOW
     assert row["reasons"] == ["drift_above_threshold", "digit_fail"]
     assert pd.Timestamp(row["window_end"]).tz_localize(None) == pd.Timestamp(W).tz_localize(None)
 
 
 def test_monitoring_without_trigger_claims_nothing(engine, run_once):
     drifted(engine, drift=0.1)
-    submitted: list[ClaimedEvent] = []
-    result = run_once(engine, NOW, submit_training=submitted.append)
-    assert (result.retraining_event, submitted, events(engine)) == (None, [], [])
+    prefect = FakePrefect()
+    result = run_once(engine, NOW, **hooks(prefect, NOW))
+    assert (result.retraining_event, prefect.calls, events(engine)) == (None, [], [])
 
 
-def test_submit_failure_marks_event_failed(engine, run_once):
+# --- finding 2: submission with reconciliation ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        lambda: ObjectNotFound(http_exc=http_error(404)),
+        lambda: http_error(422),
+        lambda: http_error(403),
+    ],
+    ids=["deployment_missing", "422", "403"],
+)
+def test_definitive_refusal_marks_submit_failed(engine, run_once, refusal):
     drifted(engine)
-
-    def refuse(claimed):
-        raise RuntimeError("Prefect API unreachable")
-
-    result = run_once(engine, NOW, submit_training=refuse)  # the monitoring run does not fail
+    prefect = FakePrefect()
+    prefect.before.append(refusal())
+    result = run_once(engine, NOW, **hooks(prefect, NOW))  # the monitoring run does not fail
     (row,) = events(engine)
     assert result.retraining_event == row["id"]
     assert row["state"] == "failed" and row["finished_at"] is not None
     assert row["reasons"] == ["drift_above_threshold", "submit_failed"]
 
 
+@pytest.mark.parametrize(
+    "outage",
+    [
+        lambda: httpx.ConnectError("connection refused"),
+        lambda: httpx.ReadTimeout("timed out"),
+        lambda: http_error(503),
+        lambda: http_error(408),
+        lambda: http_error(429),
+    ],
+    ids=["connect", "timeout", "503", "408", "429"],
+)
+def test_server_down_at_submission_leaves_the_event_claimed(engine, outage):
+    drifted(engine)
+    prefect = FakePrefect()
+    prefect.before.append(outage())
+    event_id = step(engine, prefect, NOW)
+    row = event(engine, event_id)
+    assert (row["state"], row["flow_run_id"], prefect.runs) == ("claimed", None, {})
+    # The next run submits the claimed event, with the same key.
+    assert step(engine, prefect, NOW + timedelta(minutes=2)) is None
+    row = event(engine, event_id)
+    assert (row["state"], row["flow_run_id"]) == ("submitted", "run-1")
+    assert len(prefect.runs) == 1 and len(prefect.calls) == 2
+
+
+def lose_claim_reply(monkeypatch):
+    """``decide_and_claim`` commits, then its reply is lost (a transient error)."""
+    from jerisk.monitoring import flow as flow_module
+
+    real = flow_module.decide_and_claim
+
+    def committed_then_lost(conn, **kwargs):
+        real(conn, **kwargs)
+        raise TRANSIENT_DB
+
+    monkeypatch.setattr(flow_module, "decide_and_claim", committed_then_lost)
+    return real
+
+
+def test_lost_claim_reply_is_submitted_once(engine, monkeypatch):
+    """The claim committed but its reply was lost; the submission is down too. The next run
+    sees the event ``claimed`` and submits it once."""
+    from jerisk.monitoring import flow as flow_module
+
+    drifted(engine)
+    real = lose_claim_reply(monkeypatch)
+    prefect = FakePrefect()
+    prefect.before.append(httpx.ConnectError("connection refused"))
+    step(engine, prefect, NOW)
+    (row,) = events(engine)
+    assert row["state"] == "claimed"
+    monkeypatch.setattr(flow_module, "decide_and_claim", real)
+    step(engine, prefect, NOW + timedelta(minutes=2))
+    step(engine, prefect, NOW + timedelta(minutes=4))
+    (row,) = events(engine)
+    assert (row["state"], len(prefect.runs)) == ("submitted", 1)
+
+
+def test_lost_claim_reply_is_submitted_by_the_reconciliation_pass(engine, monkeypatch):
+    """With Prefect up, the committed claim is submitted by the same run's reconciliation."""
+    drifted(engine)
+    lose_claim_reply(monkeypatch)
+    prefect = FakePrefect()
+    assert step(engine, prefect, NOW) is None  # the claim's reply was lost
+    (row,) = events(engine)
+    assert row["state"] == "submitted"
+    assert len(prefect.runs) == 1 and len(prefect.calls) == 1
+
+
+def test_accepted_submission_with_lost_reply_gives_one_run(engine):
+    drifted(engine)
+    prefect = FakePrefect()
+    prefect.after.append(httpx.ReadTimeout("reply lost"))
+    event_id = step(engine, prefect, NOW)
+    assert event(engine, event_id)["state"] == "claimed"
+    assert len(prefect.runs) == 1  # the server created the run
+    step(engine, prefect, NOW + timedelta(minutes=2))
+    row = event(engine, event_id)
+    assert (row["state"], row["flow_run_id"]) == ("submitted", "run-1")
+    assert len(prefect.runs) == 1 and len(prefect.calls) == 2
+
+
+def test_unclassified_submission_error_leaves_the_event_claimed_and_fails_the_run(engine):
+    drifted(engine)
+    prefect = FakePrefect()
+    prefect.before.append(RuntimeError("unexpected client bug"))
+    with pytest.raises(RuntimeError, match="unexpected client bug"):
+        step(engine, prefect, NOW)
+    (row,) = events(engine)
+    assert row["state"] == "claimed"
+
+
 @pytest.mark.parametrize("transient", [True, False], ids=["transient", "permanent"])
-def test_failed_mark_after_failed_submission(engine, run_once, monkeypatch, caplog, transient):
+def test_failed_mark_after_refused_submission(engine, run_once, monkeypatch, caplog, transient):
     """A transient failure to mark ``submit_failed`` is logged and the run completes; a
     permanent one is logged and fails the run at the end, after the passes."""
     from jerisk.monitoring import flow as flow_module
 
     drifted(engine)
-
-    def refuse(claimed):
-        raise RuntimeError("Prefect API unreachable")
+    prefect = FakePrefect()
+    prefect.before.append(http_error(422))
 
     def broken_mark(*args, **kwargs):
         if transient:
-            raise sa.exc.OperationalError("UPDATE", {}, Exception("connection refused"))
+            raise TRANSIENT_DB
         raise RuntimeError("database refused the update")
 
     monkeypatch.setattr(flow_module, "mark_failed", broken_mark)
     if transient:
-        result = run_once(engine, NOW, submit_training=refuse)
+        result = run_once(engine, NOW, **hooks(prefect, NOW))
         (row,) = events(engine)
         assert result.retraining_event == row["id"]
     else:
         with pytest.raises(RuntimeError, match="database refused the update"):
-            run_once(engine, NOW, submit_training=refuse)
+            run_once(engine, NOW, **hooks(prefect, NOW))
         (row,) = events(engine)
     assert row["state"] == "claimed"
     assert "stays claimed" in caplog.text
+
+
+def test_expired_claimed_event_is_marked_claim_expired(engine):
+    event_id = claim(engine, W, NOW)
+    prefect = FakePrefect()
+    step(engine, prefect, NOW + CLAIM_EXPIRY)
+    row = event(engine, event_id)
+    assert row["state"] == "failed"
+    assert row["reasons"] == ["drift_above_threshold", "claim_expired"]
+    assert prefect.calls == []
 
 
 def test_write_is_retried_once_after_a_transient_error(engine):
@@ -554,7 +806,7 @@ def test_write_is_retried_once_after_a_transient_error(engine):
     def flaky(conn):
         calls.append(conn)
         if len(calls) == 1:
-            raise sa.exc.OperationalError("UPDATE", {}, Exception("connection refused"))
+            raise TRANSIENT_DB
         return True
 
     assert write_retrying_once(engine, flaky) is True
@@ -575,74 +827,257 @@ def test_permanent_write_error_is_not_retried(engine):
     assert len(calls) == 1
 
 
-def test_transient_rule_error_is_left_for_the_next_run(engine, stream, run_once, monkeypatch):
+def test_default_submission_starts_the_training_deployment(monkeypatch):
+    from types import SimpleNamespace
+
+    from jerisk import flows_runner
     from jerisk.monitoring import flow as flow_module
 
+    calls = []
+
+    def fake_run_deployment(name, **kwargs):
+        calls.append((name, kwargs))
+        return SimpleNamespace(id="6f1c0d2e-0000-0000-0000-000000000007")
+
+    monkeypatch.setattr(flow_module, "run_deployment", fake_run_deployment)
+    claimed_at = datetime(2026, 12, 5, 9, 30, 1, 234567, tzinfo=UTC)
+    flow_run_id = flow_module.submit_training_deployment(ClaimedEvent(7, claimed_at, 2))
+    assert flow_run_id == "6f1c0d2e-0000-0000-0000-000000000007"
+    ((name, kwargs),) = calls
+    assert name == f"training_flow/{flows_runner.DEPLOYMENT}"
+    assert kwargs["parameters"] == {
+        "retraining_event_id": 7,
+        "claimed_at": "2026-12-05T09:30:01.234567+00:00",
+        "attempt": 2,
+    }
+    assert kwargs["timeout"] == 0  # never wait for training in the monitoring slot
+    assert kwargs["as_subflow"] is False
+    # Unique across database resets (claimed_at) and across attempts of one event.
+    assert kwargs["idempotency_key"] == "retraining-event-7-20261205T093001234567Z-2"
+
+
+# --- findings 4 and 5: training reconciliation -------------------------------------------
+
+
+def submitted_event(engine, prefect, at=NOW):
+    """A claimed and submitted event; its id."""
+    event_id = claim(engine, W, at)
+    step(engine, prefect, at)
+    assert event(engine, event_id)["state"] == "submitted"
+    return event_id
+
+
+def test_reconciliation_waits_while_the_flow_run_is_running(engine):
+    prefect = FakePrefect()
+    event_id = submitted_event(engine, prefect)
+    prefect.states["run-1"] = "RUNNING"
+    step(engine, prefect, NOW + timedelta(minutes=10))
+    assert event(engine, event_id)["state"] == "submitted"
+
+
+def test_reconciliation_records_trained_from_the_registry(engine):
+    from jerisk.monitoring.flow import RegistryOutcome
+
+    prefect = FakePrefect()
+    event_id = submitted_event(engine, prefect)
+    with engine.begin() as conn:
+        conn.execute(tables.retraining_events.update().values(state="training", run_id="r9"))
+    prefect.states["run-1"] = "FAILED"
+
+    def found(eid, claimed_at):
+        assert (eid, claimed_at) == (event_id, NOW)
+        return RegistryOutcome(run_id="r9", version="4", promoted=True)
+
+    step(engine, prefect, NOW + timedelta(minutes=10), find_version=found)
+    row = event(engine, event_id)
+    assert (row["state"], row["run_id"], row["new_version"], row["promoted"]) == (
+        "trained",
+        "r9",
+        "4",
+        True,
+    )
+    assert to_utc(row["finished_at"]) == NOW + timedelta(minutes=10)
+
+
+def test_reconciliation_marks_training_lost(engine):
+    prefect = FakePrefect()
+    event_id = submitted_event(engine, prefect)
+    with engine.begin() as conn:
+        conn.execute(tables.retraining_events.update().values(state="training"))
+    prefect.states["run-1"] = "CRASHED"
+    step(engine, prefect, NOW + timedelta(minutes=10))
+    row = event(engine, event_id)
+    assert row["state"] == "failed"
+    assert row["reasons"] == ["drift_above_threshold", "training_lost"]
+
+
+def test_reconciliation_resubmits_up_to_max_attempts(engine):
+    """A terminal run that left the event ``submitted`` (a transient worker failure, or a run
+    that never started) is resubmitted with the next attempt, up to ``MAX_ATTEMPTS``."""
+    assert MAX_ATTEMPTS == 3
+    prefect = FakePrefect()
+    event_id = submitted_event(engine, prefect)
+    for attempt in (2, 3):
+        prefect.states[event(engine, event_id)["flow_run_id"]] = "FAILED"
+        step(engine, prefect, NOW + timedelta(minutes=attempt))
+        row = event(engine, event_id)
+        assert (row["state"], row["attempt"]) == ("submitted", attempt)
+        assert row["flow_run_id"] == f"run-{attempt}"
+        assert to_utc(row["claimed_at"]) == NOW  # the cutoff never changes
+    assert [c.attempt for c in prefect.calls] == [1, 2, 3]
+    prefect.states["run-3"] = "COMPLETED"
+    step(engine, prefect, NOW + timedelta(minutes=4))
+    row = event(engine, event_id)
+    assert row["state"] == "failed"
+    assert row["reasons"] == ["drift_above_threshold", "retries_exhausted"]
+
+
+def test_reconciliation_marks_an_expired_submitted_event(engine):
+    prefect = FakePrefect()
+    event_id = submitted_event(engine, prefect)
+    step(engine, prefect, NOW + CLAIM_EXPIRY)  # the run never started
+    row = event(engine, event_id)
+    assert row["state"] == "failed"
+    assert row["reasons"] == ["drift_above_threshold", "claim_expired"]
+
+
+def test_missing_flow_run_counts_as_terminal(engine):
+    prefect = FakePrefect()
+    event_id = submitted_event(engine, prefect)
+    prefect.states.clear()  # the Prefect database was reset
+    step(engine, prefect, NOW + timedelta(minutes=3))
+    assert event(engine, event_id)["attempt"] == 2
+
+
+# --- finding 6: decision errors -----------------------------------------------------------
+
+
+def test_permanent_decision_error_is_recorded_once_and_the_window_skipped(engine, monkeypatch):
+    drifted(engine)
+    real, judged = rules.judge_window, []
+
+    def broken_for_w(conn, latest, now):
+        judged.append(to_utc(latest.window_end))
+        if to_utc(latest.window_end) == W:
+            raise RuntimeError("rule bug on this window")
+        return real(conn, latest, now)
+
+    monkeypatch.setattr(rules, "judge_window", broken_for_w)
+    prefect = FakePrefect()
+    with pytest.raises(RuntimeError, match="rule bug on this window"):
+        step(engine, prefect, NOW)
+    # The next run judges the previous measured window instead (normal): no exception.
+    assert step(engine, prefect, NOW + timedelta(minutes=1)) is None
+    assert judged == [W, W - timedelta(minutes=5)]
+    (error,) = decision_errors(engine)
+    assert (to_utc(error["window_end"]), error["code"]) == (W, "decision_failed")
+    assert error["details"] == {"error_type": "RuntimeError"}
+    assert events(engine) == []
+
+
+def test_permanent_error_before_any_window_is_deduplicated_per_hour(engine, monkeypatch):
+    def broken(conn, now):
+        raise RuntimeError("query bug")
+
+    monkeypatch.setattr(rules, "latest_measured_window", broken)
+    prefect = FakePrefect()
+    for minutes in (0, 30, 61):
+        with pytest.raises(RuntimeError, match="query bug"):
+            step(engine, prefect, NOW + timedelta(minutes=minutes))
+    errors = decision_errors(engine)
+    assert [(e["window_end"], e["code"]) for e in errors] == [(None, "decision_failed")] * 2
+    assert [to_utc(e["occurred_at"]) for e in errors] == [NOW, NOW + timedelta(minutes=61)]
+
+
+def test_transient_decision_error_records_nothing(engine, monkeypatch):
+    drifted(engine)
+
+    def unreachable(conn, latest, now):
+        raise TRANSIENT_DB
+
+    monkeypatch.setattr(rules, "judge_window", unreachable)
+    assert step(engine, FakePrefect(), NOW) is None
+    assert (decision_errors(engine), events(engine)) == ([], [])
+
+
+def test_transient_rule_error_is_left_for_the_next_run(engine, stream, run_once, monkeypatch):
     fill_window(engine, stream[:40], W)
 
     def unreachable(conn, now):
-        raise sa.exc.OperationalError("SELECT 1", {}, Exception("connection refused"))
+        raise TRANSIENT_DB
 
-    monkeypatch.setattr(flow_module, "should_retrain", unreachable)
-    result = run_once(engine, W + timedelta(minutes=6))
+    monkeypatch.setattr(rules, "latest_measured_window", unreachable)
+    at = W + timedelta(minutes=6)
+    result = run_once(engine, at, **hooks(FakePrefect(), at))
     assert result.data_passes == [W + timedelta(minutes=5)]
     assert result.retraining_event is None
+    assert decision_errors(engine) == []
 
 
 def test_unexpected_rule_error_fails_the_run_after_the_passes(
     engine, stream, run_once, monkeypatch
 ):
-    from jerisk.monitoring import flow as flow_module
-
     fill_window(engine, stream[:40], W)
 
     def broken(conn, now):
         raise RuntimeError("rule bug")
 
-    monkeypatch.setattr(flow_module, "should_retrain", broken)
+    monkeypatch.setattr(rules, "latest_measured_window", broken)
+    at = W + timedelta(minutes=6)
     with pytest.raises(RuntimeError, match="rule bug"):
-        run_once(engine, W + timedelta(minutes=6))
+        run_once(engine, at, **hooks(FakePrefect(), at))
     passes = [p for p in rows(engine, tables.monitoring_passes) if p["kind"] == "data"]
     assert len(passes) == 1
 
 
-def test_default_submission_starts_the_training_deployment(monkeypatch):
-    from jerisk import flows_runner
-    from jerisk.monitoring import flow as flow_module
-
-    calls = []
-    monkeypatch.setattr(
-        flow_module, "run_deployment", lambda name, **kwargs: calls.append((name, kwargs))
-    )
-    claimed_at = datetime(2026, 12, 5, 9, 30, 1, 234567, tzinfo=UTC)
-    flow_module.submit_training_deployment(ClaimedEvent(7, claimed_at))
-    ((name, kwargs),) = calls
-    assert name == f"training_flow/{flows_runner.DEPLOYMENT}"
-    assert kwargs["parameters"] == {"retraining_event_id": 7}
-    assert kwargs["timeout"] == 0  # never wait for training in the monitoring slot
-    assert kwargs["as_subflow"] is False
-    # Unique across database resets: the id alone restarts at 1 with a fresh Postgres volume.
-    assert kwargs["idempotency_key"] == "retraining-event-7-20261205T093001234567Z"
-
-
 # --- the training run records its outcome on the event ----------------------------------
+
+WORKER_AT = NOW + timedelta(minutes=1)  # the worker's clock in the training tests
 
 
 @pytest.fixture
 def training_env(engine, tmp_path, monkeypatch, prefect_harness):
     """Fresh MLflow store and the SQLite database the training run reads its event from."""
+    from jerisk.training import flow as training_module
+
     monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path}/mlflow.db")
     monkeypatch.setenv("JERISK_LOCK_DIR", str(tmp_path / "locks"))
     monkeypatch.setenv("JERISK_DATABASE_URL", engine.url.render_as_string(hide_password=False))
+    monkeypatch.setattr(training_module, "RETRAINING_CLOCK", lambda: WORKER_AT)
+    monkeypatch.setattr(training_module, "READ_BACKOFF_SEC", 0.0)
     monkeypatch.chdir(tmp_path)
     return engine
 
 
+def retrain(engine, event_id, **overrides):
+    """``training_flow`` with the event's own parameters, as the deployment passes them."""
+    row = event(engine, event_id)
+    params = {
+        "retraining_event_id": event_id,
+        "claimed_at": to_utc(row["claimed_at"]).isoformat(),
+        "attempt": row["attempt"],
+        **overrides,
+    }
+    return training_flow(FIXTURE, n_trials=N_TRIALS, **params)
+
+
+def registered_versions():
+    from jerisk.registry import REGISTERED_MODEL
+
+    return mlflow.MlflowClient().search_model_versions(f"name='{REGISTERED_MODEL}'")
+
+
+def fake_lines(conn, cutoff):
+    return pd.DataFrame({"posting_id": ["x"]})
+
+
 def test_training_flow_records_outcome(training_env, stream):
+    from jerisk.registry import REGISTERED_MODEL
+
     engine = training_env
     released, unreleased, _ = audited_population(engine, stream, NOW)
     event_id = claim(engine, W, NOW)
-    outcome = training_flow(FIXTURE, n_trials=N_TRIALS, retraining_event_id=event_id)
+    outcome = retrain(engine, event_id)
     row = event(engine, event_id)
     assert row["state"] == "trained" and row["finished_at"] is not None
     assert (row["run_id"], row["new_version"], row["promoted"]) == (
@@ -651,8 +1086,17 @@ def test_training_flow_records_outcome(training_env, stream):
         outcome.promoted,
     )
     assert row["reasons"] == ["drift_above_threshold"]
-    tags = mlflow.MlflowClient().get_run(outcome.run_id).data.tags
+    assert row["flow_run_id"] and to_utc(row["started_at"]) == WORKER_AT
+    client = mlflow.MlflowClient()
+    tags = client.get_run(outcome.run_id).data.tags
     assert tags["extra_audited_entries"] == str(len(released))
+    expected = {
+        "retraining_event_id": str(event_id),
+        "retraining_claimed_at": "20261204T100200000000Z",
+    }
+    assert expected.items() <= tags.items()
+    version_tags = client.get_model_version(REGISTERED_MODEL, outcome.version).tags
+    assert expected.items() <= version_tags.items()
     assert released <= outcome.training_ids
     assert not unreleased & outcome.training_ids
 
@@ -667,32 +1111,29 @@ def test_end_to_end_once(training_env, stream, run_once):
 
     engine = training_env
     drifted(engine)  # previous window, drifted window, threshold: the rule triggers
-    # The claim takes the wall clock, so labels are placed around the real time: released
-    # before it, or released a day later (still unreleased when training reads them).
-    cutoff = datetime.now(UTC)
-    released, unreleased, _ = audited_population(engine, stream, cutoff)
-    later = tables.ground_truth.c.released_at > cutoff
-    with engine.begin() as conn:
-        conn.execute(
-            tables.ground_truth.update().where(later).values(released_at=cutoff + timedelta(days=1))
-        )
+    released, unreleased, _ = audited_population(engine, stream, NOW)
     client = mlflow.MlflowClient()
-    versions_before = len(client.search_model_versions(f"name='{REGISTERED_MODEL}'"))
+    versions_before = len(registered_versions())
+    prefect = FakePrefect()
     submitted, outcomes = [], []
 
-    def train_in_process(claimed: ClaimedEvent) -> None:
+    def train_in_process(claimed: ClaimedEvent) -> str:
         submitted.append(claimed)
-        outcomes.append(training_flow(FIXTURE, n_trials=N_TRIALS, retraining_event_id=claimed.id))
+        outcomes.append(retrain(engine, claimed.id))
+        return "in-process"
 
-    first = run_once(engine, NOW, submit_training=train_in_process)
-    second = run_once(engine, NOW + timedelta(minutes=1), submit_training=train_in_process)
+    later = NOW + timedelta(minutes=1)
+    first = run_once(engine, NOW, **{**hooks(prefect, NOW), "submit_training": train_in_process})
+    second = run_once(
+        engine, later, **{**hooks(prefect, later), "submit_training": train_in_process}
+    )
 
     (row,) = events(engine)
     assert row["state"] == "trained"
     assert [c.id for c in submitted] == [row["id"]]
     assert (first.retraining_event, second.retraining_event) == (row["id"], None)
     (outcome,) = outcomes
-    versions = client.search_model_versions(f"name='{REGISTERED_MODEL}'")
+    versions = registered_versions()
     assert len(versions) == versions_before + 1
     assert (row["run_id"], row["new_version"]) == (outcome.run_id, outcome.version)
     # promoted is the gate's decision, as the registry recorded it.
@@ -711,7 +1152,7 @@ def test_training_failure_marks_event_failed(training_env, stream):
     release(engine, posting_id, released_at=NOW - timedelta(minutes=1), label=1, marking=0)
     event_id = claim(engine, W, NOW)
     with pytest.raises(DataValidationError):
-        training_flow(FIXTURE, n_trials=N_TRIALS, retraining_event_id=event_id)
+        retrain(engine, event_id)
     row = event(engine, event_id)
     assert row["state"] == "failed" and row["finished_at"] is not None
     assert row["reasons"] == ["drift_above_threshold", "training_failed"]
@@ -724,7 +1165,7 @@ def test_no_released_labels_fails_with_its_own_code(training_env, stream):
     release(engine, posting_id, released_at=NOW + timedelta(minutes=1))  # after the claim
     event_id = claim(engine, W, NOW)
     with pytest.raises(NoReleasedLabels) as raised:
-        training_flow(FIXTURE, n_trials=N_TRIALS, retraining_event_id=event_id)
+        retrain(engine, event_id)
     assert raised.value.code == "no_released_labels"
     row = event(engine, event_id)
     assert row["state"] == "failed"
@@ -745,11 +1186,11 @@ def test_failed_mark_keeps_the_training_error(training_env, stream, monkeypatch)
 
     monkeypatch.setattr(training_module, "mark_failed", broken_mark)
     with pytest.raises(DataValidationError):
-        training_flow(FIXTURE, n_trials=N_TRIALS, retraining_event_id=event_id)
-    assert event(engine, event_id)["state"] == "claimed"
+        retrain(engine, event_id)
+    assert event(engine, event_id)["state"] == "training"
 
 
-def test_outcome_on_an_event_no_longer_claimed_raises(training_env, stream, monkeypatch):
+def test_outcome_on_an_event_no_longer_training_raises(training_env, stream, monkeypatch):
     from jerisk.monitoring.rules import RetrainingEventNotClaimed
     from jerisk.training import flow as training_module
 
@@ -758,52 +1199,276 @@ def test_outcome_on_an_event_no_longer_claimed_raises(training_env, stream, monk
     event_id = claim(engine, W, NOW)
     monkeypatch.setattr(training_module, "mark_trained", lambda *args, **kwargs: False)
     with pytest.raises(RetrainingEventNotClaimed) as raised:
-        training_flow(FIXTURE, n_trials=N_TRIALS, retraining_event_id=event_id)
+        retrain(engine, event_id)
     assert raised.value.code == "retraining_event_not_claimed"
 
 
 def test_outcome_already_recorded_by_a_lost_commit_is_accepted(training_env, stream, monkeypatch):
-    """The first write committed but its answer was lost: the retry finds the event already
-    trained by this run and accepts it."""
-    from jerisk.monitoring import rules as rules_module
+    """The first write committed but its reply was lost (a transient error): the retry finds
+    the event already trained by this run and accepts it."""
     from jerisk.training import flow as training_module
 
     engine = training_env
     audited_population(engine, stream, NOW)
     event_id = claim(engine, W, NOW)
+    calls = []
 
-    def committed_then_false(conn, *args, **kwargs):
-        assert rules_module.mark_trained(conn, *args, **kwargs)
-        return False
+    def committed_then_lost(conn, *args, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            with engine.begin() as other:  # commits outside the retried transaction
+                assert rules.mark_trained(other, *args, **kwargs)
+            raise TRANSIENT_DB
+        return rules.mark_trained(conn, *args, **kwargs)
 
-    monkeypatch.setattr(training_module, "mark_trained", committed_then_false)
-    outcome = training_flow(FIXTURE, n_trials=N_TRIALS, retraining_event_id=event_id)
+    monkeypatch.setattr(training_module, "mark_trained", committed_then_lost)
+    outcome = retrain(engine, event_id)
+    assert len(calls) == 2  # the retry ran, and found the event already trained
     row = event(engine, event_id)
     assert (row["state"], row["run_id"]) == ("trained", outcome.run_id)
 
 
 def test_invalid_event_does_not_train(training_env):
     engine = training_env
-    with pytest.raises(RetrainingEventInvalid) as unknown:
-        training_flow(FIXTURE, n_trials=N_TRIALS, retraining_event_id=999)
+    with pytest.raises(RetrainingEventRefused) as unknown:
+        training_flow(
+            FIXTURE,
+            n_trials=N_TRIALS,
+            retraining_event_id=999,
+            claimed_at=NOW.isoformat(),
+            attempt=1,
+        )
     assert unknown.value.code == "retraining_event_invalid"
     event_id = claim(engine, W, NOW)
     with engine.begin() as conn:
         mark_failed(conn, event_id, "submit_failed", clock=lambda: NOW)
-    with pytest.raises(RetrainingEventInvalid) as not_claimed:
-        training_flow(FIXTURE, n_trials=N_TRIALS, retraining_event_id=event_id)
+    with pytest.raises(RetrainingEventRefused) as not_claimed:
+        retrain(engine, event_id)
     assert not_claimed.value.code == "retraining_event_invalid"
     assert event(engine, event_id)["reasons"] == ["drift_above_threshold", "submit_failed"]
     assert mlflow.get_experiment_by_name("je-risk-sampling") is None
 
 
-# --- Postgres: concurrent claims ----------------------------------------------------------
+# --- finding 3: ownership, expiry and generation ------------------------------------------
+
+
+def test_old_queued_run_after_its_replacement_refuses(training_env, monkeypatch):
+    """Event 1 expired while queued; event 2 replaced it. Event 1's run starts last and
+    refuses, so nothing is fitted for it."""
+    from jerisk.training import flow as training_module
+
+    engine = training_env
+    first = claim(engine, W, NOW)
+    with engine.begin() as conn:
+        assert mark_submitted(conn, first, 1, "run-old", clock=lambda: NOW)
+    later = NOW + CLAIM_EXPIRY + timedelta(minutes=1)
+    second = claim(engine, W + timedelta(minutes=65), later)
+    assert second is not None
+    monkeypatch.setattr(training_module, "RETRAINING_CLOCK", lambda: later + timedelta(minutes=1))
+    with pytest.raises(RetrainingEventRefused) as raised:
+        retrain(engine, first)
+    assert raised.value.code == "claim_expired"
+    row = event(engine, first)
+    assert row["state"] == "failed"
+    assert row["reasons"] == ["drift_above_threshold", "claim_expired"]
+    assert mlflow.get_experiment_by_name("je-risk-sampling") is None
+    assert event(engine, second)["state"] == "claimed"
+
+
+def test_two_claims_an_hour_apart_with_sequential_workers_fit_once(training_env, monkeypatch):
+    from jerisk.training import flow as training_module
+    from jerisk.training.flow import TrainingOutcome
+
+    engine = training_env
+    first = claim(engine, W, NOW)
+    second = claim(engine, W + timedelta(minutes=60), NOW + CLAIM_EXPIRY)
+    assert second is not None
+    fits = []
+
+    def fake_train(data_path, extra, n_trials, *, guard=None, version_tags=None):
+        fits.append(version_tags)
+        guard("run-fit")
+        guard("run-fit")
+        return TrainingOutcome("2", "run-fit", False, "", frozenset())
+
+    monkeypatch.setattr(training_module, "_train", fake_train)
+    monkeypatch.setattr(training_module, "released_training_lines", fake_lines)
+    worker_at = NOW + CLAIM_EXPIRY + timedelta(seconds=1)
+    monkeypatch.setattr(training_module, "RETRAINING_CLOCK", lambda: worker_at)
+    with pytest.raises(RetrainingEventRefused) as raised:
+        retrain(engine, first)
+    assert raised.value.code == "claim_expired"
+    retrain(engine, second)
+    assert len(fits) == 1 and fits[0]["retraining_event_id"] == str(second)
+    assert [e["state"] for e in events(engine)] == ["failed", "trained"]
+
+
+def test_reset_database_same_id_other_claimed_at_refuses(training_env):
+    """A queued run from before a database reset names the same id with another claim."""
+    engine = training_env
+    event_id = claim(engine, W, NOW)
+    with pytest.raises(RetrainingEventRefused) as raised:
+        retrain(engine, event_id, claimed_at=(NOW - timedelta(days=1)).isoformat())
+    assert raised.value.code == "retraining_event_superseded"
+    with pytest.raises(RetrainingEventRefused) as other_attempt:
+        retrain(engine, event_id, attempt=2)
+    assert other_attempt.value.code == "retraining_event_superseded"
+    assert event(engine, event_id)["state"] == "claimed"
+    assert mlflow.get_experiment_by_name("je-risk-sampling") is None
+
+
+def test_ownership_lost_before_registration_registers_nothing(training_env, monkeypatch):
+    from jerisk.training import flow as training_module
+    from jerisk.training.flow import TrainingOutcome
+
+    engine = training_env
+    event_id = claim(engine, W, NOW)
+    registered = []
+
+    def fake_train(data_path, extra, n_trials, *, guard=None, version_tags=None):
+        guard("run-fit")
+        # A reconciliation marks the event lost while the final model is being fitted.
+        with engine.begin() as conn:
+            conn.execute(tables.retraining_events.update().values(state="failed"))
+        guard("run-fit")
+        registered.append(True)
+        return TrainingOutcome("2", "run-fit", False, "", frozenset())
+
+    monkeypatch.setattr(training_module, "_train", fake_train)
+    monkeypatch.setattr(training_module, "released_training_lines", fake_lines)
+    with pytest.raises(RetrainingEventRefused) as raised:
+        retrain(engine, event_id)
+    assert raised.value.code == "retraining_event_superseded"
+    assert registered == []
+    assert event(engine, event_id)["run_id"] == "run-fit"
+
+
+# --- finding 4: a transient read of released labels -------------------------------------
+
+
+def test_transient_read_then_success_trains_once_with_the_original_cutoff(
+    training_env, stream, monkeypatch
+):
+    from jerisk.training import flow as training_module
+
+    engine = training_env
+    released, _, _ = audited_population(engine, stream, NOW)
+    event_id = claim(engine, W, NOW)
+    cutoffs = []
+
+    def timeout_then_read(conn, cutoff):
+        cutoffs.append(to_utc(cutoff))
+        if len(cutoffs) == 1:
+            raise sa.exc.OperationalError("SELECT", {}, TimeoutError("read timed out"))
+        return released_training_lines(conn, cutoff)
+
+    monkeypatch.setattr(training_module, "released_training_lines", timeout_then_read)
+    before = len(registered_versions())
+    outcome = retrain(engine, event_id)
+    assert cutoffs == [NOW, NOW]
+    assert len(registered_versions()) == before + 1
+    row = event(engine, event_id)
+    assert (row["state"], row["new_version"]) == ("trained", outcome.version)
+    assert released <= outcome.training_ids
+
+
+def test_transient_read_exhausted_returns_the_event_to_submitted(training_env, monkeypatch):
+    from jerisk.training import flow as training_module
+
+    engine = training_env
+    event_id = claim(engine, W, NOW)
+    calls = []
+
+    def always_timeout(conn, cutoff):
+        calls.append(cutoff)
+        raise TRANSIENT_DB
+
+    monkeypatch.setattr(training_module, "released_training_lines", always_timeout)
+    with pytest.raises(sa.exc.OperationalError):
+        retrain(engine, event_id)
+    assert len(calls) == training_module.READ_ATTEMPTS == 3
+    row = event(engine, event_id)
+    assert (row["state"], row["started_at"], row["attempt"]) == ("submitted", None, 1)
+    assert to_utc(row["claimed_at"]) == NOW
+
+
+def test_permanent_read_error_fails_the_event(training_env, monkeypatch):
+    from jerisk.training import flow as training_module
+
+    engine = training_env
+    event_id = claim(engine, W, NOW)
+
+    def broken(conn, cutoff):
+        raise ValueError("corrupt stored entry")
+
+    monkeypatch.setattr(training_module, "released_training_lines", broken)
+    with pytest.raises(ValueError, match="corrupt stored entry"):
+        retrain(engine, event_id)
+    row = event(engine, event_id)
+    assert row["reasons"] == ["drift_above_threshold", "training_failed"]
+
+
+# --- finding 5: no double registration ---------------------------------------------------
+
+
+def outage_after_registration(engine, stream, monkeypatch):
+    """Train an event whose two outcome writes both fail; its id and the versions before."""
+    from jerisk.training import flow as training_module
+
+    audited_population(engine, stream, NOW)
+    event_id = claim(engine, W, NOW)
+
+    def unreachable(*args, **kwargs):
+        raise TRANSIENT_DB
+
+    monkeypatch.setattr(training_module, "mark_trained", unreachable)
+    before = len(registered_versions())
+    with pytest.raises(sa.exc.OperationalError):
+        retrain(engine, event_id)
+    monkeypatch.setattr(training_module, "mark_trained", rules.mark_trained)
+    row = event(engine, event_id)
+    assert row["state"] == "training" and row["run_id"]
+    assert len(registered_versions()) == before + 1
+    return event_id, before
+
+
+def test_outage_after_registration_is_recorded_from_the_registry(training_env, stream, monkeypatch):
+    from jerisk.monitoring.flow import find_event_version
+
+    engine = training_env
+    event_id, before = outage_after_registration(engine, stream, monkeypatch)
+    prefect = FakePrefect()
+    prefect.states[event(engine, event_id)["flow_run_id"]] = "FAILED"
+    step(engine, prefect, NOW + timedelta(minutes=20), find_version=find_event_version)
+    row = event(engine, event_id)
+    assert row["state"] == "trained"
+    (version,) = [v for v in registered_versions() if v.version == int(row["new_version"])]
+    assert row["run_id"] == version.run_id
+    assert row["promoted"] == (version.tags["promoted"] == "true")
+    assert len(registered_versions()) == before + 1  # one registered version in total
+    assert prefect.calls == []
+
+
+def test_rerun_after_a_lost_final_write_does_not_fit_again(training_env, stream, monkeypatch):
+    engine = training_env
+    event_id, before = outage_after_registration(engine, stream, monkeypatch)
+    runs_before = len(mlflow.search_runs(search_all_experiments=True))
+    with pytest.raises(RetrainingEventRefused) as raised:
+        retrain(engine, event_id)  # the same flow run's parameters, run again
+    assert raised.value.code == "retraining_event_already_started"
+    assert len(mlflow.search_runs(search_all_experiments=True)) == runs_before
+    assert len(registered_versions()) == before + 1
+    assert event(engine, event_id)["state"] == "training"
+
+
+# --- Postgres: concurrent claims and the claim clock ------------------------------------
 
 
 @pytest.fixture
 def pg():
-    """The stack's Postgres, and a far-future base time unique to this test; every event this
-    test claims is deleted afterwards (a claim's cooldown is not bounded above)."""
+    """The stack's Postgres, and a far-future base time unique to this test; every event,
+    monitoring row and decision error this test writes in that period is deleted afterwards
+    (a claim's cooldown is not bounded above)."""
     from test_api_integration import DATABASE_URL
 
     engine = sa.create_engine(DATABASE_URL)
@@ -811,15 +1476,50 @@ def pg():
     try:
         yield engine, base
     finally:
+        low, high = base - timedelta(days=1), base + timedelta(days=1)
         with engine.begin() as conn:
-            conn.execute(
-                tables.retraining_events.delete().where(
-                    tables.retraining_events.c.window_end.between(
-                        base - timedelta(days=1), base + timedelta(days=1)
-                    )
-                )
-            )
+            for table in (
+                tables.retraining_events,
+                tables.monitoring_passes,
+                tables.monitoring_metrics,
+                tables.retraining_decision_errors,
+            ):
+                conn.execute(table.delete().where(table.c.window_end.between(low, high)))
+            for table in (
+                tables.monitoring_thresholds,
+                tables.monitoring_calibrations,
+                tables.monitoring_references,
+            ):
+                conn.execute(table.delete().where(table.c.model_version.like("it-%")))
         engine.dispose()
+
+
+def pg_version(engine) -> str:
+    """A model version unique to this test, with the reference and calibration rows its
+    threshold row needs on Postgres (foreign keys)."""
+    version = f"it-{time.time_ns()}"
+    with engine.begin() as conn:
+        conn.execute(
+            tables.monitoring_references.insert().values(
+                model_version=version,
+                numerical_columns=[],
+                categorical_columns=[],
+                indicator_columns=[],
+            )
+        )
+        conn.execute(
+            tables.monitoring_calibrations.insert().values(
+                model_version=version,
+                status="ok",
+                q=0.99,
+                n_windows=200,
+                window_size=600,
+                seed=0,
+                n_population=600,
+                details={},
+            )
+        )
+    return version
 
 
 @pytest.mark.integration
@@ -870,6 +1570,117 @@ def test_claim_waits_for_the_lock_and_sees_the_committed_claim(pg):
             assert pending.result(timeout=30) is None
 
 
+def decide_during_held_lock(engine, clock, while_held):
+    """Run ``decide_and_claim`` while another connection holds the claim lock; ``while_held``
+    runs on the holder's connection before it commits. The decision and the claim."""
+    with engine.connect() as holder:
+        holder.begin()
+        holder.execute(sa.text("SELECT pg_advisory_xact_lock(:key)"), {"key": CLAIM_LOCK_KEY})
+        with ThreadPoolExecutor(max_workers=1) as pool:
+
+            def run():
+                with engine.connect() as conn:
+                    return decide_and_claim(conn, clock=clock)
+
+            pending = pool.submit(run)
+            time.sleep(0.5)
+            assert not pending.done()  # blocked on the lock
+            while_held(holder)
+            holder.commit()
+            return pending.result(timeout=30)
+
+
+@pytest.mark.integration
+def test_pg_measurement_expires_during_the_lock_wait(pg):
+    """The claim's clock is read after the lock: a window that expired during the wait is
+    not claimed."""
+    engine, base = pg
+    drifted(engine, end=base, version=pg_version(engine))
+    reading = {"at": base + timedelta(minutes=2)}
+
+    def time_passes(holder):
+        reading["at"] = base + ALERT_MAX_AGE + timedelta(microseconds=1)
+
+    decision, claimed = decide_during_held_lock(engine, lambda: reading["at"], time_passes)
+    assert claimed is None
+    assert (decision.trigger, decision.reasons) == (False, ["window_stale"])
+
+
+@pytest.mark.integration
+def test_pg_newer_normal_measurement_during_the_lock_wait(pg):
+    engine, base = pg
+    version = pg_version(engine)
+    drifted(engine, end=base, version=version)
+    reading = {"at": base + timedelta(minutes=2)}
+
+    def newer_window_measured(holder):
+        seed_window_rows(holder, base + timedelta(minutes=5), drift=0.1, version=version)
+        reading["at"] = base + timedelta(minutes=6)
+
+    decision, claimed = decide_during_held_lock(
+        engine, lambda: reading["at"], newer_window_measured
+    )
+    assert claimed is None
+    assert decision.reasons == ["drift_not_above"]
+    assert decision.window_end == base + timedelta(minutes=5)
+
+
+@pytest.mark.integration
+def test_pg_production_clock_is_read_after_the_lock_wait(pg):
+    """Finding 8: no injected clock. A trained event finished ``COOLDOWN - 2 s`` ago blocks a
+    claim dated at transaction start (``now()``) but not one dated 3 seconds later, after the
+    lock wait (``clock_timestamp()``)."""
+    engine, base = pg
+    with engine.connect() as conn:
+        db_now = conn.execute(sa.text("SELECT clock_timestamp()")).scalar_one()
+    end = db_now - timedelta(seconds=1)  # a fresh window on the database clock
+    drifted(engine, end=end, version=pg_version(engine))
+    delta = timedelta(seconds=2)
+    e = tables.retraining_events
+    with engine.begin() as conn:
+        conn.execute(
+            e.insert().values(
+                window_end=base,
+                state="trained",
+                claimed_at=sa.func.clock_timestamp() - timedelta(minutes=30),
+                finished_at=sa.func.clock_timestamp() - COOLDOWN + delta,
+                reasons=["drift_above_threshold"],
+            )
+        )
+        finished_at = conn.execute(
+            sa.select(e.c.finished_at).where(e.c.window_end == base)
+        ).scalar_one()
+    claimed = None
+    try:
+
+        def hold_past_the_boundary(holder):
+            time.sleep(delta.total_seconds() + 1)
+
+        decision, claimed = decide_during_held_lock(engine, None, hold_past_the_boundary)
+        assert decision.trigger
+        assert claimed is not None
+        assert claimed.claimed_at >= finished_at + COOLDOWN
+    finally:
+        low, high = end - timedelta(minutes=10), end + timedelta(minutes=1)
+        with engine.begin() as conn:
+            if claimed is not None:
+                conn.execute(e.delete().where(e.c.id == claimed.id))
+            for table in (tables.monitoring_passes, tables.monitoring_metrics):
+                conn.execute(table.delete().where(table.c.window_end.between(low, high)))
+
+
+@pytest.mark.integration
+def test_pg_decision_error_rows_are_unique_per_window_and_code(pg):
+    from jerisk.monitoring.rules import record_decision_error
+
+    engine, base = pg
+    with engine.begin() as conn:
+        assert record_decision_error(conn, base, "decision_failed", {"error_type": "X"})
+        assert not record_decision_error(conn, base, "decision_failed", {"error_type": "X"})
+    errors = [e for e in decision_errors(engine) if e["window_end"] == base]
+    assert len(errors) == 1
+
+
 @pytest.mark.integration
 def test_default_claim_clock_is_the_database_clock(pg):
     engine, base = pg
@@ -884,7 +1695,10 @@ def test_default_claim_clock_is_the_database_clock(pg):
         assert abs(db_now - claimed_at) < timedelta(minutes=1)
         conn.commit()  # end the read's transaction
         with conn.begin():
-            assert mark_trained(conn, claimed.id, run_id="r", new_version="2", promoted=False)
+            assert take_ownership(conn, claimed.id, claimed_at, 1, "run-1")
+            assert mark_trained(
+                conn, claimed.id, flow_run_id="run-1", run_id="r", new_version="2", promoted=False
+            )
         finished_at, db_after = conn.execute(
             sa.select(tables.retraining_events.c.finished_at, sa.func.now()).where(
                 tables.retraining_events.c.id == claimed.id
