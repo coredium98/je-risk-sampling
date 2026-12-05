@@ -90,7 +90,7 @@ from jerisk.registry import (
     calibration_half,
     code_digest,
     download_keeping_transfer_errors,
-    load_reference_bundle,
+    load_reference_bundle_at,
 )
 from jerisk.training.flow import DEFAULT_CACHE_DIR
 from jerisk.training.risk_model import RiskModel
@@ -132,6 +132,18 @@ class FailureWritten(Exception):
         self.written = written
 
 
+class RegistryServerError(Exception):
+    """The MLflow tracking server answered a registry read with an HTTP 5xx status. MLflow turns
+    a plain-text answer into an ``MlflowException`` whose code alone cannot be told apart from a
+    client-side error (``INTERNAL_ERROR`` is the default code of every ``MlflowException``), so
+    this is raised from it only at a registry call site (``_registry_read``). ``code`` is the
+    MLflow error code of that answer."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
 # Failures that may clear on their own (the database, the MLflow server or the network
 # unreachable): nothing is written, the run stops preparing windows and the next run retries
 # from the same window. Every other failure is permanent (see ``run_monitoring_once``).
@@ -140,9 +152,11 @@ class FailureWritten(Exception):
 # not listed here: an ``OperationalError`` can also be a permanent statement failure.
 # A body cut short after the server answered is a transport interruption: requests raises
 # ``ChunkedEncodingError`` (over urllib3's ``ProtocolError`` / ``IncompleteRead``, for a chunked
-# or a Content-Length body alike) or ``ContentDecodingError`` (a compressed body cut short); the
-# ledger download raises ``DownloadInterrupted``, a ``ConnectionError``. A certificate the
-# client does not trust is never transient, whatever wraps it (``_is_untrusted_certificate``).
+# or a Content-Length body alike); the ledger download raises ``DownloadInterrupted``, a
+# ``ConnectionError``. requests' ``ContentDecodingError`` is not listed: it is raised for a
+# complete body that does not decode, which is corrupt content. ``RegistryServerError``: a 5xx
+# answer to a registry read (``_registry_read``). A TLS failure other than a disconnect is
+# never transient, whatever wraps it (``_tls_failure``).
 TRANSIENT_ERRORS = (
     sa.exc.DisconnectionError,
     sa.exc.TimeoutError,
@@ -150,9 +164,9 @@ TRANSIENT_ERRORS = (
     requests.exceptions.Timeout,
     requests.exceptions.RetryError,
     requests.exceptions.ChunkedEncodingError,
-    requests.exceptions.ContentDecodingError,
     urllib3.exceptions.ProtocolError,
     http.client.IncompleteRead,
+    RegistryServerError,
     ConnectionError,
     TimeoutError,
 )
@@ -171,16 +185,18 @@ TRANSIENT_SQLSTATES = ("57P01", "57P02", "57P03", "40001", "40P01")
 # MLflow's own retry set (mlflow.utils.request_utils._TRANSIENT_FAILURE_RESPONSE_CODES: 408,
 # 429, 500, 502, 503, 504), except those of status 500. ``INTERNAL_ERROR`` is the default code
 # of every ``MlflowException``, and ``INVALID_STATE`` and ``DATA_LOSS`` are not temporary.
-# Plus ``NOT_IMPLEMENTED`` (HTTP 501), which MLflow does not retry but this project's 5xx rule
-# does: MLflow gives that code to a plain-text 501 answer of the registry.
 MLFLOW_RETRY_ERROR_CODES = frozenset(
-    {
-        "TEMPORARILY_UNAVAILABLE",
-        "DEADLINE_EXCEEDED",
-        "REQUEST_LIMIT_EXCEEDED",
-        "RESOURCE_EXHAUSTED",
-        "NOT_IMPLEMENTED",
-    }
+    {"TEMPORARILY_UNAVAILABLE", "DEADLINE_EXCEEDED", "REQUEST_LIMIT_EXCEEDED", "RESOURCE_EXHAUSTED"}
+)
+# The codes MLflow gives a plain-text HTTP 5xx answer: ``verify_rest_response`` raises
+# ``MlflowException(error_code=get_error_code(status))``, and ``get_error_code`` reads
+# ``mlflow.exceptions.HTTP_STATUS_TO_ERROR_CODE`` (500 INTERNAL_ERROR, 501 NOT_IMPLEMENTED, 503
+# TEMPORARILY_UNAVAILABLE, 504 DEADLINE_EXCEEDED), falling back to INTERNAL_ERROR for any other
+# status (502, 505-599). Treated as a server error only at a registry call site
+# (``_registry_read``), where the exception comes from an HTTP answer; elsewhere INTERNAL_ERROR
+# is ambiguous and NOT_IMPLEMENTED can be a client-side "unsupported".
+REGISTRY_SERVER_ERROR_CODES = frozenset(
+    {"INTERNAL_ERROR", "NOT_IMPLEMENTED", "TEMPORARILY_UNAVAILABLE", "DEADLINE_EXCEEDED"}
 )
 HTTP_RETRY_STATUSES = (408, 429)  # with every status >= 500, as MLflow retries them
 
@@ -221,8 +237,9 @@ def _is_server_error(exc: BaseException) -> bool:
       executor re-raises a transfer's code on a plain ``MlflowException``, without the cause).
     - An artifact store: a ``requests.HTTPError`` with a retry status.
     - The ledger download: a ``DownloadHTTPError`` with a retry status, or a ``URLError``
-      whose reason is a timeout, a refused or reset connection, or a temporary DNS failure
-      (``EAI_AGAIN``). An HTTP 4xx answer stays permanent.
+      whose reason is a timeout, a refused or reset connection, a TLS disconnect
+      (``SSLEOFError``, ``SSLZeroReturnError``) or a temporary DNS failure (``EAI_AGAIN``). An
+      HTTP 4xx answer stays permanent.
     """
     if isinstance(exc, RestException) and exc.get_http_status_code() >= 500:
         return True
@@ -238,23 +255,50 @@ def _is_server_error(exc: BaseException) -> bool:
         reason = exc.reason
         if isinstance(reason, socket.gaierror):
             return reason.errno == socket.EAI_AGAIN
-        return isinstance(reason, TimeoutError | ConnectionError)
+        return isinstance(reason, (TimeoutError, ConnectionError, *_SSL_DISCONNECTS))
     return False
 
 
-def _linked_errors(exc: BaseException):
-    """``exc`` and every exception reachable from it: ``__cause__``, ``__context__``, the
-    exceptions among its ``args``, a ``reason`` that is an exception (``URLError``, urllib3's
-    ``MaxRetryError``) and the ``errors`` of an ``ArtifactTransferError``."""
+# Wrapper types that chain the error they wrap implicitly (raised inside ``except``, so the
+# wrapped error is their ``__context__``): MLflow's REST client (``rest_utils.http_request``),
+# requests (``SSLError`` raised while handling urllib3's ``MaxRetryError``), urllib3 (its
+# ``SSLError`` raised while handling ``ssl``'s) and urllib (``URLError``).
+_IMPLICIT_WRAPPERS = (
+    MlflowException,
+    requests.exceptions.RequestException,
+    urllib3.exceptions.HTTPError,
+    urllib.error.URLError,
+)
+# The TLS errors, and the disconnects that alone make one transient.
+_TLS_ERRORS = (ssl.SSLError, requests.exceptions.SSLError, urllib3.exceptions.SSLError)
+_SSL_DISCONNECTS = (ssl.SSLEOFError, ssl.SSLZeroReturnError)
+_TLS_DISCONNECTS = (*_SSL_DISCONNECTS, ConnectionResetError, BrokenPipeError, TimeoutError)
+
+
+def _wrapped_errors(exc: BaseException):
+    """``exc`` and the errors it wraps: ``__cause__``, the exceptions among its ``args``, a
+    ``reason`` that is an exception (``URLError``, urllib3's ``MaxRetryError``), the ``errors``
+    of an ``ArtifactTransferError``, and ``__context__`` only for an ``_IMPLICIT_WRAPPERS``.
+
+    The implicit context of any other error is not followed: it is whatever was being handled
+    when that error was raised, not what it wraps. A database error raised while writing a
+    ``tls_untrusted`` pass (inside ``except Unavailable``) has that refusal as its context, and
+    must still be judged on its own. For the same reason an ``Unavailable`` or a
+    ``FailureWritten`` below ``exc`` (a verdict already written, never a wrapped transport
+    error) is not entered."""
     seen: set[int] = set()
     pending: list[BaseException | None] = [exc]
     while pending:
         current = pending.pop()
         if current is None or id(current) in seen:
             continue
+        if current is not exc and isinstance(current, Unavailable | FailureWritten):
+            continue
         seen.add(id(current))
         yield current
-        pending += [current.__cause__, current.__context__]
+        pending.append(current.__cause__)
+        if isinstance(current, _IMPLICIT_WRAPPERS):
+            pending.append(current.__context__)
         pending += [arg for arg in current.args if isinstance(arg, BaseException)]
         reason = getattr(current, "reason", None)
         if isinstance(reason, BaseException):
@@ -263,14 +307,37 @@ def _linked_errors(exc: BaseException):
             pending += current.errors
 
 
-def _is_untrusted_certificate(exc: BaseException) -> bool:
-    """A TLS certificate the client refused (``ssl.SSLCertVerificationError``), wherever it sits
-    under ``exc``: requests' ``SSLError``, MLflow's ``MlflowException``, a ``URLError``, a
-    failed artifact transfer. Verification refuses the same certificate on every attempt, so it
-    is permanent (``tls_untrusted``) even though requests reports it as a ``ConnectionError``.
-    Any other TLS failure (an EOF or a reset during the handshake) is not this, and stays a
-    transient connection error."""
-    return any(isinstance(e, ssl.SSLCertVerificationError) for e in _linked_errors(exc))
+def _tls_failure(exc: BaseException) -> str | None:
+    """The literal code of a permanent TLS failure wrapped by ``exc``, or None.
+
+    - ``tls_untrusted``: a certificate the client refused (``ssl.SSLCertVerificationError``).
+      Verification refuses the same certificate on every attempt.
+    - ``tls_failed``: any other TLS error (requests', urllib3's or ``ssl``'s ``SSLError``) that
+      wraps no typed disconnect (``_TLS_DISCONNECTS``): a wrong protocol version (an
+      ``https://`` URL on a plain HTTP port), a handshake alert, a client certificate required.
+      These are configuration errors that fail the same way every time.
+    - None: no TLS error, or a TLS disconnect (EOF, reset, broken pipe, timeout), which stays
+      transient.
+
+    Both are permanent even though requests reports them as a ``ConnectionError``."""
+    errors = list(_wrapped_errors(exc))
+    if any(isinstance(e, ssl.SSLCertVerificationError) for e in errors):
+        return "tls_untrusted"
+    if not any(isinstance(e, _TLS_ERRORS) for e in errors):
+        return None
+    if any(isinstance(e, _TLS_DISCONNECTS) for e in errors):
+        return None
+    return "tls_failed"
+
+
+def _raise_if_tls_failed(exc: BaseException) -> None:
+    """Raise ``Unavailable`` with the literal code of a permanent TLS failure (``_tls_failure``);
+    return otherwise."""
+    code = _tls_failure(exc)
+    if code == "tls_untrusted":
+        raise Unavailable("tls_untrusted") from exc
+    if code == "tls_failed":
+        raise Unavailable("tls_failed") from exc
 
 
 def _is_transient(exc: BaseException) -> bool:
@@ -280,11 +347,11 @@ def _is_transient(exc: BaseException) -> bool:
     (``_is_server_error``), or an ``ArtifactTransferError`` with at least one transient
     transfer. MLflow wraps an unreachable server in ``MlflowException`` (with the ``requests``
     error as ``__cause__`` for a timeout, as the implicit ``__context__`` otherwise), so the
-    chain is followed rather than the outer type alone. An untrusted certificate
-    (``_is_untrusted_certificate``) is never transient, checked first because requests reports
-    it as a ``ConnectionError``. Types, codes and statuses decide, never a message.
+    chain is followed rather than the outer type alone. A permanent TLS failure
+    (``_tls_failure``) is never transient, checked first because requests reports it as a
+    ``ConnectionError``. Types, codes and statuses decide, never a message.
     """
-    if _is_untrusted_certificate(exc):
+    if _tls_failure(exc) is not None:
         return False
     seen: set[int] = set()
     current: BaseException | None = exc
@@ -324,42 +391,46 @@ def _is_denied(exc: BaseException) -> bool:
     return isinstance(exc, MlflowException) and exc.get_http_status_code() in (401, 403)
 
 
-def _raise_if_refused(exc: BaseException) -> None:
-    """Raise ``Unavailable`` when ``exc``, from a tracking-server read, is a permanent refusal:
-    an untrusted certificate is ``tls_untrusted``; HTTP 401 or 403 is ``registry_denied``.
-    These are dependency refusals, not errors in this code, so they do not fail the run.
-    Return otherwise (a transient failure included)."""
-    if _is_untrusted_certificate(exc):
-        raise Unavailable("tls_untrusted") from exc
-    if _is_denied(exc):
-        raise Unavailable("registry_denied") from exc
+def _registry_read(read: Callable[[], object]):
+    """``read()``, a tracking or registry metadata read, with its failure classified at this
+    call site, where it can only come from the tracking server or the way to it:
+
+    - a permanent TLS failure is ``tls_untrusted`` or ``tls_failed`` (``_raise_if_tls_failed``);
+    - HTTP 401 or 403 is ``registry_denied``;
+    - a transient failure propagates as it is;
+    - an ``MlflowException`` whose code is one MLflow gives an HTTP 5xx answer
+      (``REGISTRY_SERVER_ERROR_CODES``) raises ``RegistryServerError``, which is transient;
+    - anything else propagates (an HTTP 404 included, for the caller to name).
+
+    Refusals are dependency refusals, not errors in this code, so they do not fail the run."""
+    try:
+        return read()
+    except Exception as exc:
+        _raise_if_tls_failed(exc)
+        if _is_denied(exc):
+            raise Unavailable("registry_denied") from exc
+        if _is_transient(exc) or not isinstance(exc, MlflowException):
+            raise
+        if exc.error_code in REGISTRY_SERVER_ERROR_CODES:
+            raise RegistryServerError(exc.error_code) from exc
+        raise
 
 
 def _model_version(client: mlflow.MlflowClient, version: str):
-    """The registered version, with a permanent refusal of the lookup reported at this boundary
-    (``_raise_if_refused``), and HTTP 404 (``RESOURCE_DOES_NOT_EXIST``, or
-    ``ENDPOINT_NOT_FOUND`` for a plain-text 404) as ``model_missing``. A transient failure
-    propagates; anything else propagates too and is written ``processing_failed`` by the
-    pass."""
+    """The registered version (``_registry_read``), with HTTP 404 (``RESOURCE_DOES_NOT_EXIST``,
+    or ``ENDPOINT_NOT_FOUND`` for a plain-text 404) as ``model_missing``. Anything else that is
+    neither transient nor a refusal is written ``processing_failed`` by the pass."""
     try:
-        return client.get_model_version(REGISTERED_MODEL, version)
-    except Exception as exc:
-        _raise_if_refused(exc)
-        if _is_transient(exc) or not isinstance(exc, MlflowException):
-            raise
+        return _registry_read(lambda: client.get_model_version(REGISTERED_MODEL, version))
+    except MlflowException as exc:
         if exc.get_http_status_code() == 404:
             raise Unavailable("model_missing") from exc
         raise
 
 
 def _tracking_run(client: mlflow.MlflowClient, run_id: str):
-    """``client.get_run(run_id)``, with a permanent refusal reported as for
-    ``_model_version`` (``_raise_if_refused``); anything else propagates."""
-    try:
-        return client.get_run(run_id)
-    except Exception as exc:
-        _raise_if_refused(exc)
-        raise
+    """``client.get_run(run_id)`` through ``_registry_read``."""
+    return _registry_read(lambda: client.get_run(run_id))
 
 
 def load_scoring_model(version: str) -> RiskModel:
@@ -373,13 +444,18 @@ def load_scoring_model(version: str) -> RiskModel:
         # Downloaded here rather than by ``load_model("models:/...")`` so that a failed file
         # transfer keeps its type (``download_keeping_transfer_errors``). The model is fully
         # unpickled in memory once loaded, so its directory can go.
-        repo = get_artifact_repository(f"models:/{REGISTERED_MODEL}/{version}")
+        # Building a ``models:/`` repository resolves the version's download URI in the registry:
+        # a registry read.
+        repo = _registry_read(
+            lambda: get_artifact_repository(f"models:/{REGISTERED_MODEL}/{version}")
+        )
         with tempfile.TemporaryDirectory() as tmp:
             local = download_keeping_transfer_errors(repo, "", tmp)
             return mlflow.pyfunc.load_model(local).unwrap_python_model()
+    except Unavailable:
+        raise
     except Exception as exc:
-        if _is_untrusted_certificate(exc):
-            raise Unavailable("tls_untrusted") from exc
+        _raise_if_tls_failed(exc)
         if _is_transient(exc):
             raise
         # Anything else is permanent: a malformed or missing MLmodel, an unpickling or import
@@ -388,20 +464,20 @@ def load_scoring_model(version: str) -> RiskModel:
 
 
 def load_version_bundle(version: str) -> ReferenceBundle:
-    """``load_reference_bundle``, with a missing (``bundle_missing``) or malformed
-    (``bundle_invalid``) bundle, a missing version (``model_missing``), a refused tracking read
-    (``registry_denied``) or an untrusted certificate (``tls_untrusted``) reported as
-    unavailable; transient failures (``_is_transient``) propagate and are retried."""
-    _model_version(mlflow.MlflowClient(), version)
+    """The reference bundle of version ``version``. The version and run lookups go through the
+    registry call sites (``_model_version``, ``_tracking_run``); then a missing
+    (``bundle_missing``) or malformed (``bundle_invalid``) bundle, or a permanent TLS failure
+    (``tls_untrusted``, ``tls_failed``), is reported as unavailable; transient failures
+    (``_is_transient``) propagate and are retried."""
+    client = mlflow.MlflowClient()
+    run_id = _model_version(client, version).run_id
+    artifact_uri = _tracking_run(client, run_id).info.artifact_uri
     try:
-        return load_reference_bundle(version)
+        return load_reference_bundle_at(artifact_uri)
     except Exception as exc:
-        if _is_untrusted_certificate(exc):
-            raise Unavailable("tls_untrusted") from exc
+        _raise_if_tls_failed(exc)
         if _is_transient(exc):
             raise
-        if _is_denied(exc):  # the run lookup of load_reference_bundle (get_run)
-            raise Unavailable("registry_denied") from exc
         if _is_missing_artifact(exc):
             raise Unavailable("bundle_missing") from exc
         # Anything else is permanent: invalid JSON (nested too deep included), a missing key, a
@@ -427,8 +503,7 @@ def load_calibration_holdout(version: str, data_path: Path | None = None) -> pd.
     try:
         path = data_path if data_path is not None else fetch_dib(DEFAULT_CACHE_DIR)
     except Exception as exc:
-        if _is_untrusted_certificate(exc):  # the ledger host's certificate
-            raise Unavailable("tls_untrusted") from exc
+        _raise_if_tls_failed(exc)  # the ledger host's TLS
         raise
     _train, holdout, _ = holdout_split(split_by_year(load_ledger(path))[0])
     check_holdout_identity(version, holdout)
@@ -914,14 +989,15 @@ def run_monitoring_once(
 
     Failures are told apart by type, code and status, never by message. Only a transient
     failure (``_is_transient``: the database unreachable or a transient SQLSTATE, the MLflow
-    server, the artifact store or the ledger host unreachable or cut off mid-body, an HTTP
-    408/429/5xx answer or a temporary MLflow error code) stops that loop, writes nothing and
-    returns, so the next run retries the same window. Every other failure is permanent: the
-    pass writes it as ``unavailable``, with the literal code of an ``Unavailable`` (a dependency
-    refusal included: ``model_missing``, ``registry_denied``, ``tls_untrusted``) or as
-    ``processing_failed`` (logged with its
-    traceback), and the cursor moves on. A permanent error raised before the window's scoring version is known is written
-    the same way under ``UNKNOWN_MODEL_VERSION`` (``window_load_failed``). Bad-input codes leave
+    server, the artifact store or the ledger host unreachable or cut off mid-body, a TLS
+    disconnect, an HTTP 408/429/5xx answer, the registry's included (``_registry_read``), or a
+    temporary MLflow error code) stops that loop, writes nothing and returns, so the next run
+    retries the same window. Every other failure is permanent: the pass writes it as
+    ``unavailable``, with the literal code of an ``Unavailable`` (a dependency refusal
+    included: ``model_missing``, ``registry_denied``, ``tls_untrusted``, ``tls_failed``) or as
+    ``processing_failed`` (logged with its traceback), and the cursor moves on. A permanent
+    error raised before the window's scoring version is known is written the same way under
+    ``UNKNOWN_MODEL_VERSION`` (``window_load_failed``). Bad-input codes leave
     the run Completed. A ``processing_failed`` or ``window_load_failed`` pass points at an
     error in this code: every window is still written and the cursor still moves, but the
     first such error is raised after both loops so the Prefect run ends Failed; those passes

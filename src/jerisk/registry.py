@@ -2,7 +2,7 @@
 
 Registered model ``je-risk``; the version that serves is the one behind alias ``production``.
 Each registered version's run carries an artifact directory ``reference_bundle/`` that
-monitoring reads through ``load_reference_bundle`` only.
+monitoring reads through ``load_reference_bundle_at`` only.
 """
 
 import contextlib
@@ -210,7 +210,13 @@ def load_reference_bundle(version: str) -> ReferenceBundle:
     """Reference bundle of registered version ``version`` of ``je-risk``."""
     client = mlflow.MlflowClient()
     run_id = client.get_model_version(REGISTERED_MODEL, version).run_id
-    repo = get_artifact_repository(client.get_run(run_id).info.artifact_uri)
+    return load_reference_bundle_at(client.get_run(run_id).info.artifact_uri)
+
+
+def load_reference_bundle_at(run_artifact_uri: str) -> ReferenceBundle:
+    """Reference bundle stored under the run artifact URI ``run_artifact_uri``; no registry
+    read (monitoring makes those itself, to classify their failures)."""
+    repo = get_artifact_repository(run_artifact_uri)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(download_keeping_transfer_errors(repo, BUNDLE_DIR, tmp))
 

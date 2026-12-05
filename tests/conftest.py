@@ -86,9 +86,10 @@ def untrusted_https_url(tmp_path):
         while True:
             try:
                 conn, _ = srv.accept()
-            except OSError:  # the server socket was closed: the test is over
+            except OSError:  # the server socket was shut down: the test is over
                 return
             with conn:
+                conn.settimeout(10)  # a client that never finishes the handshake
                 try:
                     with context.wrap_socket(conn, server_side=True) as tls:
                         tls.recv(4096)
@@ -101,5 +102,11 @@ def untrusted_https_url(tmp_path):
     try:
         yield f"https://127.0.0.1:{srv.getsockname()[1]}/"
     finally:
+        # On Linux, close() from another thread does not wake a blocked accept(); shutdown()
+        # does (accept then raises OSError, which ends the loop).
+        try:
+            srv.shutdown(socket.SHUT_RDWR)
+        except OSError:  # macOS: a listening socket is not connected
+            pass
         srv.close()
         thread.join(timeout=15)

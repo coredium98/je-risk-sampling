@@ -25,7 +25,7 @@ from jerisk.data.schema import (
     validate_ledger,
 )
 from jerisk.data.split import holdout_split, split_by_year
-from jerisk.monitoring.flow import _is_transient, _is_untrusted_certificate
+from jerisk.monitoring.flow import _is_transient, _tls_failure
 
 
 def _entry_labels(df: pd.DataFrame) -> pd.Series:
@@ -256,6 +256,8 @@ def test_download_http_error_survives_pickling():
         (urllib.error.URLError(ConnectionResetError("reset")), True),
         (urllib.error.URLError(ConnectionRefusedError("refused")), True),
         (urllib.error.URLError("unknown url type: ftp"), False),
+        (urllib.error.URLError(ssl.SSLEOFError(8, "EOF occurred in violation of protocol")), True),
+        (urllib.error.URLError(ssl.SSLError(1, "[SSL: WRONG_VERSION_NUMBER]")), False),
         (download.DownloadHTTPError(404, "http://host/"), False),
         (download.DownloadHTTPError(500, "http://host/"), True),
     ],
@@ -266,6 +268,8 @@ def test_download_http_error_survives_pickling():
         "reset",
         "refused",
         "bad_url",
+        "tls_handshake_eof",
+        "tls_wrong_version",
         "http_404",
         "http_500",
     ],
@@ -353,7 +357,7 @@ def test_untrusted_certificate_of_the_download_crosses_the_boundary_as_permanent
     with pytest.raises(urllib.error.URLError) as raised:
         download._download_bounded(untrusted_https_url, tmp_path / "x", deadline_s=30)
     assert isinstance(raised.value.reason, ssl.SSLCertVerificationError)
-    assert _is_untrusted_certificate(raised.value)
+    assert _tls_failure(raised.value) == "tls_untrusted"
     assert not _is_transient(raised.value)
 
 
@@ -924,3 +928,31 @@ def test_well_formed_unfamiliar_integer_account_stays_an_alert():
     assert _alert_codes(ledger).to_dict("records") == [
         {"posting_id": "ga_5", "code": "account_unknown"}
     ]
+
+
+def test_tls_failure_of_the_download_is_permanent(tmp_path):
+    """Round 7b, I3: an ``https://`` URL on a plain HTTP port is a TLS failure that is
+    neither a refusal nor a disconnect: permanent, ``tls_failed``."""
+    with _local_server(_ok) as url, pytest.raises(urllib.error.URLError) as raised:
+        download._download_bounded(url.replace("http://", "https://"), tmp_path / "x", 30)
+    assert isinstance(raised.value.reason, ssl.SSLError)
+    assert _tls_failure(raised.value) == "tls_failed"
+    assert not _is_transient(raised.value)
+
+
+def test_redirect_whose_body_is_cut_short_is_an_interruption(tmp_path):
+    """Round 7b, M2: urllib reads a redirect's body inside ``urlopen``, outside the body
+    loop; a body cut short there is the same typed, transient interruption."""
+    with _local_server(_ok) as target:
+
+        def redirect(conn):
+            conn.sendall(
+                f"HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 16\r\n\r\nabc".encode()
+            )
+
+        with (
+            _local_server(redirect) as url,
+            pytest.raises(download.DownloadInterrupted) as raised,
+        ):
+            download._download_bounded(url, tmp_path / "x", deadline_s=30)
+    assert _is_transient(raised.value)

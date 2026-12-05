@@ -41,7 +41,8 @@ class DownloadInterrupted(ConnectionError):
     The server had answered (status and headers), so the request itself was valid; only the
     transport failed, which may clear on its own. Raised for a chunked body left unfinished
     (``http.client.IncompleteRead``), a body shorter than its ``Content-Length`` (which
-    ``http.client`` returns without an error), or a connection reset or a TLS EOF mid-body.
+    ``http.client`` returns without an error), a connection reset or a TLS EOF mid-body, or a
+    redirect's body cut short (read inside ``urlopen``).
     A ``ConnectionError``, so it is transient wherever ``ConnectionError`` is, and picklable,
     so it crosses the process boundary with its type. ``received``/``expected`` are byte
     counts; ``expected`` is None when the server did not announce one.
@@ -61,10 +62,13 @@ def _download(url: str, dest: Path) -> None:
 
     A body cut short raises ``DownloadInterrupted`` here, before any checksum is computed.
     """
-    with (
-        urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT_S) as response,
-        open(dest, "wb") as out,
-    ):
+    try:
+        response = urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT_S)
+    except http.client.IncompleteRead as exc:  # a redirect's body, read inside urlopen
+        received = len(exc.partial)
+        expected = None if exc.expected is None else received + exc.expected
+        raise DownloadInterrupted(received, expected) from exc
+    with response, open(dest, "wb") as out:
         received = 0
         try:
             while chunk := response.read(_CHUNK):

@@ -1356,6 +1356,7 @@ def test_plain_mlflow_exception_with_a_retry_code_is_transient(monkeypatch, tmp_
         ("REQUEST_LIMIT_EXCEEDED", True),
         ("RESOURCE_EXHAUSTED", True),
         ("INTERNAL_ERROR", False),
+        ("NOT_IMPLEMENTED", False),  # round 7b: a server error only at a registry call site
         ("RESOURCE_DOES_NOT_EXIST", False),
         ("PERMISSION_DENIED", False),
     ],
@@ -1378,9 +1379,17 @@ def test_retry_error_codes_follow_mlflows_own_retry_statuses():
         for code, status in ERROR_CODE_TO_HTTP_STATUS.items()
         if status in _TRANSIENT_FAILURE_RESPONSE_CODES and status != 500
     }
-    # Round 7, finding 9: plus NOT_IMPLEMENTED (501), which the project's 5xx rule retries.
-    assert ERROR_CODE_TO_HTTP_STATUS["NOT_IMPLEMENTED"] == 501
-    assert expected | {"NOT_IMPLEMENTED"} == flow_module.MLFLOW_RETRY_ERROR_CODES
+    assert expected == flow_module.MLFLOW_RETRY_ERROR_CODES
+
+
+def test_registry_server_error_codes_are_mlflows_codes_for_5xx_statuses():
+    """Round 7b: the codes MLflow gives a plain-text 5xx answer (``get_error_code`` over
+    ``HTTP_STATUS_TO_ERROR_CODE``, ``INTERNAL_ERROR`` for any status it does not list) are
+    exactly the codes the registry call sites treat as a server error."""
+    from mlflow.exceptions import HTTP_STATUS_TO_ERROR_CODE
+
+    expected = {HTTP_STATUS_TO_ERROR_CODE.get(s, "INTERNAL_ERROR") for s in range(500, 600)}
+    assert expected == flow_module.REGISTRY_SERVER_ERROR_CODES
 
 
 def _database_error(sqlstate: str, error=sa.exc.OperationalError, **kwargs) -> Exception:
@@ -1521,17 +1530,28 @@ def _untrusted_certificate_error(url: str) -> requests.exceptions.SSLError:
     return raised.value
 
 
-def _ssl_eof_error() -> requests.exceptions.SSLError:
-    """requests' SSLError for a TLS connection closed mid-handshake, chained as requests and
-    urllib3 chain it (see ``_untrusted_certificate_error``), over ``ssl.SSLEOFError``."""
-    import ssl
+def _wrong_version_error(http_url: str) -> requests.exceptions.SSLError:
+    """What requests raises, unchanged, for an ``https://`` URL that points at a plain HTTP
+    port: ``[SSL: WRONG_VERSION_NUMBER]``, a TLS failure that is neither a certificate refusal
+    nor a disconnect."""
+    with pytest.raises(requests.exceptions.SSLError) as raised:
+        requests.get(http_url.replace("http://", "https://", 1), timeout=10)
+    return raised.value
 
+
+@pytest.fixture
+def plain_http_url():
+    """A plain HTTP server that answers ``200 ok`` to everything."""
+    with _http_server(lambda handler: _answer(handler, 200, b"ok", "text/plain")) as url:
+        yield url
+
+
+def _ssl_disconnect_error(leaf: BaseException) -> requests.exceptions.SSLError:
+    """requests' SSLError for a TLS connection closed mid-handshake, chained as requests and
+    urllib3 chain it (see ``_untrusted_certificate_error``), over ``leaf``."""
     import urllib3
 
-    inner = _raised_while_handling(
-        urllib3.exceptions.SSLError("EOF occurred in violation of protocol"),
-        ssl.SSLEOFError(8, "EOF occurred in violation of protocol"),
-    )
+    inner = _raised_while_handling(urllib3.exceptions.SSLError("connection lost"), leaf)
     retries = urllib3.exceptions.MaxRetryError(None, "/", reason=inner)
     retries.__cause__ = inner
     return _raised_while_handling(requests.exceptions.SSLError(retries), retries)
@@ -1540,7 +1560,7 @@ def _ssl_eof_error() -> requests.exceptions.SSLError:
 def test_untrusted_certificate_is_permanent_however_it_is_wrapped(untrusted_https_url):
     """Round 7, finding 2: requests reports a refused certificate as a ConnectionError; it is
     permanent directly, wrapped by MLflow's REST client, and inside a transfer error."""
-    from jerisk.monitoring.flow import _is_untrusted_certificate
+    from jerisk.monitoring.flow import _tls_failure
     from jerisk.registry import ArtifactTransferError
 
     direct = _untrusted_certificate_error(untrusted_https_url)
@@ -1548,45 +1568,90 @@ def test_untrusted_certificate_is_permanent_however_it_is_wrapped(untrusted_http
     wrapped = _raised_while_handling(MlflowException("API request failed"), direct)
     transfer = ArtifactTransferError([direct, requests.exceptions.ConnectionError("refused")])
     for exc in (direct, wrapped, transfer):
-        assert _is_untrusted_certificate(exc)
+        assert _tls_failure(exc) == "tls_untrusted"
         assert not _is_transient(exc)
 
 
-def test_tls_disconnect_that_is_not_a_certificate_refusal_stays_transient():
-    """Round 7, finding 2 control: an SSL EOF is an ordinary disconnect."""
-    from jerisk.monitoring.flow import _is_untrusted_certificate
+def test_tls_failure_that_is_neither_a_refusal_nor_a_disconnect_is_tls_failed(plain_http_url):
+    """Round 7b, I3: an ``https://`` URL on a plain HTTP port fails the same way every time;
+    it is permanent, as ``tls_failed``."""
+    from jerisk.monitoring.flow import _tls_failure
 
-    exc = _ssl_eof_error()
-    assert not _is_untrusted_certificate(exc)
+    direct = _wrong_version_error(plain_http_url)
+    assert isinstance(direct, requests.exceptions.ConnectionError)
+    assert _tls_failure(direct) == "tls_failed"
+    assert not _is_transient(direct)
+
+
+@pytest.mark.parametrize(
+    "leaf",
+    [
+        __import__("ssl").SSLEOFError(8, "EOF occurred in violation of protocol"),
+        __import__("ssl").SSLZeroReturnError(6, "TLS/SSL connection has been closed"),
+        ConnectionResetError(54, "Connection reset by peer"),
+        BrokenPipeError(32, "Broken pipe"),
+    ],
+    ids=["ssl_eof", "ssl_zero_return", "reset", "broken_pipe"],
+)
+def test_tls_disconnect_stays_transient(leaf):
+    """Round 7b, I3: only a typed disconnect under a TLS error is transient."""
+    from jerisk.monitoring.flow import _tls_failure
+
+    exc = _ssl_disconnect_error(leaf)
+    assert _tls_failure(exc) is None
     assert _is_transient(exc)
 
 
+def test_tls_error_without_a_typed_disconnect_is_tls_failed():
+    """Round 7b, I3: requests' SSLError over a urllib3 SSLError that carries no typed cause."""
+    import urllib3
+
+    from jerisk.monitoring.flow import _tls_failure
+
+    exc = requests.exceptions.SSLError(urllib3.exceptions.SSLError("no ssl module"))
+    assert _tls_failure(exc) == "tls_failed"
+    assert not _is_transient(exc)
+
+
+_TLS_ERRORS = {
+    "untrusted": (lambda urls: _untrusted_certificate_error(urls[0]), "tls_untrusted"),
+    "wrong_version": (lambda urls: _wrong_version_error(urls[1]), "tls_failed"),
+}
+
+
 @pytest.mark.parametrize("loader", ["bundle", "model"])
-def test_untrusted_certificate_of_the_artifact_store_is_tls_untrusted(
-    monkeypatch, untrusted_https_url, loader
+@pytest.mark.parametrize("tls", ["untrusted", "wrong_version"])
+def test_tls_failure_of_the_artifact_store_has_its_literal_code(
+    monkeypatch, untrusted_https_url, plain_http_url, loader, tls
 ):
-    """Round 7, finding 2: the same refusal raised by every file transfer of both loaders."""
-    error = _untrusted_certificate_error(untrusted_https_url)
+    """Round 7, finding 2 and round 7b, I3: the same TLS failure raised by every file transfer
+    of both loaders."""
+    make_error, code = _TLS_ERRORS[tls]
+    error = make_error((untrusted_https_url, plain_http_url))
     load, files = _LOADERS[loader]
     requested = _http_artifact_store(monkeypatch, files, lambda: error)
     with pytest.raises(Unavailable) as raised:
         load("1")
-    assert requested and raised.value.code == "tls_untrusted"
+    assert requested and raised.value.code == code
 
 
-def test_untrusted_certificate_of_the_registry_is_tls_untrusted_and_the_run_completes(
-    engine, stream, run_once, monkeypatch, untrusted_https_url
+@pytest.mark.parametrize("tls", ["untrusted", "wrong_version"])
+def test_tls_failure_of_the_registry_has_its_literal_code_and_the_run_completes(
+    engine, stream, run_once, monkeypatch, untrusted_https_url, plain_http_url, tls
 ):
-    """Round 7, finding 2: the registry lookup refused by certificate, as MLflow's REST client
-    raises it (an MlflowException raised while handling requests' SSLError)."""
-    refusal = _raised_while_handling(
-        MlflowException("API request failed"), _untrusted_certificate_error(untrusted_https_url)
-    )
-    monkeypatch.setattr(mlflow, "MlflowClient", lambda *args, **kwargs: _FakeClient(refusal))
+    """Round 7, finding 2 and round 7b, M3/I3: a real ``MlflowClient`` against the registry, no
+    retry. Both loaders write the literal code and the run completes."""
+    url, code = {
+        "untrusted": (untrusted_https_url, "tls_untrusted"),
+        "wrong_version": (plain_http_url.replace("http://", "https://", 1), "tls_failed"),
+    }[tls]
+    monkeypatch.setenv("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", url)
+    monkeypatch.setenv("MLFLOW_REGISTRY_URI", url)
     for load in (load_scoring_model, load_version_bundle):
         with pytest.raises(Unavailable) as raised:
             load("1")
-        assert raised.value.code == "tls_untrusted"
+        assert raised.value.code == code
     fill_window(engine, stream[:MIN_ENTRIES], T0, version="1")
     result = run_once(  # no exception: the run ends Completed
         engine,
@@ -1596,7 +1661,7 @@ def test_untrusted_certificate_of_the_registry_is_tls_untrusted_and_the_run_comp
     )
     assert result.data_passes == [T0 + timedelta(minutes=5)]
     (data,) = _passes(engine).values()
-    assert (data["status"], data["details"]) == ("unavailable", {"reason": "tls_untrusted"})
+    assert (data["status"], data["details"]) == ("unavailable", {"reason": code})
 
 
 def test_untrusted_certificate_of_the_ledger_host_makes_calibration_tls_untrusted(
@@ -1610,6 +1675,57 @@ def test_untrusted_certificate_of_the_ledger_host_makes_calibration_tls_untruste
     with pytest.raises(Unavailable) as raised:
         load_calibration_holdout("1")
     assert raised.value.code == "tls_untrusted"
+
+
+def test_transient_error_raised_while_writing_a_tls_pass_stays_transient(untrusted_https_url):
+    """Round 7b, I2: an error raised while handling ``Unavailable("tls_untrusted")`` has that
+    refusal as its implicit ``__context__``; it is unrelated and must not make the new error
+    permanent."""
+    refusal = _raised_while_handling(
+        Unavailable("tls_untrusted"), _untrusted_certificate_error(untrusted_https_url)
+    )
+    refusal.__cause__ = refusal.__context__  # ``raise Unavailable(...) from exc``
+    database = _raised_while_handling(
+        sa.exc.OperationalError("INSERT", {}, Exception("server closed the connection")),
+        refusal,
+    )
+    connection = _raised_while_handling(
+        requests.exceptions.ConnectionError("refused"), Unavailable("tls_untrusted")
+    )
+    connection.__context__.__cause__ = refusal.__cause__
+    for exc in (database, connection):
+        assert _is_transient(exc)
+
+
+def test_database_blip_while_writing_a_tls_untrusted_window_retries_it(
+    engine, stream, run_once, monkeypatch, untrusted_https_url
+):
+    """Round 7b, I2, with the real ``_prepare_data_pass`` shape: the bundle loader refuses by
+    certificate, and the first write of the ``unavailable`` pass (inside ``except
+    Unavailable``) loses the database. Nothing is written, the run does not fail, and the next
+    run writes ``tls_untrusted``."""
+    cert_error = _untrusted_certificate_error(untrusted_https_url)
+
+    def refused(version):
+        raise Unavailable("tls_untrusted") from cert_error
+
+    real_write = flow_module._unavailable_data_pass
+    calls = []
+
+    def write_once_failing(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            raise sa.exc.OperationalError("INSERT", {}, Exception("server closed the connection"))
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(flow_module, "_unavailable_data_pass", write_once_failing)
+    fill_window(engine, stream[:MIN_ENTRIES], T0, version="1")
+    now = T0 + timedelta(minutes=6)
+    assert run_once(engine, now, load_bundle=refused).data_passes == []  # no exception
+    assert _passes(engine) == {}
+    assert run_once(engine, now, load_bundle=refused).data_passes == [T0 + timedelta(minutes=5)]
+    (data,) = _passes(engine).values()
+    assert (data["status"], data["details"]) == ("unavailable", {"reason": "tls_untrusted"})
 
 
 _RUN_DENIED = [
@@ -1671,11 +1787,20 @@ def _http_server(handle):
         thread.join(timeout=15)
 
 
-def _answer(handler, status: int, body: bytes, content_type: str, sent: int | None = None):
+def _answer(
+    handler,
+    status: int,
+    body: bytes,
+    content_type: str,
+    sent: int | None = None,
+    headers: dict | None = None,
+):
     """Answer ``status`` with ``body``, announcing its full length; send only ``sent`` bytes of
     it (then close) when given."""
     handler.send_response(status)
     handler.send_header("Content-Type", content_type)
+    for name, value in (headers or {}).items():
+        handler.send_header(name, value)
     handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
     handler.wfile.write(body if sent is None else body[:sent])
@@ -1687,7 +1812,8 @@ def served_artifacts(registry, tmp_path, monkeypatch):
     """The registered version's model and reference bundle served by a local HTTP artifact
     store, through the real ``HttpArtifactRepository`` executor and transport; only the listing
     is stubbed. While ``state["cut"]`` is set, every file body is cut short after half of its
-    announced length."""
+    announced length. While ``state["gzip_label"]`` is set, complete bodies are labelled
+    ``Content-Encoding: gzip`` without being compressed."""
     from mlflow.entities import FileInfo
     from mlflow.store.artifact.http_artifact_repo import HttpArtifactRepository
 
@@ -1709,7 +1835,7 @@ def served_artifacts(registry, tmp_path, monkeypatch):
         for p in Path(bundle_dir).rglob("*")
         if p.is_file()
     }
-    state = {"cut": True, "requests": 0}
+    state = {"cut": True, "gzip_label": False, "requests": 0}
 
     def handle(handler):
         state["requests"] += 1
@@ -1718,7 +1844,9 @@ def served_artifacts(registry, tmp_path, monkeypatch):
             _answer(handler, 404, b"", "text/plain")
         else:
             sent = len(body) // 2 if state["cut"] else None
-            _answer(handler, 200, body, "application/octet-stream", sent)
+            # A complete body labelled gzip although it is not: corrupt content.
+            headers = {"Content-Encoding": "gzip"} if state["gzip_label"] else None
+            _answer(handler, 200, body, "application/octet-stream", sent, headers)
 
     with _http_server(handle) as base:
         store = f"{base}/store"
@@ -1784,47 +1912,124 @@ def test_window_whose_artifacts_were_cut_short_is_retried_and_measured(
     assert data["status"] != "unavailable"
 
 
+@pytest.mark.parametrize("loader", ["bundle", "model"])
+def test_complete_artifact_labelled_gzip_but_corrupt_is_permanent(served_artifacts, loader):
+    """Round 7b, I4: requests raises ContentDecodingError only for a complete body that does
+    not decode, which is corrupt content: written once as invalid, never retried."""
+    version, state = served_artifacts
+    state["cut"], state["gzip_label"] = False, True
+    load, code = {
+        "bundle": (load_version_bundle, "bundle_invalid"),
+        "model": (load_scoring_model, "model_invalid"),
+    }[loader]
+    with pytest.raises(Unavailable) as raised:
+        load(version)
+    assert raised.value.code == code
+    assert any(
+        isinstance(e, requests.exceptions.ContentDecodingError)
+        for e in raised.value.__cause__.errors
+    )
+
+
 _VERSION_JSON = json.dumps(
     {"model_version": {"name": "je-risk", "version": "1", "run_id": "run-1", "status": "READY"}}
 ).encode()
+_RUN_JSON = json.dumps(
+    {
+        "run": {
+            "info": {
+                "run_id": "run-1",
+                "experiment_id": "0",
+                "status": "FINISHED",
+                "artifact_uri": "http://artifacts.invalid/run-1",
+                "lifecycle_stage": "active",
+            },
+            "data": {"tags": [{"key": "code_digest", "value": "digest"}]},
+        }
+    }
+).encode()
+_JSON_501 = json.dumps({"error_code": "NOT_IMPLEMENTED", "message": "later"}).encode()
+_REGISTRY_ANSWERS = {
+    "plain_500": ((500, b"Internal Server Error", "text/plain"), None),
+    "plain_501": ((501, b"Not Implemented", "text/plain"), None),
+    "plain_502": ((502, b"Bad Gateway", "text/plain"), None),
+    "json_501": ((501, _JSON_501, "application/json"), None),
+    "plain_403": ((403, b"Forbidden", "text/plain"), "registry_denied"),
+    "plain_404": ((404, b"Not Found", "text/plain"), "model_missing"),
+}
 
 
-@pytest.mark.parametrize(
-    ("status", "body", "content_type", "code"),
-    [
-        (501, b"Not Implemented", "text/plain", None),
-        (
-            501,
-            json.dumps({"error_code": "NOT_IMPLEMENTED", "message": "later"}).encode(),
-            "application/json",
-            None,
-        ),
-        (403, b"Forbidden", "text/plain", "registry_denied"),
-        (404, b"Not Found", "text/plain", "model_missing"),
-    ],
-    ids=["plain_501", "json_501", "plain_403", "plain_404"],
-)
-def test_registry_501_is_transient_and_recovers_while_403_and_404_stay_permanent(
-    monkeypatch, status, body, content_type, code
+@pytest.mark.parametrize("answer", list(_REGISTRY_ANSWERS))
+@pytest.mark.parametrize("lookup", ["version", "run"])
+def test_registry_5xx_is_transient_and_recovers_while_403_and_404_stay_permanent(
+    monkeypatch, answer, lookup
 ):
-    """Round 7, finding 9: a real ``MlflowClient`` against a local registry. A 501 in either
-    body format is transient and the next lookup succeeds; 403 and 404 keep their codes."""
-    from jerisk.monitoring.flow import _model_version
+    """Round 7 finding 9 and round 7b (Zacharie's decision A): a real ``MlflowClient`` against
+    a local registry, no retry. A 5xx answer to the version or run lookup, plain-text or JSON,
+    is transient and the next lookup succeeds. 403 is ``registry_denied``; 404 stays permanent
+    (``model_missing`` for the version lookup)."""
+    from jerisk.monitoring.flow import _model_version, _tracking_run
 
     monkeypatch.setenv("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
-    answers = [(status, body, content_type), (200, _VERSION_JSON, "application/json")]
+    first, code = _REGISTRY_ANSWERS[answer]
+    success = (200, _VERSION_JSON if lookup == "version" else _RUN_JSON, "application/json")
+    answers = [first, success]
 
     def handle(handler):
         _answer(handler, *answers.pop(0))
 
     with _http_server(handle) as url:
         client = mlflow.MlflowClient(tracking_uri=url, registry_uri=url)
+
+        def read():
+            if lookup == "version":
+                return _model_version(client, "1").run_id
+            return _tracking_run(client, "run-1").info.run_id
+
         if code is None:
-            with pytest.raises(MlflowException) as raised:
-                _model_version(client, "1")
+            with pytest.raises(Exception) as raised:
+                read()
             assert _is_transient(raised.value)
-            assert _model_version(client, "1").run_id == "run-1"
+            assert read() == "run-1"
+        elif lookup == "run" and code == "model_missing":
+            with pytest.raises(MlflowException) as missing:
+                read()
+            assert not _is_transient(missing.value)  # written processing_failed
         else:
             with pytest.raises(Unavailable) as refused:
-                _model_version(client, "1")
+                read()
             assert refused.value.code == code
+
+
+@pytest.mark.parametrize("loader", ["bundle", "model"])
+def test_registry_502_inside_a_loader_is_transient(monkeypatch, loader):
+    """Round 7b: every registry read of the loaders goes through a registry call site, also
+    the run lookup of the bundle and the version resolution of the ``models:/`` repository."""
+    from jerisk.registry import PACKAGE_DIR as package
+
+    monkeypatch.setenv("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
+    run = json.loads(_RUN_JSON)
+    run["run"]["data"]["tags"][0]["value"] = code_digest(package)
+    failing = {"bundle": "/runs/get", "model": "/model-versions/get-download-uri"}[loader]
+
+    def handle(handler):
+        path = handler.path.split("?")[0]
+        if path.endswith(failing):
+            _answer(handler, 502, b"Bad Gateway", "text/plain")
+        elif path.endswith("/model-versions/get"):
+            _answer(handler, 200, _VERSION_JSON, "application/json")
+        elif path.endswith("/registered-models/get"):
+            _answer(handler, 200, b'{"registered_model": {"name": "je-risk"}}', "application/json")
+        elif path.endswith("/runs/get"):
+            _answer(handler, 200, json.dumps(run).encode(), "application/json")
+        else:
+            _answer(handler, 404, b"Not Found", "text/plain")
+
+    with _http_server(handle) as url:
+        monkeypatch.setenv("MLFLOW_TRACKING_URI", url)
+        monkeypatch.setenv("MLFLOW_REGISTRY_URI", url)
+        load = {"bundle": load_version_bundle, "model": load_scoring_model}[loader]
+        with pytest.raises(Exception) as raised:
+            load("1")
+    assert not isinstance(raised.value, Unavailable)
+    assert _is_transient(raised.value)
