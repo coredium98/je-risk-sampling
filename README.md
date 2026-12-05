@@ -477,7 +477,9 @@ does not change. The event then becomes `trained` or `failed` with `training_fai
 label was released by the claim, nothing is trained and the event is `failed` with
 `no_released_labels`. Every training run, bootstrap included, records the posting ids it was fitted
 on (`training_ids`) and the extra audited ones (`extra_audited_ids`) in `training_ids.json` on
-the MLflow run of its registered version, so the label cutoff can be checked from MLflow alone.
+the MLflow run of its registered version. MLflow shows which entries were used; to check that
+each extra id was eligible at the event's `claimed_at`, compare them with the release times in
+PostgreSQL (`ground_truth.released_at`).
 
 Retrained is not promoted: every retraining registers a new version of `je-risk`, and the
 promotion gate moves the `production` alias only when the candidate's holdout top-K hit rate is
