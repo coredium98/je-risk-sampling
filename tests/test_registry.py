@@ -23,6 +23,8 @@ from jerisk.registry import (
     load_reference_bundle,
     packaged_hit_rate,
     parse_digit_profile,
+    parse_mad_threshold,
+    parse_production_k_fraction,
     promote_if_better,
     promotion_decision,
     promotion_lock,
@@ -376,6 +378,14 @@ def test_digit_profile_layout_is_checked(payload):
         parse_digit_profile(payload)
 
 
+@pytest.mark.parametrize(("payload", "kind"), [([], "list"), (None, "NoneType")])
+def test_digit_profile_root_must_be_an_object(payload, kind):
+    # PR #20 review: a JSON root that is not an object; load_version_bundle maps TypeError to
+    # bundle_invalid like the layout ValueErrors.
+    with pytest.raises(TypeError, match=f"expected a JSON object, got {kind}"):
+        parse_digit_profile(payload)
+
+
 def test_digit_profile_layout_accepted():
     profile = parse_digit_profile({"digits": list(range(1, 10)), "profile": [1 / 9] * 9})
     assert profile.shape == (9,) and profile.sum() == pytest.approx(1)
@@ -694,3 +704,56 @@ def test_audited_2024_entry_reaches_training_and_holdout_is_unchanged(
     tags = client().get_run(outcome.run_id).data.tags
     assert tags["holdout_hash"] == entry_ids_hash(holdout["posting_id"])
     assert tags["extra_audited_entries"] == "4"
+
+
+# --- PR #20 round 5: bundle values are validated at load, never coerced ---------------------
+
+
+def _profile(shares):
+    return {"digits": list(range(1, 10)), "profile": shares}
+
+
+@pytest.mark.parametrize(
+    "shares",
+    [
+        [0.5] * 9,  # sums to 4.5
+        [-0.1, 0.3, 0.2, 0.2, 0.1, 0.1, 0.1, 0.05, 0.05],  # a negative share
+        ["0.301", *[0.699 / 8] * 8],  # a string
+        [True, *[0.0] * 8],  # a boolean read as 1.0 before
+        [None] * 9,  # nulls read as NaN before
+        [float("nan"), *[1 / 8] * 8],
+        [10**400, *[0.0] * 8],  # beyond float range: OverflowError before
+    ],
+    ids=["sum", "negative", "string", "boolean", "null", "nan", "beyond_float"],
+)
+def test_digit_profile_values_are_checked(shares):
+    with pytest.raises((ValueError, TypeError), match="digit_profile.json"):
+        parse_digit_profile(_profile(shares))
+
+
+@pytest.mark.parametrize(
+    "value",
+    [True, float("nan"), float("inf"), -0.01, 1.5, "0.012", None, 10**400],
+    ids=["boolean", "nan", "inf", "negative", "above_one", "string", "null", "beyond_float"],
+)
+def test_mad_threshold_must_be_a_number_in_the_unit_interval(value):
+    with pytest.raises((ValueError, TypeError), match="mad_threshold"):
+        parse_mad_threshold({"mad_threshold": value})
+
+
+def test_mad_threshold_root_must_be_an_object():
+    with pytest.raises(TypeError, match="expected a JSON object, got list"):
+        parse_mad_threshold([])
+
+
+@pytest.mark.parametrize("value", [0, -0.01, 1.01, True, "0.01", float("nan")])
+def test_production_k_fraction_must_be_in_zero_one(value):
+    with pytest.raises((ValueError, TypeError), match="production_k_fraction"):
+        parse_production_k_fraction({"production_k_fraction": value})
+
+
+def test_valid_bundle_values_are_accepted():
+    assert parse_mad_threshold({"mad_threshold": 0.012}) == 0.012
+    assert parse_mad_threshold({"mad_threshold": 0}) == 0.0
+    assert parse_production_k_fraction({"production_k_fraction": 0.01}) == 0.01
+    assert parse_production_k_fraction({"production_k_fraction": 1}) == 1.0

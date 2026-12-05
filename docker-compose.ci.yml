@@ -1,6 +1,7 @@
 # CI integration profile (plan Task 6, test 6): the production Postgres schema, an MLflow server
 # on Postgres with proxied artifacts, a one-shot seed that registers the tiny fixture model as
-# je-risk v1 behind alias production, and the production API image.
+# je-risk v1 behind alias production, the production API image and the Evidently monitoring
+# image (Task 9a).
 #   docker compose -f docker-compose.ci.yml up -d --wait
 #   pytest -m integration
 #   docker compose -f docker-compose.ci.yml down -v
@@ -104,6 +105,20 @@ services:
       interval: 3s
       timeout: 10s
       retries: 40
+
+  # Evidently side of monitoring (Task 9a), polled by tests/test_monitoring_integration.py.
+  monitoring:
+    build:
+      context: monitoring
+      target: runtime
+    image: jerisk-monitoring:ci
+    environment:
+      JERISK_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-jerisk}:${POSTGRES_PASSWORD:-jerisk-dev}@postgres:5432/jerisk
+      MONITORING_INTERVAL_SEC: ${MONITORING_INTERVAL_SEC:-2}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: on-failure
 
 volumes:
   pgdata:

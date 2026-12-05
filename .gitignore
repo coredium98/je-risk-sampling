@@ -17,6 +17,7 @@ htmlcov/
 /data/
 *.csv
 !tests/fixtures/ledger_sample.csv
+!monitoring/tests/fixtures/*.csv
 mlruns/
 
 # Agent working files

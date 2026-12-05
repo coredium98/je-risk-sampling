@@ -84,3 +84,23 @@ def test_full_dib_clean_acceptance():
     threshold, passed = acceptance_result(parts)
     print(f"Full DIB: sizes={tuple(map(len, parts))}, MAD={threshold}, accepted={passed}/50")
     assert passed / 50 >= 0.95
+
+
+def test_digit_test_on_cents_has_no_upper_bound_on_entry_totals():
+    from jerisk.features.digits import digit_profile_test_cents
+
+    reference = np.full(9, 1 / 9)
+    totals = np.array([1_200_000_000] * 299 + [250], dtype="int64")  # 12,000,000.00 and 2.50
+    result = digit_profile_test_cents(totals, reference, 1.0)
+    assert result.status == "pass" and result.n == 300
+    assert result.mad == pytest.approx(
+        np.abs(np.array([299, 1, 0, 0, 0, 0, 0, 0, 0]) / 300 - reference).mean()
+    )
+
+
+@pytest.mark.parametrize("totals", [[0, 5], [1.5, 2.0]])
+def test_digit_test_on_cents_needs_positive_whole_cents(totals):
+    from jerisk.features.digits import digit_profile_test_cents
+
+    with pytest.raises(ValueError):
+        digit_profile_test_cents(np.asarray(totals), np.full(9, 1 / 9), 1.0, min_n=1)

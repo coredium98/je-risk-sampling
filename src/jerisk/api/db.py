@@ -55,6 +55,7 @@ predictions = sa.Table(
     sa.Column("model_version", sa.Text, nullable=False),
     sa.Column("score", sa.Float, nullable=False),
     sa.Column("latency_ms", sa.Float, nullable=False),
+    sa.Index("predictions_scored_at", "scored_at"),
 )
 
 overrules = sa.Table(

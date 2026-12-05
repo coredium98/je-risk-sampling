@@ -11,6 +11,7 @@ from jerisk.features.build import (
     entry_amounts,
     entry_labels,
     fit_reference,
+    indicator_columns,
 )
 
 RT = frozenset({"R", "T"})
@@ -194,3 +195,26 @@ def test_tiers_as_plain_string_raise_type_error(ref, sample_ledger):
 def test_tiers_invalid_raise_clear_error(ref, sample_ledger, tiers, message):
     with pytest.raises(ValueError, match=message):
         build_entry_features(sample_ledger, ref, tiers)
+
+
+# --- PR #20 round 6: indicator columns are declared, never inferred ------------------------
+
+
+@pytest.mark.parametrize("tiers", [{"R"}, {"T"}, {"R", "T"}], ids=["R", "T", "RT"])
+def test_declared_indicator_columns_are_built_as_zero_or_one(sample_ledger, ref, tiers):
+    """Every column ``indicator_columns`` declares is built, once, with values in {0, 1}."""
+    train = holdout_split(split_by_year(sample_ledger)[0])[0]
+    built = build_entry_features(train[list(TRAINING_COLUMNS)], ref, tiers)
+    declared = indicator_columns(ref, tiers)
+    assert declared and len(set(declared)) == len(declared)
+    assert set(declared) <= set(built.columns)
+    for column in declared:
+        assert set(built[column].unique()) <= {0, 1}, column
+    # Discrete columns that take other values are never declared.
+    assert not {"first_digit", "n_lines", "tax_rate_max", "posting_hour"} & set(declared)
+
+
+def test_tier_j_declares_no_indicator_and_a_string_of_tiers_is_refused(ref):
+    assert indicator_columns(ref, {"J"}) == []
+    with pytest.raises(TypeError):
+        indicator_columns(ref, "RT")

@@ -163,6 +163,31 @@ def _tier_j(lines: pd.DataFrame) -> pd.DataFrame:
     return out.add_prefix("jet_")
 
 
+def indicator_columns(ref: ReferenceStats, tiers: Iterable[str]) -> list[str]:
+    """The 0/1 indicator columns of ``build_entry_features(lines, ref, tiers)``, declared here
+    next to the code that builds them (``.astype(int)`` of a condition), never inferred from
+    observed values. Monitoring stores them with each version's reference so the Evidently
+    container accepts a JSON boolean in these columns only. Tier J's flags are copied from the
+    ledger as they are (``weekend`` and ``promptly`` take values above 1), so none is declared.
+    """
+    if isinstance(tiers, str):
+        raise TypeError(f"tiers must be a collection of tier names, not the string {tiers!r}")
+    tiers = frozenset(tiers)
+    columns: list[str] = []
+    if "R" in tiers:
+        columns += [
+            "is_round_100",
+            *[f"account_{acc}" for acc in ref.accounts],
+            "account_unknown",
+            *[f"user_{name}" for name in ref.users],
+            "user_unknown",
+            "has_text",
+        ]
+    if "T" in tiers:
+        columns += ["is_weekend", "is_after_hours"]
+    return columns
+
+
 def build_entry_features(
     lines: pd.DataFrame, ref: ReferenceStats, tiers: Iterable[str]
 ) -> pd.DataFrame:

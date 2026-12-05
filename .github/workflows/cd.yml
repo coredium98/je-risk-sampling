@@ -31,6 +31,10 @@ jobs:
           - name: simulator
             context: .
             dockerfile: simulator/Dockerfile
+          - name: monitoring
+            context: monitoring
+            dockerfile: monitoring/Dockerfile
+            target: runtime
           - name: alert-sink
             context: alert_sink
             dockerfile: alert_sink/Dockerfile
@@ -51,6 +55,7 @@ jobs:
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
           push: true
           tags: |
             ghcr.io/${{ github.repository }}-${{ matrix.name }}:${{ github.sha }}

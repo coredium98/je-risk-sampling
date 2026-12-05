@@ -1,5 +1,8 @@
 import hashlib
+import pickle
 import socket
+import ssl
+import struct
 import threading
 import time
 import urllib.error
@@ -22,6 +25,7 @@ from jerisk.data.schema import (
     validate_ledger,
 )
 from jerisk.data.split import holdout_split, split_by_year
+from jerisk.monitoring.flow import _is_transient, _tls_failure
 
 
 def _entry_labels(df: pd.DataFrame) -> pd.Series:
@@ -104,6 +108,8 @@ def test_fetch_downloads_and_caches(tmp_path, monkeypatch):
 
 
 class _FakeResponse:
+    length = None  # as ``http.client`` for a body without Content-Length
+
     def __init__(self, chunks):
         self._chunks = iter(chunks)
 
@@ -201,8 +207,158 @@ def test_bounded_download_reraises_child_error_type(tmp_path):
     port = socket.create_server(("127.0.0.1", 0))
     url = f"http://127.0.0.1:{port.getsockname()[1]}/"
     port.close()  # nothing listens any more: connection refused in the child
-    with pytest.raises(urllib.error.URLError):
+    with pytest.raises(urllib.error.URLError) as raised:
         download._download_bounded(url, tmp_path / "x", deadline_s=30)
+    # PR #20 round 6: the refused connection is still transient once across the boundary.
+    assert _is_transient(raised.value)
+
+
+def _status(code: int):
+    def respond(conn):
+        conn.sendall(
+            f"HTTP/1.1 {code} Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode()
+        )
+
+    return respond
+
+
+@pytest.mark.parametrize(
+    ("status", "transient"),
+    [(404, False), (403, False), (429, True), (503, True)],
+)
+def test_http_status_of_the_download_crosses_the_process_boundary(tmp_path, status, transient):
+    """PR #20 round 6: ``HTTPError`` cannot be unpickled, so the child sends its status in a
+    ``DownloadHTTPError``; a 4xx stays permanent, 429 and 5xx are transient."""
+    with (
+        _local_server(_status(status)) as url,
+        pytest.raises(download.DownloadHTTPError) as raised,
+    ):
+        download._download_bounded(url, tmp_path / "x", deadline_s=30)
+    assert raised.value.status == status
+    assert _is_transient(raised.value) is transient
+
+
+def test_download_http_error_survives_pickling():
+    error = pickle.loads(pickle.dumps(download.DownloadHTTPError(503, "http://host/")))
+    assert (type(error), error.status, error.url) == (
+        download.DownloadHTTPError,
+        503,
+        "http://host/",
+    )
+
+
+@pytest.mark.parametrize(
+    ("exc", "transient"),
+    [
+        (urllib.error.URLError(socket.gaierror(socket.EAI_AGAIN, "try again")), True),
+        (urllib.error.URLError(socket.gaierror(socket.EAI_NONAME, "unknown host")), False),
+        (urllib.error.URLError(TimeoutError("timed out")), True),
+        (urllib.error.URLError(ConnectionResetError("reset")), True),
+        (urllib.error.URLError(ConnectionRefusedError("refused")), True),
+        (urllib.error.URLError("unknown url type: ftp"), False),
+        (urllib.error.URLError(ssl.SSLEOFError(8, "EOF occurred in violation of protocol")), True),
+        (urllib.error.URLError(ssl.SSLError(1, "[SSL: WRONG_VERSION_NUMBER]")), False),
+        (download.DownloadHTTPError(404, "http://host/"), False),
+        (download.DownloadHTTPError(500, "http://host/"), True),
+    ],
+    ids=[
+        "dns_eai_again",
+        "dns_eai_noname",
+        "timeout",
+        "reset",
+        "refused",
+        "bad_url",
+        "tls_handshake_eof",
+        "tls_wrong_version",
+        "http_404",
+        "http_500",
+    ],
+)
+def test_only_temporary_download_failures_are_transient(exc, transient):
+    assert _is_transient(exc) is transient
+
+
+# --- PR #20 round 7 (Codex re-review 5) ------------------------------------------------------
+
+_BODY = b"abcdefghijklmnop"  # 16 bytes
+
+
+def _fixed_length(body: bytes, sent: int):
+    def respond(conn):
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n" + body[:sent])
+
+    return respond
+
+
+def _chunked(body: bytes, sent: int):
+    def respond(conn):
+        head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n"
+        tail = b"\r\n0\r\n\r\n" if sent == len(body) else b""
+        conn.sendall(head + body[:sent] + tail)
+
+    return respond
+
+
+def _reset_mid_body(conn):
+    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n" + _BODY[:3])
+    time.sleep(0.3)  # the client is now waiting for the rest of the body
+    conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))  # RST
+
+
+_CUT_SHORT = {
+    "fixed_length": _fixed_length(_BODY, 3),
+    "chunked": _chunked(_BODY, 3),
+    "reset": _reset_mid_body,
+}
+_COMPLETE = {"fixed_length": _fixed_length(_BODY, 16), "chunked": _chunked(_BODY, 16)}
+
+
+@pytest.mark.parametrize("framing", ["fixed_length", "chunked", "reset"])
+def test_body_cut_short_is_transient_and_the_next_download_succeeds(tmp_path, monkeypatch, framing):
+    """Round 7, findings 1 and 7: a connection lost in the middle of the body (a chunk or a
+    Content-Length left unfinished, or a reset) is a typed, transient interruption, raised
+    before the checksum is compared; the next attempt against a complete answer succeeds."""
+    monkeypatch.setattr(download, "DIB_SHA256", hashlib.sha256(_BODY).hexdigest())
+    with _local_server(_CUT_SHORT[framing]) as url:
+        monkeypatch.setattr(download, "DIB_URL", url)
+        with pytest.raises(download.DownloadInterrupted) as raised:
+            fetch_dib(tmp_path)
+    assert _is_transient(raised.value)
+    assert list(tmp_path.iterdir()) == []  # the partial file is gone
+    with _local_server(_COMPLETE.get(framing, _COMPLETE["fixed_length"])) as url:
+        monkeypatch.setattr(download, "DIB_URL", url)
+        path = fetch_dib(tmp_path)
+    assert path.read_bytes() == _BODY
+
+
+@pytest.mark.parametrize("framing", ["fixed_length", "chunked"])
+def test_complete_body_with_a_wrong_checksum_is_still_refused(tmp_path, monkeypatch, framing):
+    """Round 7, finding 7 control: a body received in full but with the wrong digest is not an
+    interruption; it stays a permanent checksum mismatch."""
+    monkeypatch.setattr(download, "DIB_SHA256", "0" * 64)
+    with _local_server(_COMPLETE[framing]) as url:
+        monkeypatch.setattr(download, "DIB_URL", url)
+        with pytest.raises(ValueError, match="checksum mismatch") as raised:
+            fetch_dib(tmp_path)
+    assert not _is_transient(raised.value)
+
+
+def test_download_interrupted_survives_pickling():
+    error = pickle.loads(pickle.dumps(download.DownloadInterrupted(3, 16)))
+    assert (type(error), error.received, error.expected) == (download.DownloadInterrupted, 3, 16)
+    assert _is_transient(error)
+
+
+def test_untrusted_certificate_of_the_download_crosses_the_boundary_as_permanent(
+    tmp_path, untrusted_https_url
+):
+    """Round 7, finding 2: a certificate the client does not trust keeps its type across the
+    process boundary and is never retried."""
+    with pytest.raises(urllib.error.URLError) as raised:
+        download._download_bounded(untrusted_https_url, tmp_path / "x", deadline_s=30)
+    assert isinstance(raised.value.reason, ssl.SSLCertVerificationError)
+    assert _tls_failure(raised.value) == "tls_untrusted"
+    assert not _is_transient(raised.value)
 
 
 def _ledger(rows):
@@ -772,3 +928,31 @@ def test_well_formed_unfamiliar_integer_account_stays_an_alert():
     assert _alert_codes(ledger).to_dict("records") == [
         {"posting_id": "ga_5", "code": "account_unknown"}
     ]
+
+
+def test_tls_failure_of_the_download_is_permanent(tmp_path):
+    """Round 7b, I3: an ``https://`` URL on a plain HTTP port is a TLS failure that is
+    neither a refusal nor a disconnect: permanent, ``tls_failed``."""
+    with _local_server(_ok) as url, pytest.raises(urllib.error.URLError) as raised:
+        download._download_bounded(url.replace("http://", "https://"), tmp_path / "x", 30)
+    assert isinstance(raised.value.reason, ssl.SSLError)
+    assert _tls_failure(raised.value) == "tls_failed"
+    assert not _is_transient(raised.value)
+
+
+def test_redirect_whose_body_is_cut_short_is_an_interruption(tmp_path):
+    """Round 7b, M2: urllib reads a redirect's body inside ``urlopen``, outside the body
+    loop; a body cut short there is the same typed, transient interruption."""
+    with _local_server(_ok) as target:
+
+        def redirect(conn):
+            conn.sendall(
+                f"HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 16\r\n\r\nabc".encode()
+            )
+
+        with (
+            _local_server(redirect) as url,
+            pytest.raises(download.DownloadInterrupted) as raised,
+        ):
+            download._download_bounded(url, tmp_path / "x", deadline_s=30)
+    assert _is_transient(raised.value)
