@@ -206,14 +206,21 @@ that model. It also runs the first-digit test and, once the audit labels are rel
 (`LABEL_DELAY_SEC` + 60 s after the window closes), the top-K hit rate at the 1% budget. All
 of it is written to Postgres. A window with fewer than 300 entries is `insufficient_data`
 without any model being loaded. A metric that cannot be computed (for example the digit test)
-is `unavailable` on its own, with a reason code. Only a transient failure (Postgres or the
-MLflow server unreachable, a lost connection, an HTTP 5xx answer) is retried: nothing is
-written and the next run starts again from the same window. Every other failure is permanent:
-the window is written once as `unavailable` with a reason code (`model_missing`,
-`code_digest_mismatch`, `bundle_invalid`, `model_invalid`, …, or `processing_failed` for an
-unexpected error, logged with its traceback), and monitoring moves on to the next window. A
-window that fails before its scoring version is known is written the same way, as
-`window_load_failed` under the reserved model version `unknown`. Registry versions are always
+is `unavailable` on its own, with a reason code. Only a transient failure is retried:
+Postgres unreachable, a lost connection or a transient SQLSTATE (class 08 or 53, 57P01,
+57P02, 57P03, 40001, 40P01); the MLflow server, the artifact store or the ledger host
+unreachable; an HTTP 408, 429 or 5xx answer, or a temporary MLflow error code
+(`TEMPORARILY_UNAVAILABLE`, `DEADLINE_EXCEEDED`, `REQUEST_LIMIT_EXCEEDED`,
+`RESOURCE_EXHAUSTED`). A failed artifact file transfer is judged by its own error, which
+MLflow's download would otherwise hide. Nothing is written and the next run starts again
+from the same window. Every other failure is permanent, other database errors and HTTP 4xx
+answers included: the window is written once as `unavailable` with a reason code
+(`model_missing`, `registry_denied`, `code_digest_mismatch`, `bundle_missing`,
+`bundle_invalid`, `model_invalid`, …, or `processing_failed` for an unexpected error, logged
+with its traceback), and monitoring moves on to the next window. A window that fails while
+it is read or while its scoring version is chosen is written the same way, as
+`window_load_failed` under the reserved model version `unknown`; once the version is chosen,
+any later failure is stored under that real version. Registry versions are always
 integers, so `unknown` never names a real version, and no model, bundle or reference is
 loaded for it. A run that wrote any `processing_failed` or `window_load_failed` window (an
 error in our own code rather than bad input) still writes every window, then ends **Failed**
@@ -227,11 +234,14 @@ is kept apart from the rest of the code. Every `MONITORING_INTERVAL_SEC` (defaul
 reads the prepared windows and writes these metrics to `monitoring_metrics`:
 
 - the drift share (`DataDriftPreset`, the window against the model version's 2023 reference
-  features);
+  features). A JSON boolean is accepted only in the 0/1 indicator columns that the `flows`
+  container declares with the reference (`indicator_columns`, from the feature code), never
+  inferred from the stored values;
 - precision and recall of `score >= 0.5` against the released labels.
 
-The same rule holds here: only a database that cannot be reached leaves a window pending for
-the next run. Prepared data that can never give a metric (for example `features_invalid`,
+The same rule holds here: only a database that cannot be reached, a lost connection or one
+of the transient SQLSTATEs listed above leaves a window pending for the next run; any other
+database error is permanent. Prepared data that can never give a metric (for example `features_invalid`,
 `columns_invalid`, `calibration_invalid`) and any other error, Evidently's included
 (`processing_failed`), are written once as `unavailable` with that reason code and never
 retried, so they hold up neither the next window nor a later run. A run that wrote any

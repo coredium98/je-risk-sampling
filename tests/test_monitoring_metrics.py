@@ -9,6 +9,7 @@ import dataclasses
 import json
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
+from types import SimpleNamespace
 
 import mlflow
 import numpy as np
@@ -1184,3 +1185,313 @@ def test_corrupted_model_artifact_is_unavailable_and_later_versions_continue(
     data = _passes(engine)
     assert data[T0 + timedelta(minutes=5)]["details"] == {"reason": "model_invalid"}
     assert data[T0 + timedelta(minutes=10)]["status"] == "ok"
+
+
+# --- PR #20 round 6 (Codex re-review 4) -----------------------------------------------------
+
+_ARTIFACT_URI = "http://artifacts.test/store/run-1"  # not an MLflow service URL: plain proxy GET
+_BUNDLE_FILES = (
+    "reference_features.parquet",
+    "digit_profile.json",
+    "mad_threshold.json",
+    "production_k_fraction.json",
+)
+
+
+class _FakeClient:
+    """The registry calls the loaders make, answered without a server."""
+
+    def __init__(self, refusal: Exception | None = None):
+        self.refusal = refusal
+
+    def get_model_version(self, name, version):
+        if self.refusal is not None:
+            raise self.refusal
+        return SimpleNamespace(run_id="run-1")
+
+    def get_run(self, run_id):
+        return SimpleNamespace(
+            info=SimpleNamespace(artifact_uri=_ARTIFACT_URI),
+            data=SimpleNamespace(tags={"code_digest": code_digest(PACKAGE_DIR)}),
+        )
+
+
+def _response(status: int, body: bytes = b"") -> requests.Response:
+    response = requests.Response()
+    response.status_code = status
+    response._content = body
+    response._content_consumed = True
+    response.encoding = "utf-8"
+    response.url = _ARTIFACT_URI
+    return response
+
+
+def _http_artifact_store(monkeypatch, files: list[str], answer) -> list[str]:
+    """Route the loaders to an ``HttpArtifactRepository`` that lists ``files`` and answers each
+    file GET with ``answer()`` (a response, or an exception raised by the transport). The real
+    ``download_artifacts`` executor and ``HttpArtifactRepository._download_file`` run; only the
+    HTTP transport (``_get_http_response_with_retries``) and the listing are replaced."""
+    from mlflow.entities import FileInfo
+    from mlflow.store.artifact.http_artifact_repo import HttpArtifactRepository
+
+    def list_artifacts(self, path=None):
+        prefix = f"{path}/" if path else ""
+        return [
+            FileInfo(name, False, 1)
+            for name in files
+            if name.startswith(prefix) and "/" not in name[len(prefix) :]
+        ]
+
+    requested: list[str] = []
+
+    def transport(method, url, *args, **kwargs):
+        requested.append(url)
+        result = answer()
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(mlflow, "MlflowClient", lambda *args, **kwargs: _FakeClient())
+    monkeypatch.setattr(HttpArtifactRepository, "list_artifacts", list_artifacts)
+    monkeypatch.setattr("mlflow.utils.rest_utils._get_http_response_with_retries", transport)
+    monkeypatch.setattr(
+        flow_module,
+        "get_artifact_repository",
+        lambda uri: HttpArtifactRepository(f"{_ARTIFACT_URI}/model"),
+    )
+    return requested
+
+
+_LOADERS = {
+    "bundle": (load_version_bundle, [f"reference_bundle/{n}" for n in _BUNDLE_FILES]),
+    "model": (load_scoring_model, ["MLmodel"]),
+}
+
+
+@pytest.mark.parametrize("loader", ["bundle", "model"])
+def test_artifact_transfer_that_cannot_connect_is_transient(monkeypatch, loader):
+    """Fix 1: MLflow's download executor flattens transfer errors into one unchained
+    ``MlflowException``; the transfer's own error (a refused connection) is kept and decides."""
+    from jerisk.registry import ArtifactTransferError
+
+    load, files = _LOADERS[loader]
+    requested = _http_artifact_store(
+        monkeypatch, files, lambda: requests.exceptions.ConnectionError("connection refused")
+    )
+    with pytest.raises(ArtifactTransferError) as raised:
+        load("1")
+    assert requested and _is_transient(raised.value)
+    aggregate = raised.value.__cause__
+    assert isinstance(aggregate, MlflowException) and aggregate.error_code == "INTERNAL_ERROR"
+    assert aggregate.__cause__ is None and aggregate.__context__ is None
+    assert not _is_transient(aggregate)  # what the run would have seen without the transfer
+
+
+@pytest.mark.parametrize(
+    ("loader", "status", "body", "code"),
+    [
+        ("bundle", 403, b"denied", "bundle_invalid"),
+        ("bundle", 404, b"", "bundle_missing"),
+        ("bundle", 200, b"not an artifact", "bundle_invalid"),
+        ("model", 403, b"denied", "model_invalid"),
+        ("model", 404, b"", "model_invalid"),
+        ("model", 200, b"flavors: [unclosed\n", "model_invalid"),
+    ],
+    ids=[
+        "bundle_403",
+        "bundle_404",
+        "bundle_corrupt",
+        "model_403",
+        "model_404",
+        "model_corrupt",
+    ],
+)
+def test_artifact_refused_or_corrupt_is_permanent(monkeypatch, loader, status, body, code):
+    """Fix 1: a refusal (403), a missing file (404) or a corrupt file stays permanent, with its
+    literal code, through the same executor path."""
+    load, files = _LOADERS[loader]
+    _http_artifact_store(monkeypatch, files, lambda: _response(status, body))
+    with pytest.raises(Unavailable) as raised:
+        load("1")
+    assert raised.value.code == code
+    assert not _is_transient(raised.value)
+
+
+def test_plain_mlflow_exception_with_a_retry_code_is_transient(monkeypatch, tmp_path):
+    """Fix 1: when every transfer fails with one temporary MLflow code, the executor's plain
+    ``MlflowException`` carries that code and nothing else; the code alone is enough."""
+    from mlflow.store.artifact.http_artifact_repo import HttpArtifactRepository
+
+    def unavailable(self, remote_file_path, local_path):
+        raise RestException({"error_code": "TEMPORARILY_UNAVAILABLE", "message": "busy"})
+
+    _http_artifact_store(monkeypatch, ["MLmodel"], lambda: _response(200))
+    monkeypatch.setattr(HttpArtifactRepository, "_download_file", unavailable)
+    repo = HttpArtifactRepository(_ARTIFACT_URI)
+    with pytest.raises(MlflowException) as raised:
+        repo.download_artifacts("", str(tmp_path))
+    assert type(raised.value) is MlflowException
+    assert raised.value.error_code == "TEMPORARILY_UNAVAILABLE"
+    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    assert _is_transient(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("code", "transient"),
+    [
+        ("TEMPORARILY_UNAVAILABLE", True),
+        ("DEADLINE_EXCEEDED", True),
+        ("REQUEST_LIMIT_EXCEEDED", True),
+        ("RESOURCE_EXHAUSTED", True),
+        ("INTERNAL_ERROR", False),
+        ("RESOURCE_DOES_NOT_EXIST", False),
+        ("PERMISSION_DENIED", False),
+    ],
+)
+def test_plain_mlflow_exception_is_transient_only_for_a_retry_code(code, transient):
+    from mlflow.protos.databricks_pb2 import ErrorCode
+
+    exc = MlflowException("transfer failed", error_code=ErrorCode.Value(code))
+    assert _is_transient(exc) is transient
+
+
+def test_retry_error_codes_follow_mlflows_own_retry_statuses():
+    """The codes treated as temporary are exactly those MLflow maps to a status it retries,
+    except status 500 (``INTERNAL_ERROR`` is the default code of every MlflowException)."""
+    from mlflow.exceptions import ERROR_CODE_TO_HTTP_STATUS
+    from mlflow.utils.request_utils import _TRANSIENT_FAILURE_RESPONSE_CODES
+
+    expected = {
+        code
+        for code, status in ERROR_CODE_TO_HTTP_STATUS.items()
+        if status in _TRANSIENT_FAILURE_RESPONSE_CODES and status != 500
+    }
+    assert expected == flow_module.MLFLOW_RETRY_ERROR_CODES
+
+
+def _database_error(sqlstate: str, error=sa.exc.OperationalError, **kwargs) -> Exception:
+    import psycopg
+
+    return error("SELECT 1", {}, psycopg.errors.lookup(sqlstate)("server error"), **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("exc", "transient"),
+    [
+        (_database_error("08006"), True),
+        (_database_error("08001"), True),
+        (_database_error("53300"), True),
+        (_database_error("57P01"), True),
+        (_database_error("57P02"), True),
+        (_database_error("57P03"), True),
+        (_database_error("40001", sa.exc.DBAPIError), True),
+        (_database_error("40P01", sa.exc.DBAPIError), True),
+        (_database_error("55000", connection_invalidated=True), True),
+        (sa.exc.OperationalError("SELECT 1", {}, ConnectionError("refused")), True),
+        (_raised_while_handling(RuntimeError("wrapper"), _database_error("57P01")), True),
+        (_database_error("55000"), False),
+        (_database_error("58P01"), False),
+        (_database_error("42P01", sa.exc.ProgrammingError), False),
+        (_database_error("23505", sa.exc.IntegrityError), False),
+        (_raised_while_handling(RuntimeError("wrapper"), _database_error("55000")), False),
+    ],
+    ids=[
+        "08006_connection_failure",
+        "08001_cannot_connect",
+        "53300_too_many_connections",
+        "57P01_admin_shutdown",
+        "57P02_crash_shutdown",
+        "57P03_cannot_connect_now",
+        "40001_serialization_failure",
+        "40P01_deadlock",
+        "connection_invalidated",
+        "no_sqlstate",
+        "chained_transient",
+        "55000_object_not_in_prerequisite_state",
+        "58P01_undefined_file",
+        "42P01_undefined_table",
+        "23505_unique_violation",
+        "chained_permanent",
+    ],
+)
+def test_database_errors_are_transient_only_by_sqlstate_or_disconnect(exc, transient):
+    """Fix 3: an ``OperationalError`` is not transient by its type; the SQLSTATE decides."""
+    assert _is_transient(exc) is transient
+
+
+def test_failure_after_the_version_is_known_keeps_that_version(
+    engine, stream, run_once, monkeypatch
+):
+    """Fix 4: ``UNKNOWN_MODEL_VERSION`` is only for a failure while reading the window or
+    choosing its version. Version 17 is chosen, then checking its reference fails: the pass is
+    stored under 17 as ``processing_failed`` and the run ends Failed."""
+    fill_window(engine, stream[:300], T0, version="17", label=0)
+
+    def broken(conn, version):
+        raise KeyError("bug")
+
+    monkeypatch.setattr(flow_module, "_reference_exists", broken)
+    with pytest.raises(KeyError):
+        run_once(engine, T0 + timedelta(minutes=6))
+    (data,) = _passes(engine).values()
+    assert (data["model_version"], data["status"], data["details"]) == (
+        "17",
+        "unavailable",
+        {"reason": "processing_failed"},
+    )
+    metrics = _rows(engine, tables.monitoring_metrics, kind="data")
+    assert {m["details"]["model_version"] for m in metrics} == {"17"}
+    assert _rows(engine, tables.monitoring_passes, model_version=UNKNOWN_MODEL_VERSION) == []
+
+
+def test_reference_stores_the_indicator_columns_declared_by_the_feature_code(
+    engine, stream, run_once, model
+):
+    """Fix 5: the flow writes the indicator list explicitly, from ``indicator_columns``; it
+    matches the committed fixture the Evidently tests read."""
+    from jerisk.features.build import indicator_columns
+
+    fill_window(engine, stream[:MIN_ENTRIES], T0)
+    run_once(engine, T0 + timedelta(minutes=6))
+    (reference,) = _rows(engine, tables.monitoring_references)
+    declared = set(indicator_columns(model.reference, set(model.tiers)))
+    categorical = reference["categorical_columns"]
+    assert reference["indicator_columns"] == [c for c in categorical if c in declared]
+    assert "first_digit" in categorical and "first_digit" not in reference["indicator_columns"]
+    committed = json.loads((FIXTURE_DIR / "columns.json").read_text())
+    assert reference["indicator_columns"] == committed["indicator"]
+
+
+@pytest.mark.parametrize(
+    ("refusal", "code"),
+    [
+        (RestException({"error_code": "PERMISSION_DENIED", "message": "no"}), "registry_denied"),
+        (RestException({"error_code": "UNAUTHENTICATED", "message": "no"}), "registry_denied"),
+        (RestException({"error_code": "RESOURCE_DOES_NOT_EXIST", "message": "?"}), "model_missing"),
+        (RestException({"error_code": "ENDPOINT_NOT_FOUND", "message": "404"}), "model_missing"),
+    ],
+    ids=["403", "401", "404", "plain_404"],
+)
+def test_registry_refusal_is_a_literal_code_and_does_not_fail_the_run(
+    engine, stream, run_once, monkeypatch, refusal, code
+):
+    """Fix 6: a refused ``get_model_version`` is reported at the registry boundary with its own
+    code, not ``processing_failed``, and the run completes."""
+    monkeypatch.setattr(mlflow, "MlflowClient", lambda *args, **kwargs: _FakeClient(refusal))
+    with pytest.raises(Unavailable) as raised:
+        load_scoring_model("1")
+    assert raised.value.code == code
+    fill_window(engine, stream[:MIN_ENTRIES], T0, version="1")
+    result = run_once(  # no exception: the run ends Completed
+        engine,
+        T0 + timedelta(minutes=6),
+        load_model=load_scoring_model,
+        load_bundle=load_version_bundle,
+    )
+    assert result.data_passes == [T0 + timedelta(minutes=5)]
+    (data,) = _passes(engine).values()
+    assert (data["model_version"], data["status"], data["details"]) == (
+        "1",
+        "unavailable",
+        {"reason": code},
+    )

@@ -30,6 +30,9 @@ Model code: like the API (``jerisk.api.model_holder``), this process has already
 import logging
 import os
 import resource
+import socket
+import tempfile
+import urllib.error
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -42,12 +45,14 @@ import requests
 import sqlalchemy as sa
 from mlflow.exceptions import MlflowException, RestException
 from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST, ErrorCode
+from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
 from prefect import flow
 from sqlalchemy.engine import Engine
 
-from jerisk.data.download import fetch_dib, load_ledger
+from jerisk.data.download import DownloadHTTPError, fetch_dib, load_ledger
 from jerisk.data.schema import TRAINING_COLUMNS
 from jerisk.data.split import entry_ids_hash, holdout_split, split_by_year
+from jerisk.features.build import indicator_columns
 from jerisk.features.digits import (
     CALIBRATION_N_WINDOWS,
     CALIBRATION_Q,
@@ -77,9 +82,11 @@ from jerisk.monitoring.metrics import (
 from jerisk.registry import (
     PACKAGE_DIR,
     REGISTERED_MODEL,
+    ArtifactTransferError,
     ReferenceBundle,
     calibration_half,
     code_digest,
+    download_keeping_transfer_errors,
     load_reference_bundle,
 )
 from jerisk.training.flow import DEFAULT_CACHE_DIR
@@ -122,13 +129,13 @@ class FailureWritten(Exception):
         self.written = written
 
 
-# Failures that may clear on their own (database or MLflow server unreachable): nothing is
-# written, the run stops preparing windows and the next run retries from the same window.
-# ``RetryError``: MLflow retries HTTP 5xx answers itself and raises it once its retries are
-# spent. Every other failure is permanent (see ``run_monitoring_once``).
+# Failures that may clear on their own (the database, the MLflow server or the network
+# unreachable): nothing is written, the run stops preparing windows and the next run retries
+# from the same window. Every other failure is permanent (see ``run_monitoring_once``).
+# ``RetryError``: MLflow retries HTTP 408/429/5xx answers itself and raises it once its retries
+# are spent. SQLAlchemy's database errors are classified by ``_is_transient_database_error``,
+# not listed here: an ``OperationalError`` can also be a permanent statement failure.
 TRANSIENT_ERRORS = (
-    sa.exc.OperationalError,
-    sa.exc.InterfaceError,
     sa.exc.DisconnectionError,
     sa.exc.TimeoutError,
     requests.exceptions.ConnectionError,
@@ -140,45 +147,135 @@ TRANSIENT_ERRORS = (
 _MISSING = ErrorCode.Name(RESOURCE_DOES_NOT_EXIST)
 PROCESSING_FAILED = "processing_failed"  # any permanent error without a more specific code
 
+# The same SQLSTATE rule as the monitoring container (monitoring/app.py), which cannot import
+# this module. Classes: 08 connection exception, 53 insufficient resources. Codes: 57P01
+# admin shutdown, 57P02 crash shutdown, 57P03 cannot connect now, 40001 serialization
+# failure, 40P01 deadlock detected. Every other SQLSTATE is a permanent statement failure
+# (for example 55000 object not in prerequisite state, 58P01 undefined file).
+TRANSIENT_SQLSTATE_CLASSES = ("08", "53")
+TRANSIENT_SQLSTATES = ("57P01", "57P02", "57P03", "40001", "40P01")
+
+# MLflow error codes that only name a temporary condition: the codes whose HTTP status is in
+# MLflow's own retry set (mlflow.utils.request_utils._TRANSIENT_FAILURE_RESPONSE_CODES: 408,
+# 429, 500, 502, 503, 504), except those of status 500. ``INTERNAL_ERROR`` is the default code
+# of every ``MlflowException``, and ``INVALID_STATE`` and ``DATA_LOSS`` are not temporary.
+MLFLOW_RETRY_ERROR_CODES = frozenset(
+    {"TEMPORARILY_UNAVAILABLE", "DEADLINE_EXCEEDED", "REQUEST_LIMIT_EXCEEDED", "RESOURCE_EXHAUSTED"}
+)
+HTTP_RETRY_STATUSES = (408, 429)  # with every status >= 500, as MLflow retries them
+
+
+def _is_transient_database_error(exc: BaseException) -> bool:
+    """A SQLAlchemy database error that may clear on its own.
+
+    Transient: a connection SQLAlchemy invalidated (a DBAPI disconnect), a SQLSTATE in
+    ``TRANSIENT_SQLSTATE_CLASSES`` or ``TRANSIENT_SQLSTATES``, or an ``OperationalError`` /
+    ``InterfaceError`` that carries no SQLSTATE at all: psycopg sets none when the server never
+    answered (connection refused, reset or timed out before a session existed). The SQLSTATE is
+    read from the driver error (``orig.sqlstate``, psycopg 3), never from a message.
+    """
+    if not isinstance(exc, sa.exc.DBAPIError):
+        return False
+    if exc.connection_invalidated:
+        return True
+    sqlstate = getattr(exc.orig, "sqlstate", None)
+    if sqlstate is None:
+        return isinstance(exc, sa.exc.OperationalError | sa.exc.InterfaceError)
+    return sqlstate[:2] in TRANSIENT_SQLSTATE_CLASSES or sqlstate in TRANSIENT_SQLSTATES
+
+
+def _is_retry_status(status: int) -> bool:
+    return status >= 500 or status in HTTP_RETRY_STATUSES
+
 
 def _is_server_error(exc: BaseException) -> bool:
-    """An HTTP 5xx answer: from the MLflow server (``RestException``, whose error code is the
-    server's own) or from an artifact store (``requests.HTTPError``)."""
-    if isinstance(exc, RestException):
-        return exc.get_http_status_code() >= 500
+    """A temporary answer from a dependency that did answer.
+
+    - MLflow: a ``RestException`` whose server error code maps to HTTP 5xx, or any
+      ``MlflowException`` whose code is in ``MLFLOW_RETRY_ERROR_CODES`` (MLflow's download
+      executor re-raises a transfer's code on a plain ``MlflowException``, without the cause).
+    - An artifact store: a ``requests.HTTPError`` with a retry status.
+    - The ledger download: a ``DownloadHTTPError`` with a retry status, or a ``URLError``
+      whose reason is a timeout, a refused or reset connection, or a temporary DNS failure
+      (``EAI_AGAIN``). An HTTP 4xx answer stays permanent.
+    """
+    if isinstance(exc, RestException) and exc.get_http_status_code() >= 500:
+        return True
+    if isinstance(exc, MlflowException) and exc.error_code in MLFLOW_RETRY_ERROR_CODES:
+        return True
     if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
-        return exc.response.status_code >= 500
+        return _is_retry_status(exc.response.status_code)
+    if isinstance(exc, DownloadHTTPError):
+        return _is_retry_status(exc.status)
+    if isinstance(exc, urllib.error.HTTPError):
+        return _is_retry_status(exc.code)
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, socket.gaierror):
+            return reason.errno == socket.EAI_AGAIN
+        return isinstance(reason, TimeoutError | ConnectionError)
     return False
 
 
 def _is_transient(exc: BaseException) -> bool:
-    """True when ``exc`` or an exception it was raised from is a ``TRANSIENT_ERRORS`` or an
-    HTTP 5xx answer.
+    """True when ``exc`` or an exception it was raised from may clear on its own.
 
-    MLflow wraps an unreachable server in ``MlflowException`` (with the ``requests`` error as
-    ``__cause__`` for a timeout, as the implicit ``__context__`` otherwise), so the chain is
-    followed rather than the outer type alone. Types and status codes decide, never a message.
+    That is a ``TRANSIENT_ERRORS``, a transient database error, a temporary answer
+    (``_is_server_error``), or an ``ArtifactTransferError`` with at least one transient
+    transfer. MLflow wraps an unreachable server in ``MlflowException`` (with the ``requests``
+    error as ``__cause__`` for a timeout, as the implicit ``__context__`` otherwise), so the
+    chain is followed rather than the outer type alone. Types, codes and statuses decide, never
+    a message.
     """
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
-        if isinstance(current, TRANSIENT_ERRORS) or _is_server_error(current):
+        if (
+            isinstance(current, TRANSIENT_ERRORS)
+            or _is_transient_database_error(current)
+            or _is_server_error(current)
+        ):
+            return True
+        if isinstance(current, ArtifactTransferError) and any(
+            _is_transient(error) for error in current.errors
+        ):
             return True
         seen.add(id(current))
         current = current.__cause__ or current.__context__
     return False
 
 
-def _is_missing(exc: Exception) -> bool:
+def _is_missing(exc: BaseException) -> bool:
     return isinstance(exc, MlflowException) and exc.error_code == _MISSING
 
 
+def _is_missing_artifact(exc: BaseException) -> bool:
+    """A missing artifact: a local file, an MLflow ``RESOURCE_DOES_NOT_EXIST``, an HTTP 404 from
+    an artifact store, or failed transfers that were all missing."""
+    if isinstance(exc, ArtifactTransferError):
+        return bool(exc.errors) and all(_is_missing_artifact(e) for e in exc.errors)
+    if isinstance(exc, requests.exceptions.HTTPError) and exc.response is not None:
+        return exc.response.status_code == 404
+    return isinstance(exc, FileNotFoundError) or _is_missing(exc)
+
+
 def _model_version(client: mlflow.MlflowClient, version: str):
+    """The registered version, with a permanent refusal of the lookup reported at this boundary:
+    HTTP 404 (``RESOURCE_DOES_NOT_EXIST``, or ``ENDPOINT_NOT_FOUND`` for a plain-text 404) is
+    ``model_missing``; HTTP 401 or 403 (``UNAUTHENTICATED``, ``PERMISSION_DENIED``, ...) is
+    ``registry_denied``. These are dependency refusals, not errors in this code, so they do not
+    fail the run. A transient failure propagates; anything else propagates too and is written
+    ``processing_failed`` by the pass."""
     try:
         return client.get_model_version(REGISTERED_MODEL, version)
     except MlflowException as exc:
-        if _is_missing(exc):
+        if _is_transient(exc):
+            raise
+        status = exc.get_http_status_code()
+        if status == 404:
             raise Unavailable("model_missing") from exc
+        if status in (401, 403):
+            raise Unavailable("registry_denied") from exc
         raise
 
 
@@ -190,14 +287,18 @@ def load_scoring_model(version: str) -> RiskModel:
     if tag != code_digest(PACKAGE_DIR):
         raise Unavailable("code_digest_mismatch")
     try:
-        return mlflow.pyfunc.load_model(
-            f"models:/{REGISTERED_MODEL}/{version}"
-        ).unwrap_python_model()
+        # Downloaded here rather than by ``load_model("models:/...")`` so that a failed file
+        # transfer keeps its type (``download_keeping_transfer_errors``). The model is fully
+        # unpickled in memory once loaded, so its directory can go.
+        repo = get_artifact_repository(f"models:/{REGISTERED_MODEL}/{version}")
+        with tempfile.TemporaryDirectory() as tmp:
+            local = download_keeping_transfer_errors(repo, "", tmp)
+            return mlflow.pyfunc.load_model(local).unwrap_python_model()
     except Exception as exc:
         if _is_transient(exc):
             raise
         # Anything else is permanent: a malformed or missing MLmodel, an unpickling or import
-        # error of python_model.pkl, an artifact the store refuses for good.
+        # error of python_model.pkl, an artifact the store refuses for good (HTTP 403/404).
         raise Unavailable("model_invalid") from exc
 
 
@@ -211,7 +312,7 @@ def load_version_bundle(version: str) -> ReferenceBundle:
     except Exception as exc:
         if _is_transient(exc):
             raise
-        if isinstance(exc, FileNotFoundError) or _is_missing(exc):
+        if _is_missing_artifact(exc):
             raise Unavailable("bundle_missing") from exc
         # Anything else is permanent: invalid JSON (nested too deep included), a missing key, a
         # value out of range or beyond float range, a wrong digit-profile layout, an unreadable
@@ -269,10 +370,18 @@ def _reference_exists(conn, version: str) -> bool:
     )
 
 
-def _insert_reference(conn, version: str, bundle: ReferenceBundle, now: datetime) -> bool:
-    """The version's reference feature table, written once per version; True when written."""
+def _insert_reference(
+    conn, version: str, bundle: ReferenceBundle, model: RiskModel, now: datetime
+) -> bool:
+    """The version's reference feature table, written once per version; True when written.
+
+    The indicator columns (0/1 flags the worker accepts as booleans) are declared from the
+    model's feature definition, never inferred from the values observed in the reference.
+    """
     reference = bundle.reference_features
     numerical, categorical = feature_kinds(reference)
+    declared = set(indicator_columns(model.reference, set(model.tiers)))
+    indicators = [c for c in categorical if c in declared]
     inserted = conn.execute(
         t.insert_ignoring_conflicts(conn, t.monitoring_references).returning(
             t.monitoring_references.c.model_version
@@ -281,6 +390,7 @@ def _insert_reference(conn, version: str, bundle: ReferenceBundle, now: datetime
             "model_version": version,
             "numerical_columns": numerical,
             "categorical_columns": categorical,
+            "indicator_columns": indicators,
             "created_at": now,
         },
     ).first()
@@ -420,8 +530,9 @@ def data_pass(
     its entries and scores are stored (for label coverage later) with empty features. A
     permanent failure writes the pass as ``unavailable``: with its literal code for an
     ``Unavailable``, as ``processing_failed`` for any other permanent error once the scoring
-    version is known, and as ``window_load_failed`` under ``UNKNOWN_MODEL_VERSION`` for one
-    raised before (reading the window, choosing its version); for those two codes
+    version is known (checking the version's reference, loading its bundle or model, and so
+    on), and as ``window_load_failed`` under ``UNKNOWN_MODEL_VERSION`` only for one raised
+    while reading the window or choosing its version; for those two codes
     ``FailureWritten`` is raised once the rows are written, as for a calibration written
     ``processing_failed``. A transient failure (``_is_transient``) propagates and nothing is
     written.
@@ -430,10 +541,6 @@ def data_pass(
         with engine.connect() as conn:
             data = load_window(conn, window, now)
             version = scoring_version(data.entries["model_version"])
-            reference_exists = _reference_exists(conn, version)
-        n = len(data.entries)
-        counts = data.entries["model_version"].value_counts().items()
-        versions = {str(k): int(v) for k, v in counts}
     except Exception as exc:
         if _is_transient(exc):
             raise
@@ -454,9 +561,17 @@ def data_pass(
             now,
         )
         raise FailureWritten(written) from exc
-    details = {"model_version": version, "versions": versions}
+    # From here on the scoring version is known: a failure is stored under it, never under
+    # UNKNOWN_MODEL_VERSION.
+    details: dict = {"model_version": version}
+    n = window.n_entries
     loaders = (load_model, load_bundle, load_holdout)
     try:
+        n = len(data.entries)
+        counts = data.entries["model_version"].value_counts().items()
+        details = {**details, "versions": {str(k): int(v) for k, v in counts}}
+        with engine.connect() as conn:
+            reference_exists = _reference_exists(conn, version)
         return _prepare_data_pass(
             engine, window, now, data, version, reference_exists, details, loaders
         )
@@ -492,7 +607,7 @@ def _prepare_data_pass(
     calibration_error: Exception | None = None
     if n < MIN_ENTRIES:
         metrics = compute_data_metrics(data, None)
-        bundle, features, calibration = None, None, None
+        bundle, model, features, calibration = None, None, None, None
     else:
         try:
             bundle, model = load_bundle(version), load_model(version)
@@ -521,7 +636,9 @@ def _prepare_data_pass(
                 calibration_error = exc
 
     with engine.begin() as conn:
-        reference_written = bundle is not None and _insert_reference(conn, version, bundle, now)
+        reference_written = bundle is not None and _insert_reference(
+            conn, version, bundle, model, now
+        )
         if reference_written and calibration is not None:
             _insert_calibration(conn, version, calibration, now)
         written = _insert_pass(
@@ -700,12 +817,14 @@ def run_monitoring_once(
 ) -> MonitoringRun:
     """One monitoring pass over the database at ``engine`` (see the module docstring).
 
-    Failures are told apart by type, never by message. Only a transient failure
-    (``_is_transient``: the database or the MLflow server unreachable, an HTTP 5xx) stops that
-    loop, writes nothing and returns, so the next run retries the same window. Every other
-    failure is permanent: the pass writes it as ``unavailable``, with the literal code of an
-    ``Unavailable`` or as ``processing_failed`` (logged with its traceback), and the cursor
-    moves on. A permanent error raised before the window's scoring version is known is written
+    Failures are told apart by type, code and status, never by message. Only a transient
+    failure (``_is_transient``: the database unreachable or a transient SQLSTATE, the MLflow
+    server, the artifact store or the ledger host unreachable, an HTTP 408/429/5xx answer or a
+    temporary MLflow error code) stops that loop, writes nothing and returns, so the next run
+    retries the same window. Every other failure is permanent: the pass writes it as
+    ``unavailable``, with the literal code of an ``Unavailable`` (a registry refusal included:
+    ``model_missing``, ``registry_denied``) or as ``processing_failed`` (logged with its
+    traceback), and the cursor moves on. A permanent error raised before the window's scoring version is known is written
     the same way under ``UNKNOWN_MODEL_VERSION`` (``window_load_failed``). Bad-input codes leave
     the run Completed. A ``processing_failed`` or ``window_load_failed`` pass points at an
     error in this code: every window is still written and the cursor still moves, but the

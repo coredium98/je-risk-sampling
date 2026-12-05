@@ -47,6 +47,7 @@ CREATE TABLE monitoring_references (
     model_version text PRIMARY KEY,
     numerical_columns jsonb NOT NULL,
     categorical_columns jsonb NOT NULL,
+    indicator_columns jsonb NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now()
 );
 

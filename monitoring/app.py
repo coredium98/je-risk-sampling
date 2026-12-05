@@ -31,9 +31,10 @@ entry is predicted positive, precision is undefined: an ``ok`` performance pass 
 precision with ``details.reason = "no_predicted_positive"`` (scikit-learn would otherwise report
 0 with a warning); dashboards and alerts must handle a null value under status ``ok``.
 
-Failures are told apart by type, never by message. Only a transient failure (``is_transient``:
-the database unreachable or its connection lost) leaves an item pending; the next run retries
-it. Every other failure is permanent: the item is written once as ``unavailable`` with a literal
+Failures are told apart by type and code, never by message. Only a transient failure
+(``is_transient``: the database unreachable or its connection lost, or a transient SQLSTATE:
+class 08 or 53, 57P01, 57P02, 57P03, 40001, 40P01) leaves an item pending; the next run
+retries it. Any other database error (55000, 58P01, a constraint violation, ...) is permanent. Every other failure is permanent: the item is written once as ``unavailable`` with a literal
 reason code (a specific code where the input is known to be invalid, ``processing_failed`` for
 any other error, Evidently's included), the error is logged with its traceback, and the item is
 never retried, so it blocks neither the next item nor a later run.
@@ -99,6 +100,7 @@ monitoring_references = sa.Table(
     sa.Column("model_version", sa.Text, primary_key=True),
     sa.Column("numerical_columns", _JSON, nullable=False),
     sa.Column("categorical_columns", _JSON, nullable=False),
+    sa.Column("indicator_columns", _JSON, nullable=False),
 )
 monitoring_reference_rows = sa.Table(
     "monitoring_reference_rows",
@@ -289,9 +291,9 @@ def _pending(conn, pass_kind: str, metric_kind: str) -> list:
 
 # Failures that may clear on their own (the database unreachable, its connection lost or a
 # pool timeout): the item is left pending and the next run retries it. Nothing else is retried.
+# A driver error (OperationalError, InterfaceError, ...) is transient only by
+# _is_transient_database_error, never by its type alone.
 TRANSIENT_ERRORS = (
-    sa.exc.OperationalError,
-    sa.exc.InterfaceError,
     sa.exc.DisconnectionError,
     sa.exc.TimeoutError,
     ConnectionError,
@@ -299,16 +301,41 @@ TRANSIENT_ERRORS = (
 )
 
 
+# PostgreSQL SQLSTATEs that may clear on their own: connection exceptions (class 08),
+# insufficient resources (class 53), an administrator or crash shutdown, a server not yet
+# accepting connections, and a serialization failure or deadlock (retrying the transaction is
+# the documented remedy). Every other SQLSTATE (55000, 58P01, ...) is permanent. The same rule
+# is in jerisk.monitoring.flow, which this module cannot import.
+TRANSIENT_SQLSTATE_CLASSES = ("08", "53")
+TRANSIENT_SQLSTATES = ("57P01", "57P02", "57P03", "40001", "40P01")
+
+
+def _is_transient_database_error(exc: BaseException) -> bool:
+    """True for a SQLAlchemy driver error that may clear on its own: a connection SQLAlchemy
+    marked invalidated (a disconnect), a SQLSTATE listed above, or an ``OperationalError`` or
+    ``InterfaceError`` without any SQLSTATE (the client never reached the server). Decided on
+    the error's type, flag and ``orig.sqlstate`` only, never on a message."""
+    if not isinstance(exc, sa.exc.DBAPIError):
+        return False
+    if exc.connection_invalidated:
+        return True
+    sqlstate = getattr(exc.orig, "sqlstate", None)
+    if sqlstate is None:
+        return isinstance(exc, sa.exc.OperationalError | sa.exc.InterfaceError)
+    return sqlstate[:2] in TRANSIENT_SQLSTATE_CLASSES or sqlstate in TRANSIENT_SQLSTATES
+
+
 def is_transient(exc: BaseException) -> bool:
-    """True when ``exc`` or an exception it was raised from is a ``TRANSIENT_ERRORS``.
+    """True when ``exc`` or an exception it was raised from is a ``TRANSIENT_ERRORS`` or a
+    transient database error (``_is_transient_database_error``).
 
     The chain (``__cause__``, else ``__context__``) is followed, as a driver error may be wrapped
-    in another exception; the decision is made on types only, never on a message.
+    in another exception; the decision is made on types and codes only, never on a message.
     """
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
-        if isinstance(current, TRANSIENT_ERRORS):
+        if isinstance(current, TRANSIENT_ERRORS) or _is_transient_database_error(current):
             return True
         seen.add(id(current))
         current = current.__cause__ or current.__context__
@@ -348,29 +375,11 @@ def _is_count(value) -> bool:
 
 def _is_feature_value(value, indicator: bool) -> bool:
     """True for a finite JSON number a float can hold. A boolean is accepted only in a 0/1
-    indicator column (see ``_indicator_columns``), never as an amount, a digit or a count."""
+    indicator column (declared by the flows container in ``indicator_columns``), never as an
+    amount, a digit or a count."""
     if isinstance(value, bool):
         return indicator
     return _is_number(value)
-
-
-def _is_zero_or_one(value) -> bool:
-    return isinstance(value, bool) or (_is_number(value) and value in (0, 1))
-
-
-def _indicator_columns(rows, categorical: list[str]) -> frozenset[str]:
-    """Categorical columns whose every reference value is 0 or 1 (JSON booleans included).
-
-    The feature code (``jerisk.features.build``) writes its indicators (accounts, users, flags)
-    as 0/1 values and every other categorical column (first digit, line counts, tax rates) with
-    other values too, so the reference itself tells the indicators apart; this module never
-    imports ``jerisk``. Malformed rows are ignored here and rejected by ``_features``.
-    """
-    return frozenset(
-        c
-        for c in categorical
-        if all(isinstance(r.features, dict) and _is_zero_or_one(r.features.get(c)) for r in rows)
-    )
 
 
 def _features(
@@ -449,21 +458,27 @@ def _status(row, allowed: tuple[str, ...]) -> str:
     return row.status
 
 
-def _columns(ref) -> tuple[list[str], list[str]]:
-    """The stored column lists: two lists of strings, not both empty, no name twice (within a
-    list or across both); anything else (null, a string, a nested list) is ``columns_invalid``.
+def _columns(ref) -> tuple[list[str], list[str], frozenset[str]]:
+    """The stored column lists: ``numerical`` and ``categorical`` are lists of strings, not both
+    empty, no name twice (within a list or across both); ``indicator_columns`` (the 0/1 flags
+    declared by the flows container from the feature code, never inferred from values) is a
+    list of distinct strings, each one a categorical column. Anything else (null, a string, a
+    nested list, an unknown or numerical indicator) is ``columns_invalid``.
     """
     numerical, categorical = ref.numerical_columns, ref.categorical_columns
-    if not isinstance(numerical, list) or not isinstance(categorical, list):
+    indicators = ref.indicator_columns
+    if not all(isinstance(v, list) for v in (numerical, categorical, indicators)):
         raise InputUnavailable("columns_invalid")
     columns = numerical + categorical
     if (
         not columns
-        or not all(isinstance(c, str) for c in columns)
+        or not all(isinstance(c, str) for c in columns + indicators)
         or len(set(columns)) != len(columns)
+        or len(set(indicators)) != len(indicators)
+        or not set(indicators) <= set(categorical)
     ):
         raise InputUnavailable("columns_invalid")
-    return numerical, categorical
+    return numerical, categorical, frozenset(indicators)
 
 
 def _reference(engine, version: str, references: dict):
@@ -484,8 +499,7 @@ def _reference(engine, version: str, references: dict):
         try:
             if ref is None:
                 raise InputUnavailable("reference_missing")
-            numerical, categorical = _columns(ref)
-            indicators = _indicator_columns(rows, categorical)
+            numerical, categorical, indicators = _columns(ref)
             frame = _features(rows, numerical, categorical, "reference_missing", indicators)
             references[version] = (numerical, categorical, indicators, frame)
         except InputUnavailable as exc:

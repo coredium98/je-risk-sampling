@@ -5,7 +5,8 @@ can create them on SQLite with ``create_schema`` (with the API tables of ``jeris
 
 Prepared data, read by the ``monitoring`` container (Evidently, pandas 2, no ``jerisk``):
 
-- ``monitoring_references``: one row per model version, with the column kinds Evidently needs;
+- ``monitoring_references``: one row per model version, with the column kinds Evidently needs
+  and the declared 0/1 indicator columns;
   ``monitoring_reference_rows``: that version's 2023 reference feature table, one row per entry.
 - ``monitoring_passes``: one row per ``(window_end, kind)`` pass, ``kind`` in ``data`` or
   ``performance``, written once; ``status`` is the window's drift or performance status, or
@@ -62,6 +63,7 @@ monitoring_references = sa.Table(
     sa.Column("model_version", sa.Text, primary_key=True),
     sa.Column("numerical_columns", _JSON, nullable=False),
     sa.Column("categorical_columns", _JSON, nullable=False),
+    sa.Column("indicator_columns", _JSON, nullable=False),  # 0/1 flags, declared by build.py
     sa.Column("created_at", _TS, nullable=False),
 )
 

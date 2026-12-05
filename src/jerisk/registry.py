@@ -24,6 +24,7 @@ from typing import NamedTuple
 import mlflow
 import numpy as np
 import pandas as pd
+from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
 
 import jerisk
 from jerisk.data.split import entry_ids_hash, holdout_split
@@ -154,15 +155,64 @@ def parse_production_k_fraction(payload: dict) -> float:
     return value
 
 
+class ArtifactTransferError(Exception):
+    """The file transfers that failed during one artifact download, each with its own type.
+
+    ``ArtifactRepository.download_artifacts`` runs the transfers in a thread pool and replaces
+    their errors with one ``MlflowException`` that has neither cause nor context, and whose
+    error code is ``INTERNAL_ERROR`` unless every failure shares one other code: a connection
+    error then looks like any internal error. ``errors`` keeps the originals so that callers can
+    classify them by type; the aggregate is this exception's ``__cause__``.
+    """
+
+    def __init__(self, errors: list[BaseException]):
+        super().__init__(f"{len(errors)} artifact file transfer(s) failed")
+        self.errors = list(errors)
+
+
+def download_keeping_transfer_errors(repo, artifact_path: str, dst_path: str) -> str:
+    """``repo.download_artifacts(artifact_path, dst_path)``, raising ``ArtifactTransferError``
+    when file transfers failed.
+
+    The transfer boundary is the repository's ``_download_file``. A repository that delegates
+    to another one (``models:/``, ``runs:/``) is followed down to the one that transfers. Its
+    ``_download_file`` is wrapped on that instance only, for the duration of this call.
+    """
+    target = repo
+    while getattr(target, "repo", None) is not None:
+        target = target.repo
+    own = vars(target).get("_download_file")
+    transfer = target._download_file
+    errors: list[BaseException] = []
+
+    def recorded(remote_file_path, local_path):
+        try:
+            return transfer(remote_file_path, local_path)
+        except Exception as exc:
+            errors.append(exc)  # list.append is atomic: transfers run in a thread pool
+            raise
+
+    target._download_file = recorded
+    try:
+        return repo.download_artifacts(artifact_path, dst_path)
+    except Exception as exc:
+        if errors:
+            raise ArtifactTransferError(errors) from exc
+        raise
+    finally:
+        if own is None:
+            del target._download_file
+        else:
+            target._download_file = own
+
+
 def load_reference_bundle(version: str) -> ReferenceBundle:
     """Reference bundle of registered version ``version`` of ``je-risk``."""
-    run_id = mlflow.MlflowClient().get_model_version(REGISTERED_MODEL, version).run_id
+    client = mlflow.MlflowClient()
+    run_id = client.get_model_version(REGISTERED_MODEL, version).run_id
+    repo = get_artifact_repository(client.get_run(run_id).info.artifact_uri)
     with tempfile.TemporaryDirectory() as tmp:
-        root = Path(
-            mlflow.artifacts.download_artifacts(
-                run_id=run_id, artifact_path=BUNDLE_DIR, dst_path=tmp
-            )
-        )
+        root = Path(download_keeping_transfer_errors(repo, BUNDLE_DIR, tmp))
 
         def read(name: str):
             return json.loads((root / name).read_text())

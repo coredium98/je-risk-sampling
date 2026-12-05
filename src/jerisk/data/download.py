@@ -8,6 +8,7 @@ import multiprocessing
 import os
 import pickle
 import tempfile
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -42,6 +43,22 @@ def _download(url: str, dest: Path) -> None:
             out.write(chunk)
 
 
+class DownloadHTTPError(OSError):
+    """An HTTP error status from the download server, as the parent process receives it.
+
+    ``urllib.error.HTTPError`` cannot cross the process boundary (unpickling it calls its
+    constructor without arguments), so the child sends this instead, with the status kept.
+    """
+
+    def __init__(self, status: int, url: str):
+        super().__init__(f"HTTP {status} from {url}")
+        self.status = status
+        self.url = url
+
+    def __reduce__(self):
+        return (type(self), (self.status, self.url))
+
+
 def _child(conn, url: str, dest: Path) -> None:
     """Child-process entry: report network and file errors to the parent with their type.
 
@@ -49,7 +66,11 @@ def _child(conn, url: str, dest: Path) -> None:
     """
     try:
         _download(url, dest)
-    except (OSError, ValueError) as exc:  # URLError, HTTPError, TimeoutError are OSError
+    except urllib.error.HTTPError as exc:
+        exc.close()  # it holds the response; only its status is sent
+        conn.send(DownloadHTTPError(exc.code, url))
+        return
+    except (OSError, ValueError) as exc:  # URLError, TimeoutError are OSError
         try:
             conn.send(exc)
         except (pickle.PicklingError, TypeError, AttributeError):  # e.g. HTTPError holds a socket

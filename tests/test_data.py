@@ -1,4 +1,5 @@
 import hashlib
+import pickle
 import socket
 import threading
 import time
@@ -22,6 +23,7 @@ from jerisk.data.schema import (
     validate_ledger,
 )
 from jerisk.data.split import holdout_split, split_by_year
+from jerisk.monitoring.flow import _is_transient
 
 
 def _entry_labels(df: pd.DataFrame) -> pd.Series:
@@ -201,8 +203,71 @@ def test_bounded_download_reraises_child_error_type(tmp_path):
     port = socket.create_server(("127.0.0.1", 0))
     url = f"http://127.0.0.1:{port.getsockname()[1]}/"
     port.close()  # nothing listens any more: connection refused in the child
-    with pytest.raises(urllib.error.URLError):
+    with pytest.raises(urllib.error.URLError) as raised:
         download._download_bounded(url, tmp_path / "x", deadline_s=30)
+    # PR #20 round 6: the refused connection is still transient once across the boundary.
+    assert _is_transient(raised.value)
+
+
+def _status(code: int):
+    def respond(conn):
+        conn.sendall(
+            f"HTTP/1.1 {code} Status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encode()
+        )
+
+    return respond
+
+
+@pytest.mark.parametrize(
+    ("status", "transient"),
+    [(404, False), (403, False), (429, True), (503, True)],
+)
+def test_http_status_of_the_download_crosses_the_process_boundary(tmp_path, status, transient):
+    """PR #20 round 6: ``HTTPError`` cannot be unpickled, so the child sends its status in a
+    ``DownloadHTTPError``; a 4xx stays permanent, 429 and 5xx are transient."""
+    with (
+        _local_server(_status(status)) as url,
+        pytest.raises(download.DownloadHTTPError) as raised,
+    ):
+        download._download_bounded(url, tmp_path / "x", deadline_s=30)
+    assert raised.value.status == status
+    assert _is_transient(raised.value) is transient
+
+
+def test_download_http_error_survives_pickling():
+    error = pickle.loads(pickle.dumps(download.DownloadHTTPError(503, "http://host/")))
+    assert (type(error), error.status, error.url) == (
+        download.DownloadHTTPError,
+        503,
+        "http://host/",
+    )
+
+
+@pytest.mark.parametrize(
+    ("exc", "transient"),
+    [
+        (urllib.error.URLError(socket.gaierror(socket.EAI_AGAIN, "try again")), True),
+        (urllib.error.URLError(socket.gaierror(socket.EAI_NONAME, "unknown host")), False),
+        (urllib.error.URLError(TimeoutError("timed out")), True),
+        (urllib.error.URLError(ConnectionResetError("reset")), True),
+        (urllib.error.URLError(ConnectionRefusedError("refused")), True),
+        (urllib.error.URLError("unknown url type: ftp"), False),
+        (download.DownloadHTTPError(404, "http://host/"), False),
+        (download.DownloadHTTPError(500, "http://host/"), True),
+    ],
+    ids=[
+        "dns_eai_again",
+        "dns_eai_noname",
+        "timeout",
+        "reset",
+        "refused",
+        "bad_url",
+        "http_404",
+        "http_500",
+    ],
+)
+def test_only_temporary_download_failures_are_transient(exc, transient):
+    assert _is_transient(exc) is transient
 
 
 def _ledger(rows):

@@ -14,6 +14,7 @@ from pathlib import Path
 import app
 import numpy as np
 import pandas as pd
+import psycopg
 import pytest
 import sqlalchemy as sa
 
@@ -64,6 +65,7 @@ def prepare(
                     "model_version": version,
                     "numerical_columns": kinds["numerical"],
                     "categorical_columns": kinds["categorical"],
+                    "indicator_columns": kinds["indicator"],
                 },
             )
             conn.execute(
@@ -486,7 +488,7 @@ def test_boolean_in_a_categorical_column_is_an_indicator(engine, frames, kinds):
     """A 0/1 indicator stored as a JSON boolean stays valid in an indicator column."""
     prepare(engine, kinds, frames["reference"], frames["clean"])
     column = "is_round_100"
-    assert column in kinds["categorical"] and set(frames["reference"][column]) <= {0, 1}
+    assert column in kinds["indicator"]
     with engine.begin() as conn:
         current = conn.execute(
             sa.select(app.monitoring_window_rows.c.features).where(
@@ -553,6 +555,12 @@ def _operational_error():
     return sa.exc.OperationalError("SELECT 1", {}, ConnectionError("connection refused"))
 
 
+def _database_error(sqlstate: str, error=sa.exc.OperationalError, **kwargs) -> Exception:
+    """A SQLAlchemy error wrapping the psycopg error class of ``sqlstate``, as raised by the
+    driver (the class carries the SQLSTATE; no server is needed)."""
+    return error("SELECT 1", {}, psycopg.errors.lookup(sqlstate)("server error"), **kwargs)
+
+
 def _wrapped(outer: Exception, inner: Exception) -> Exception:
     """``outer`` raised while handling ``inner`` (implicit ``__context__``)."""
     try:
@@ -574,6 +582,15 @@ def _wrapped(outer: Exception, inner: Exception) -> Exception:
         ConnectionRefusedError("refused"),
         TimeoutError("timed out"),
         _wrapped(RuntimeError("wrapper"), ConnectionResetError("reset")),
+        sa.exc.OperationalError("SELECT 1", {}, psycopg.OperationalError("no server")),
+        _database_error("08006"),
+        _database_error("53300"),
+        _database_error("57P01"),
+        _database_error("57P02"),
+        _database_error("57P03"),
+        _database_error("40001", sa.exc.DBAPIError),
+        _database_error("40P01", sa.exc.DBAPIError),
+        _database_error("55000", connection_invalidated=True),
     ],
     ids=[
         "operational",
@@ -583,6 +600,15 @@ def _wrapped(outer: Exception, inner: Exception) -> Exception:
         "refused",
         "timeout",
         "chain",
+        "no_sqlstate",
+        "08006_connection_failure",
+        "53300_too_many_connections",
+        "57P01_admin_shutdown",
+        "57P02_crash_shutdown",
+        "57P03_cannot_connect_now",
+        "40001_serialization_failure",
+        "40P01_deadlock",
+        "connection_invalidated",
     ],
 )
 def test_unreachable_database_is_transient(exc):
@@ -597,8 +623,22 @@ def test_unreachable_database_is_transient(exc):
         sa.exc.IntegrityError("INSERT", {}, Exception("constraint")),
         sa.exc.DataError("INSERT", {}, Exception("NaN in JSONB")),
         _wrapped(RuntimeError("wrapper"), KeyError("column")),
+        _database_error("55000"),
+        _database_error("58P01"),
+        _database_error("42P01", sa.exc.ProgrammingError),
+        _database_error("23505", sa.exc.IntegrityError),
     ],
-    ids=["value", "zero_division", "integrity", "data", "chain"],
+    ids=[
+        "value",
+        "zero_division",
+        "integrity",
+        "data",
+        "chain",
+        "55000_object_not_in_prerequisite_state",
+        "58P01_undefined_file",
+        "42P01_undefined_table",
+        "23505_unique_violation",
+    ],
 )
 def test_other_errors_are_permanent(exc):
     assert not app.is_transient(exc)
@@ -691,13 +731,12 @@ def test_permanent_threshold_error_is_unavailable_once(
     assert app.run_once(engine) == (0, 0, 0)
 
 
-def _set_reference_columns(engine, numerical, categorical) -> None:
+def _set_reference_columns(engine, numerical, categorical, indicators=None) -> None:
+    values = {"numerical_columns": numerical, "categorical_columns": categorical}
+    if indicators is not None:
+        values["indicator_columns"] = indicators
     with engine.begin() as conn:
-        conn.execute(
-            app.monitoring_references.update().values(
-                numerical_columns=numerical, categorical_columns=categorical
-            )
-        )
+        conn.execute(app.monitoring_references.update().values(**values))
 
 
 @pytest.mark.parametrize(
@@ -826,6 +865,55 @@ def test_repeated_id_in_a_calibration_window_is_invalid(engine, frames, kinds):
     app.run_once(engine)
     (row,) = thresholds(engine)
     assert row["status"] == "unavailable" and row["details"]["reason"] == "calibration_invalid"
+
+
+@pytest.mark.parametrize(
+    "indicators",
+    [
+        lambda k: None,
+        lambda k: "is_round_100",
+        lambda k: [["is_round_100"]],
+        lambda k: ["is_round_100", "is_round_100"],
+        lambda k: ["not_a_column"],
+        lambda k: [k["numerical"][0]],
+    ],
+    ids=["null", "string", "nested_list", "repeated", "unknown", "numerical"],
+)
+def test_malformed_indicator_lists_are_unavailable_after_one_run(engine, frames, kinds, indicators):
+    """Round 6: the declared indicator list is validated like the other column lists."""
+    prepare(engine, kinds, frames["reference"], frames["clean"])
+    with engine.begin() as conn:
+        conn.execute(app.monitoring_references.update().values(indicator_columns=indicators(kinds)))
+    assert app.run_once(engine) == (1, 0, 0)
+    rows = metrics(engine, "drift")
+    assert rows["drift_share"]["status"] == "unavailable"
+    assert rows["drift_share"]["details"]["reason"] == "columns_invalid"
+    assert app.run_once(engine) == (0, 0, 0)
+
+
+def test_first_digit_with_an_all_ones_reference_still_rejects_a_boolean(engine, frames, kinds):
+    """Round 6: indicators are declared, never inferred from values. A reference whose every
+    ``first_digit`` is 1 does not make that column an indicator: ``true`` stays invalid."""
+    assert "first_digit" in kinds["categorical"] and "first_digit" not in kinds["indicator"]
+    reference = frames["reference"].assign(first_digit=1)
+    prepare(engine, kinds, reference, frames["clean"])
+    _set_feature(engine, "w0", "first_digit", True)
+    assert app.run_once(engine) == (1, 0, 0)
+    rows = metrics(engine, "drift")
+    assert rows["drift_share"]["status"] == "unavailable"
+    assert rows["drift_share"]["details"]["reason"] == "features_invalid"
+
+
+def test_boolean_in_a_column_declared_an_indicator_is_accepted(engine, frames, kinds):
+    """The declared list, not the values, decides: once ``first_digit`` is declared an
+    indicator (as a test of the mechanism only), a boolean there is read as 0/1."""
+    prepare(engine, kinds, frames["reference"], frames["clean"])
+    _set_reference_columns(
+        engine, kinds["numerical"], kinds["categorical"], [*kinds["indicator"], "first_digit"]
+    )
+    _set_feature(engine, "w0", "first_digit", True)
+    app.run_once(engine)
+    assert metrics(engine, "drift")["drift_share"]["status"] == "ok"
 
 
 def test_boolean_in_a_categorical_column_that_is_not_an_indicator_is_invalid(engine, frames, kinds):
