@@ -356,8 +356,10 @@ def test_rule_labels_route_to_the_sink(rules):
 def test_population_alert_is_linked_and_uses_the_root_contact_point(rules):
     rule = rules["Possible manipulation — investigate"]
     assert rule["uid"] == "population-drift"
-    assert rule["annotations"]["__dashboardUid__"] == "je-risk-population"
-    assert rule["annotations"]["__panelId__"] == "1"
+    assert rule["dashboardUid"] == "je-risk-population"
+    assert rule["panelId"] == 1
+    assert rule["annotations"]["__dashboardUid__"] == rule["dashboardUid"]
+    assert rule["annotations"]["__panelId__"] == str(rule["panelId"])
     assert "notification_settings" not in rule
     data, condition = rule["data"]
     assert data["datasourceUid"] == POSTGRES_UID
@@ -425,6 +427,11 @@ def test_every_provisioning_file_declares_api_version_1():
 
 
 # --- Compose -------------------------------------------------------------------------------
+
+
+def test_default_simulator_rate_supports_full_alert_windows(compose):
+    assert compose["services"]["simulator"]["environment"]["RATE_PER_SEC"] == "${RATE_PER_SEC:-3}"
+    assert "RATE_PER_SEC=3" in (ROOT / ".env.example").read_text().splitlines()
 
 
 def test_compose_images_are_pinned(compose):

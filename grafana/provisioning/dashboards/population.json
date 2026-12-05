@@ -483,7 +483,8 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit"
+          "unit": "percentunit",
+          "noValue": "No decisions in range"
         },
         "overrides": []
       }

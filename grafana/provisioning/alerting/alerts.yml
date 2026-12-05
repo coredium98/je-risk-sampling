@@ -215,21 +215,26 @@ groups:
               editorMode: code
               rawQuery: true
               rawSql: |
+                WITH latest AS (
+                  SELECT p.window_end, p.model_version, p.n_entries, m.value
+                  FROM monitoring_passes p
+                  JOIN monitoring_metrics m ON m.window_end = p.window_end
+                    AND m.kind = 'drift' AND m.metric = 'drift_share' AND m.status = 'ok'
+                  WHERE p.kind = 'data' AND p.status = 'ok'
+                    AND p.window_end BETWEEN now() - interval '15 minutes' AND now()
+                  ORDER BY p.window_end DESC
+                  LIMIT 1
+                )
                 SELECT CASE WHEN EXISTS (
                   SELECT 1
-                  FROM monitoring_passes p
+                  FROM latest p
                   JOIN monitoring_passes prev ON prev.kind = 'data'
                     AND prev.window_end = p.window_end - interval '5 minutes'
                     AND prev.model_version = p.model_version
-                  JOIN monitoring_metrics m ON m.window_end = p.window_end
-                    AND m.kind = 'drift' AND m.metric = 'drift_share' AND m.status = 'ok'
                   JOIN monitoring_thresholds t ON t.model_version = p.model_version
                     AND t.metric = 'drift_share' AND t.status = 'ok'
                     AND coalesce((to_jsonb(t)->>'alerts')::boolean, true)
-                  WHERE p.window_end = date_bin(interval '5 minutes', now(), timestamptz '2000-01-01 00:00Z')
-                    AND p.kind = 'data' AND p.status = 'ok' AND p.model_version <> 'unknown'
-                    AND p.n_entries >= 600
-                    AND m.value > t.value
+                  WHERE p.model_version <> 'unknown' AND p.n_entries >= 600 AND p.value > t.value
                 ) THEN 1 ELSE 0 END AS crossed
           - refId: B
             datasourceUid: __expr__
@@ -243,7 +248,9 @@ groups:
         for: 0s
         labels:
           severity: warning
+        dashboardUid: je-risk-population
+        panelId: 1
         annotations:
           __dashboardUid__: je-risk-population
-          __panelId__: "1"
-          summary: Population drift exceeds the scoring version's calibrated threshold in the last full window.
+          __panelId__: '1'
+          summary: Population drift exceeds the scoring version's calibrated threshold in the latest fully measured window (at most 15 minutes old).

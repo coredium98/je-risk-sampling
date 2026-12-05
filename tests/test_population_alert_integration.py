@@ -59,7 +59,7 @@ def test_drift_alert_uses_only_the_last_full_eligible_window():
             "UPDATE monitoring_passes SET window_end = window_end - interval '5 minutes' WHERE window_end < (SELECT max(window_end) FROM monitoring_passes)",
             "UPDATE monitoring_passes SET status = 'insufficient_data'",
             "UPDATE monitoring_passes SET status = 'unavailable'",
-            "UPDATE monitoring_passes SET model_version = 'unknown'",
+            "UPDATE monitoring_metrics SET kind = 'classification'",
             "UPDATE monitoring_passes SET window_end = window_end - interval '10 minutes'",
             "UPDATE monitoring_metrics SET status = 'unavailable'",
             "DELETE FROM monitoring_metrics",
@@ -74,6 +74,44 @@ def test_drift_alert_uses_only_the_last_full_eligible_window():
             with conn.transaction(force_rollback=True):
                 conn.execute(change)
                 assert crossed() == 0, change
+
+        # Match every join so only the reserved-version predicate can reject this row.
+        with conn.transaction(force_rollback=True):
+            conn.execute("UPDATE monitoring_passes SET model_version = 'unknown'")
+            conn.execute("UPDATE monitoring_thresholds SET model_version = 'unknown'")
+            assert crossed() == 0
+
+        # Move the complete history together, keeping joins and the five-minute spacing.
+        for age, expected in (("15 minutes", 1), ("15 minutes 1 second", 0)):
+            with conn.transaction(force_rollback=True):
+                for table in ("monitoring_passes", "monitoring_metrics"):
+                    conn.execute(
+                        f"UPDATE {table} SET window_end = window_end + (now() - %s) - %s::interval",
+                        (end, age),
+                    )
+                assert crossed() == expected
+
+        # A newer prepared pass can wait for Evidently while the previous crossing stays active.
+        with conn.transaction(force_rollback=True):
+            for table in ("monitoring_passes", "monitoring_metrics"):
+                conn.execute(f"UPDATE {table} SET window_end = window_end - interval '5 minutes'")
+            conn.execute(
+                """INSERT INTO monitoring_passes (window_end, kind, status, n_entries, model_version)
+                   VALUES (%s, 'data', 'ok', 600, '7')""",
+                (end,),
+            )
+            assert crossed() == 1
+            conn.execute(
+                """INSERT INTO monitoring_metrics (window_end, kind, metric, status, value)
+                   VALUES (%s, 'drift', 'drift_share', 'ok', 0.1)""",
+                (end,),
+            )
+            assert crossed() == 0  # the older crossing cannot mask the newer normal measurement
+            conn.execute("UPDATE monitoring_metrics SET value = 0.25 WHERE window_end = %s", (end,))
+            conn.execute(
+                "UPDATE monitoring_passes SET n_entries = 599 WHERE window_end = %s", (end,)
+            )
+            assert crossed() == 0  # apply the size guard to the latest measured window
 
         # PR #20 has no policy column. PR #24 supplies one on each threshold.
         conn.execute("ALTER TABLE monitoring_thresholds ADD COLUMN IF NOT EXISTS alerts boolean")
