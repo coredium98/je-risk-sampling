@@ -135,6 +135,10 @@ class FailureWritten(Exception):
         self.written = written
 
 
+class RegistryRunMissing(MlflowException):
+    """A registered version names a tracking run that returned HTTP 404."""
+
+
 class RegistryTransientAnswer(Exception):
     """The MLflow tracking server answered a registry read with an HTTP status that
     ``REGISTRY_STATUS_TABLE`` marks transient (408, 429, any 5xx). Raised only by
@@ -427,7 +431,7 @@ def _is_transient(exc: BaseException) -> bool:
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
-        if isinstance(current, Unavailable):
+        if isinstance(current, (Unavailable, RegistryRunMissing)):
             return False  # a failure already decided permanent, whatever it was raised from
         if (
             isinstance(current, TRANSIENT_ERRORS)
@@ -515,7 +519,10 @@ def _registry_read(read: Callable[[], object], missing: str | None = None):
                 raise Unavailable("registry_unusable") from exc
             if missing is not None:  # outcome "not_found"
                 raise Unavailable(missing) from exc
-            raise
+            raise RegistryRunMissing(
+                "The registered version references a missing tracking run (HTTP 404).",
+                error_code=RESOURCE_DOES_NOT_EXIST,
+            ) from exc
         if isinstance(exc, ParseError):  # a 200 MLflow accepted but could not parse
             raise Unavailable("registry_unusable") from exc
         if _is_transient(exc) or not isinstance(exc, MlflowException):
@@ -612,6 +619,8 @@ def load_version_bundle(version: str) -> ReferenceBundle:
     client = mlflow.MlflowClient()
     run_id = _model_version(client, version).run_id
     artifact_uri = _tracking_run(client, run_id).info.artifact_uri
+    if not artifact_uri:
+        raise Unavailable("registry_unusable")
     try:
         return load_reference_bundle_at(artifact_uri)
     except Exception as exc:

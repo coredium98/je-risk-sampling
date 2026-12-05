@@ -2459,3 +2459,56 @@ def test_error_without_an_http_answer_follows_the_class_rule(error_class, outcom
     with pytest.raises(MlflowException) as wrapped:
         _registry_read(lambda: (_ for _ in ()).throw(_mlflow_unreachable()))
     assert _is_transient(wrapped.value)
+
+
+def test_conflicting_404_on_run_lookup_is_written_once(engine, stream, run_once, monkeypatch):
+    calls = []
+
+    def handle(handler):
+        calls.append(handler.path.split("?")[0])
+        if calls[-1].endswith("/runs/get"):
+            _answer(
+                handler,
+                404,
+                b'{"error_code":"INTERNAL_ERROR","message":"gone"}',
+                "application/json",
+            )
+        else:
+            _answer(handler, 200, _VERSION_JSON, "application/json")
+
+    with _http_server(handle) as url:
+        monkeypatch.setenv("MLFLOW_TRACKING_URI", url)
+        monkeypatch.setenv("MLFLOW_REGISTRY_URI", url)
+        fill_window(engine, stream[:MIN_ENTRIES], T0, version="1")
+        now = T0 + timedelta(minutes=6)
+        with pytest.raises(MlflowException):
+            run_once(engine, now, load_bundle=load_version_bundle)
+        (data,) = _passes(engine).values()
+        assert (data["status"], data["details"]["reason"]) == ("unavailable", "processing_failed")
+        assert run_once(engine, now, load_bundle=load_version_bundle).data_passes == []
+        assert sum(path.endswith("/runs/get") for path in calls) == 1
+
+
+@pytest.mark.parametrize("uri", [None, ""])
+def test_missing_run_artifact_uri_refused_before_bundle_access(monkeypatch, uri):
+    run = json.loads(_RUN_JSON)
+    if uri is None:
+        del run["run"]["info"]["artifact_uri"]
+    else:
+        run["run"]["info"]["artifact_uri"] = uri
+
+    def handle(handler):
+        body = json.dumps(run).encode() if "/runs/get" in handler.path else _VERSION_JSON
+        _answer(handler, 200, body, "application/json")
+
+    with _http_server(handle) as url:
+        monkeypatch.setenv("MLFLOW_TRACKING_URI", url)
+        monkeypatch.setenv("MLFLOW_REGISTRY_URI", url)
+        monkeypatch.setattr(
+            flow_module,
+            "load_reference_bundle_at",
+            lambda _: pytest.fail("unexpected artifact access"),
+        )
+        with pytest.raises(Unavailable) as refused:
+            load_version_bundle("1")
+        assert refused.value.code == "registry_unusable"
