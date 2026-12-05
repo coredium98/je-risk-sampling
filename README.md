@@ -351,9 +351,6 @@ Claim: in one transaction under a Postgres advisory lock, the monitoring run rea
 clock (`clock_timestamp()`, after the lock wait), decides, and writes a `claimed` row in
 `retraining_events` (one per window, `UNIQUE(window_end)`).
 
-The training flow records the posting ids that entered training, and those of the extra
-audited lines, in `training_ids.json` on the MLflow run of the registered model.
-
 States: `claimed` → `submitted` → `training` → `trained` | `failed`.
 
 - `claimed`: decided, not yet accepted by Prefect.
@@ -478,7 +475,9 @@ the event goes back to `submitted` and the next attempt reads with the same cuto
 join the training part of the R and RT tier sets, as in `training_flow`; the frozen 2023 holdout
 does not change. The event then becomes `trained` or `failed` with `training_failed`. When no
 label was released by the claim, nothing is trained and the event is `failed` with
-`no_released_labels`.
+`no_released_labels`. Every training run, bootstrap included, records the posting ids it was fitted
+on (`training_ids`) and the extra audited ones (`extra_audited_ids`) in `training_ids.json` on
+the MLflow run of its registered version, so the label cutoff can be checked from MLflow alone.
 
 Retrained is not promoted: every retraining registers a new version of `je-risk`, and the
 promotion gate moves the `production` alias only when the candidate's holdout top-K hit rate is
