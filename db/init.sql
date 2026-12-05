@@ -150,7 +150,8 @@ CREATE TABLE retraining_events (
     attempt smallint NOT NULL DEFAULT 1,
     flow_run_id text,
     submitted_at timestamptz,
-    started_at timestamptz
+    started_at timestamptz,
+    attempt_started_at timestamptz
 );
 
 CREATE TABLE retraining_decision_errors (

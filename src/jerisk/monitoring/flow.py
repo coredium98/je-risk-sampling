@@ -94,10 +94,12 @@ from jerisk.monitoring.metrics import (
     window_features,
 )
 from jerisk.monitoring.rules import (
+    CLAIM_EXPIRED,
     CLAIM_EXPIRY,
     CLAIMED,
     CLAIMED_AT_TAG,
     EVENT_TAG,
+    FAILED,
     MAX_ATTEMPTS,
     SUBMITTED,
     TRAINING,
@@ -106,6 +108,8 @@ from jerisk.monitoring.rules import (
     active_events,
     claim_stamp,
     decide_and_claim,
+    expired_registrations,
+    expiry_anchor,
     is_expired,
     mark_failed,
     mark_submitted,
@@ -1408,73 +1412,264 @@ def _flow_run_terminal(state: str | None) -> bool:
     return state is None or state in TERMINAL_FLOW_RUN_STATES
 
 
+def _reconcile_isolated(
+    engine: Engine,
+    e,
+    settle: Callable[[], None],
+    *,
+    clock,
+    errors: list,
+    last_reason: str | None = None,
+) -> None:
+    """``settle()`` for one event, so that one event's error never stops the others.
+
+    A transient error (``_is_dependency_transient``) leaves the event for the next run. Any
+    other error marks the event ``failed`` with the literal code ``reconciliation_failed``,
+    conditional on the state and attempt read (and ``last_reason``, when given), logs the
+    error type, and is appended to ``errors``, so the run ends Failed once. A later run no
+    longer selects the event, so the same error fails one run only.
+    """
+    try:
+        settle()
+    except Exception as exc:
+        if _is_dependency_transient(exc):
+            logger.warning(
+                "retraining event %d: reconciliation failed transiently, retried next run",
+                e.id,
+                exc_info=True,
+            )
+            return
+        logger.error(
+            "retraining event %d: reconciliation failed permanently (%s); marking it failed",
+            e.id,
+            type(exc).__name__,
+            exc_info=exc,
+        )
+        errors.append(exc)
+        try:
+            write_retrying_once(
+                engine,
+                lambda conn: mark_failed(
+                    conn,
+                    e.id,
+                    "reconciliation_failed",
+                    states=(e.state,),
+                    attempt=e.attempt,
+                    last_reason=last_reason,
+                    clock=clock,
+                ),
+            )
+        except Exception:
+            logger.exception(
+                "retraining event %d could not be marked failed (reconciliation_failed)", e.id
+            )
+
+
+def _settle_training(
+    engine: Engine,
+    e,
+    *,
+    clock,
+    read_state: Callable[[str], str | None],
+    find_version: Callable[[int, datetime], RegistryOutcome | None],
+) -> None:
+    """``reconcile_training`` for one ``submitted`` or ``training`` event."""
+    with engine.connect() as conn:
+        expired = is_expired(conn, expiry_anchor(e), clock)
+    running = not expired and e.flow_run_id is not None
+    if running and not _flow_run_terminal(read_state(e.flow_run_id)):
+        return
+    found = find_version(e.id, to_utc(e.claimed_at))
+    if found is not None:
+        done = write_retrying_once(
+            engine,
+            lambda conn: record_registry_outcome(
+                conn,
+                e.id,
+                state=e.state,
+                attempt=e.attempt,
+                run_id=found.run_id,
+                new_version=found.version,
+                promoted=found.promoted,
+                clock=clock,
+            ),
+        )
+        logger.info("retraining event %d recorded trained from the registry: %s", e.id, done)
+        return
+    # No MLflow run recorded: the worker never passed its first ownership check, so nothing
+    # was selected or registered and the attempt can be run again.
+    restartable = e.state == SUBMITTED or e.run_id is None
+    if expired:
+        code = "claim_expired"
+    elif restartable and e.attempt < MAX_ATTEMPTS:
+        write_retrying_once(
+            engine, lambda conn: resubmit(conn, e.id, e.state, e.attempt, clock=clock)
+        )
+        logger.info("retraining event %d: attempt %d resubmitted", e.id, e.attempt + 1)
+        return
+    elif restartable:
+        code = "retries_exhausted"
+    else:
+        code = "training_lost"
+    write_retrying_once(
+        engine,
+        lambda conn: mark_failed(
+            conn, e.id, code, states=(e.state,), attempt=e.attempt, clock=clock
+        ),
+    )
+    logger.warning("retraining event %d failed: %s", e.id, code)
+
+
+def _settle_expired_registration(
+    engine: Engine,
+    e,
+    *,
+    clock,
+    find_version: Callable[[int, datetime], RegistryOutcome | None],
+) -> None:
+    """``reconcile_training`` for one ``failed``/``claim_expired`` event with an MLflow run."""
+    found = find_version(e.id, to_utc(e.claimed_at))
+    if found is None:
+        return
+    done = write_retrying_once(
+        engine,
+        lambda conn: record_registry_outcome(
+            conn,
+            e.id,
+            state=FAILED,
+            attempt=e.attempt,
+            run_id=found.run_id,
+            new_version=found.version,
+            promoted=found.promoted,
+            last_reason=CLAIM_EXPIRED,
+            clock=clock,
+        ),
+    )
+    logger.warning(
+        "retraining event %d registered version %s after its claim expired; recorded trained: %s",
+        e.id,
+        found.version,
+        done,
+    )
+
+
 def reconcile_training(
     engine: Engine,
     *,
     clock,
     read_state: Callable[[str], str | None],
     find_version: Callable[[int, datetime], RegistryOutcome | None],
+    errors: list,
 ) -> None:
-    """Settle ``submitted`` and ``training`` events whose flow run ended, or whose claim
-    expired, without the event being finished.
+    """Settle ``submitted`` and ``training`` events whose flow run ended, or whose current
+    attempt expired, without the event being finished; then look again for versions
+    registered after an expiry.
 
     For each such event, MLflow is searched for a version tagged with the event
     (``find_version``):
 
     - found: the event is ``trained`` from that version (``run_id``, ``new_version``,
       ``promoted``), whatever happened to the worker's own final write;
-    - else, an expired claim: ``failed`` with ``claim_expired``;
-    - else, still ``submitted`` (the worker released it after a transient input failure, or
-      the run ended before taking ownership): resubmitted with the next attempt
+    - else, an expired attempt: ``failed`` with ``claim_expired``;
+    - else, no MLflow run recorded (``submitted``: released by the worker after a transient
+      failure, or never started; ``training`` with ``run_id`` null: the worker stopped before
+      its first ownership check, its release lost): resubmitted with the next attempt
       (``resubmit``), or ``failed`` with ``retries_exhausted`` after ``MAX_ATTEMPTS``;
-    - else (``training``, the run ended): ``failed`` with ``training_lost``.
+    - else (``training`` with an MLflow run, the run ended): ``failed`` with ``training_lost``.
+
+    Then every ``failed`` event whose last reason is ``claim_expired`` and that recorded an
+    MLflow run, claimed within ``EXPIRED_LOOKUP_PERIOD`` (``expired_registrations``), is looked
+    up again: its worker may have registered after the expiry was recorded. A version found
+    moves it ``failed`` -> ``trained`` (``record_registry_outcome``, conditional on that state,
+    attempt and last reason).
 
     A running or queued flow run is left alone. Every update is conditional on the state and
-    attempt read here, so a worker that moves the event meanwhile wins.
+    attempt read here, so a worker that moves the event meanwhile wins. Each event is settled
+    on its own (``_reconcile_isolated``).
     """
     with engine.connect() as conn:
         pending = [e for e in active_events(conn) if e.state in (SUBMITTED, TRAINING)]
+        late = expired_registrations(conn, clock)
     for e in pending:
-        with engine.connect() as conn:
-            expired = is_expired(conn, e.claimed_at, clock)
-        running = not expired and e.flow_run_id is not None
-        if running and not _flow_run_terminal(read_state(e.flow_run_id)):
-            continue
-        claimed_at = to_utc(e.claimed_at)
-        found = find_version(e.id, claimed_at)
-        if found is not None:
-            done = write_retrying_once(
-                engine,
-                lambda conn, e=e, found=found: record_registry_outcome(
-                    conn,
+        _reconcile_isolated(
+            engine,
+            e,
+            lambda e=e: _settle_training(
+                engine, e, clock=clock, read_state=read_state, find_version=find_version
+            ),
+            clock=clock,
+            errors=errors,
+        )
+    for e in late:
+        _reconcile_isolated(
+            engine,
+            e,
+            lambda e=e: _settle_expired_registration(
+                engine, e, clock=clock, find_version=find_version
+            ),
+            clock=clock,
+            errors=errors,
+            last_reason=CLAIM_EXPIRED,
+        )
+
+
+def _submit_claimed(engine: Engine, e, submit: Callable[[ClaimedEvent], str], *, clock, errors):
+    """``reconcile_submissions`` for one ``claimed`` event."""
+    event = ClaimedEvent(e.id, to_utc(e.claimed_at), e.attempt)
+    with engine.connect() as conn:
+        expired = is_expired(conn, expiry_anchor(e), clock)
+    code = "claim_expired" if expired else None
+    if code is None:
+        try:
+            flow_run_id = submit(event)
+        except Exception as exc:
+            outcome = submission_outcome(exc)
+            if outcome == "transient":
+                logger.warning(
+                    "retraining: submitting event %d failed transiently; it stays claimed "
+                    "and is submitted again next run",
                     e.id,
-                    state=e.state,
-                    attempt=e.attempt,
-                    run_id=found.run_id,
-                    new_version=found.version,
-                    promoted=found.promoted,
-                    clock=clock,
+                    exc_info=True,
+                )
+                return
+            if outcome == "unknown":
+                logger.exception(
+                    "retraining: submitting event %d failed unexpectedly; it stays claimed",
+                    e.id,
+                )
+                errors.append(exc)
+                return
+            logger.exception("retraining: the training deployment refused event %d", e.id)
+            code = "submit_failed"
+        else:
+            write_retrying_once(
+                engine,
+                lambda conn: mark_submitted(
+                    conn, event.id, event.attempt, flow_run_id, clock=clock
                 ),
             )
-            logger.info("retraining event %d recorded trained from the registry: %s", e.id, done)
-            continue
-        if expired:
-            code = "claim_expired"
-        elif e.state == SUBMITTED and e.attempt < MAX_ATTEMPTS:
-            write_retrying_once(engine, lambda conn, e=e: resubmit(conn, e.id, e.attempt))
-            logger.info("retraining event %d: attempt %d resubmitted", e.id, e.attempt + 1)
-            continue
-        elif e.state == SUBMITTED:
-            code = "retries_exhausted"
-        else:
-            code = "training_lost"
+            logger.info(
+                "retraining: event %d attempt %d submitted as flow run %s",
+                e.id,
+                e.attempt,
+                flow_run_id,
+            )
+            return
+    try:
         write_retrying_once(
             engine,
-            lambda conn, e=e, code=code: mark_failed(
-                conn, e.id, code, states=(e.state,), attempt=e.attempt, clock=clock
-            ),
+            lambda conn: mark_failed(conn, event.id, code, attempt=event.attempt, clock=clock),
         )
-        logger.warning("retraining event %d failed: %s", e.id, code)
+    except Exception as exc:
+        logger.exception(
+            "retraining: event %d could not be marked failed (%s); it stays claimed, so no "
+            "window is claimed until it expires (%s after its attempt began)",
+            e.id,
+            code,
+            CLAIM_EXPIRY,
+        )
+        if not _is_transient(exc):
+            errors.append(exc)
 
 
 def reconcile_submissions(
@@ -1489,70 +1684,23 @@ def reconcile_submissions(
     - transient or ambiguous: left ``claimed`` and logged; the next run submits again;
     - unclassified: left ``claimed``, appended to ``errors`` (the run ends Failed).
 
-    An expired ``claimed`` event is not submitted: it is ``failed`` with ``claim_expired``.
-    If a ``failed`` mark cannot be written, the event stays ``claimed``: a transient error is
-    logged, any other is appended to ``errors``.
+    An event whose current attempt expired is not submitted: it is ``failed`` with
+    ``claim_expired``. If a ``failed`` mark cannot be written, the event stays ``claimed``: a
+    transient error is logged, any other is appended to ``errors``. Any other error escaping
+    one event (recording ``submitted``, for example) is handled by ``_reconcile_isolated``:
+    left for the next run when transient, else ``failed`` with ``reconciliation_failed``; the
+    other events are still submitted.
     """
     with engine.connect() as conn:
         claimed = [e for e in active_events(conn) if e.state == CLAIMED]
     for e in claimed:
-        event = ClaimedEvent(e.id, to_utc(e.claimed_at), e.attempt)
-        with engine.connect() as conn:
-            expired = is_expired(conn, event.claimed_at, clock)
-        code = "claim_expired" if expired else None
-        if code is None:
-            try:
-                flow_run_id = submit(event)
-            except Exception as exc:
-                outcome = submission_outcome(exc)
-                if outcome == "transient":
-                    logger.warning(
-                        "retraining: submitting event %d failed transiently; it stays claimed "
-                        "and is submitted again next run",
-                        e.id,
-                        exc_info=True,
-                    )
-                    continue
-                if outcome == "unknown":
-                    logger.exception(
-                        "retraining: submitting event %d failed unexpectedly; it stays claimed",
-                        e.id,
-                    )
-                    errors.append(exc)
-                    continue
-                logger.exception("retraining: the training deployment refused event %d", e.id)
-                code = "submit_failed"
-            else:
-                write_retrying_once(
-                    engine,
-                    lambda conn, event=event, flow_run_id=flow_run_id: mark_submitted(
-                        conn, event.id, event.attempt, flow_run_id, clock=clock
-                    ),
-                )
-                logger.info(
-                    "retraining: event %d attempt %d submitted as flow run %s",
-                    e.id,
-                    e.attempt,
-                    flow_run_id,
-                )
-                continue
-        try:
-            write_retrying_once(
-                engine,
-                lambda conn, event=event, code=code: mark_failed(
-                    conn, event.id, code, attempt=event.attempt, clock=clock
-                ),
-            )
-        except Exception as exc:
-            logger.exception(
-                "retraining: event %d could not be marked failed (%s); it stays claimed, so no "
-                "window is claimed until it expires (%s after its claim)",
-                e.id,
-                code,
-                CLAIM_EXPIRY,
-            )
-            if not _is_transient(exc):
-                errors.append(exc)
+        _reconcile_isolated(
+            engine,
+            e,
+            lambda e=e: _submit_claimed(engine, e, submit, clock=clock, errors=errors),
+            clock=clock,
+            errors=errors,
+        )
 
 
 def _decide_and_claim(engine: Engine, *, clock, errors: list) -> int | None:
@@ -1625,7 +1773,11 @@ def retraining_step(
     errors: list[Exception] = []
     try:
         reconcile_training(
-            engine, clock=clock, read_state=read_flow_run_state, find_version=find_event_version
+            engine,
+            clock=clock,
+            read_state=read_flow_run_state,
+            find_version=find_event_version,
+            errors=errors,
         )
     except Exception as exc:
         if _is_dependency_transient(exc):

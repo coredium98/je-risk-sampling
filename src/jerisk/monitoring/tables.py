@@ -23,7 +23,8 @@ Written by the retraining rule (``jerisk.monitoring.rules``):
 
 - ``retraining_events``: one row per claimed window (``UNIQUE(window_end)``), ``state``
   ``claimed`` -> ``submitted`` -> ``training`` -> ``trained`` or ``failed``, with literal
-  reason codes in ``reasons``, the submission ``attempt`` and its Prefect ``flow_run_id``;
+  reason codes in ``reasons``, the submission ``attempt`` and its Prefect ``flow_run_id``, and
+  ``attempt_started_at`` (when the current attempt began: the claim or its resubmission);
 - ``retraining_decision_errors``: one row per window and literal code
   (``UNIQUE(window_end, code)``) for a decision that failed permanently; a window with such a
   row is skipped by later decisions.
@@ -206,6 +207,7 @@ retraining_events = sa.Table(
     sa.Column("flow_run_id", sa.Text),
     sa.Column("submitted_at", _TS),
     sa.Column("started_at", _TS),
+    sa.Column("attempt_started_at", _TS),
     sa.CheckConstraint(
         "state IN ('claimed', 'submitted', 'training', 'trained', 'failed')",
         name="retraining_state",

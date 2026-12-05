@@ -549,7 +549,7 @@ def _retrain(
 
     Ownership: before reading any data, the worker takes the event in one conditional UPDATE
     (``take_ownership``: ``claimed`` or ``submitted``, this ``claimed_at`` and ``attempt``,
-    claim not expired) and becomes ``training`` with its own flow run id. Otherwise it trains
+    attempt not expired) and becomes ``training`` with its own flow run id. Otherwise it trains
     nothing and raises ``RetrainingEventRefused`` with the literal code ``refusal_code``
     returns (``retraining_event_invalid``, ``retraining_event_already_started``,
     ``retraining_event_superseded``, ``claim_expired``).
@@ -562,12 +562,21 @@ def _retrain(
     ``training_failed``. No released label: ``failed`` with ``no_released_labels`` and
     ``NoReleasedLabels``.
 
-    Registration: once the matrix has selected its run, and again just before registration,
-    the worker checks it still owns the event and records the MLflow run on it
-    (``confirm_ownership``); if not, nothing is registered and ``retraining_event_superseded``
-    is raised. The run and the registered version are tagged ``retraining_event_id`` and
-    ``retraining_claimed_at``, so the monitoring flow can find the version if the final write
-    is lost. A training error marks the event ``failed`` with ``training_failed`` (re-raised).
+    Registration: once the matrix has selected its run, and again just before registration
+    (``guard(..., final=True)``), the worker checks it still owns the event and records the
+    MLflow run on it (``confirm_ownership``); if not, nothing is registered and
+    ``retraining_event_superseded`` is raised. The run and the registered version are tagged
+    ``retraining_event_id`` and ``retraining_claimed_at``, so the monitoring flow can find the
+    version if the final write is lost.
+
+    Training errors, all re-raised:
+
+    - before the last check, a transient error (``_is_transient``) gives the event back
+      (``release_ownership``), so the monitoring flow resubmits the next attempt; any other
+      error marks it ``failed`` with ``training_failed``;
+    - once the last check has passed, a version may already be registered, so the event is
+      left ``training`` whatever the error: the monitoring flow records ``trained`` from the
+      tagged version, or ``training_lost`` when there is none.
 
     Outcome: ``trained`` with the run, the new version and whether it was promoted, written
     once and retried once after a transient error. If that write still fails, the error is
@@ -630,21 +639,36 @@ def _retrain(
         fail("no_released_labels")
         raise NoReleasedLabels(event_id)
 
-    def guard(run_id: str) -> None:
+    registering = False  # set once the last check before registration has passed
+
+    def guard(run_id: str, *, final: bool = False) -> None:
+        nonlocal registering
         confirmed = write_retrying_once(
             engine, lambda conn: confirm_ownership(conn, event_id, own, run_id, clock=clock)
         )
         if not confirmed:
             logger.warning("retraining event %d: ownership lost, not registering", event_id)
             raise RetrainingEventRefused(event_id, "retraining_event_superseded")
+        if final:
+            registering = True
 
     tags = {EVENT_TAG: str(event_id), CLAIMED_AT_TAG: claim_stamp(claimed_at)}
     try:
         outcome = _train(data_path, extra, n_trials, guard=guard, version_tags=tags)
     except RetrainingEventRefused:
         raise
-    except Exception:
-        fail("training_failed")
+    except Exception as exc:
+        if registering:
+            logger.exception(
+                "retraining event %d failed during registration; it stays training and the "
+                "monitoring flow settles it from the registry",
+                event_id,
+            )
+        elif _is_transient(exc):
+            logger.warning("retraining event %d: transient training error", event_id)
+            write(lambda conn: release_ownership(conn, event_id, own), "released")
+        else:
+            fail("training_failed")
         raise
     logger.info(
         "retraining event %d trained: run_id=%s version=%s promoted=%s",
@@ -703,8 +727,9 @@ def _train(
 ) -> TrainingOutcome:
     """The matrix, the final fit, registration and the gate.
 
-    ``guard(run_id)``, when given, is called once the selected run is known and again just
-    before registration; it raises to stop before anything is registered. ``version_tags`` are
+    ``guard(run_id)``, when given, is called once the selected run is known and again, as
+    ``guard(run_id, final=True)``, just before registration; it raises to stop before anything
+    is registered. ``version_tags`` are
     set on the selected run as soon as it is known and on the registered version at creation.
     """
     lines = load_ledger(data_path if data_path is not None else fetch_dib(DEFAULT_CACHE_DIR))
@@ -747,7 +772,7 @@ def _train(
     bundle = build_reference_bundle(fit_lines, holdout, model)
     random_rate = results["baseline_random"].holdout_topk_hit_rate
     if guard is not None:
-        guard(best.run_id)
+        guard(best.run_id, final=True)
     version, promoted, reason = register_and_promote(
         best.run_id, model, bundle, holdout, random_rate, version_tags=version_tags
     )

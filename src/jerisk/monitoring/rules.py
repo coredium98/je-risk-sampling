@@ -4,8 +4,11 @@ Trigger: retraining fires exactly when the "Possible manipulation — investigat
 alert would (``grafana/provisioning/alerting/alerts.yml``, rule uid ``population-drift``), at
 the moment of the claim, by the claim's clock. ``latest_measured_window`` identifies the
 window to judge: the latest fully measured window (a ``data`` pass with status ``ok`` that has
-an ``ok`` ``drift_share`` row from the ``monitoring`` container) without a ``decision_failed``
-row in ``retraining_decision_errors``. ``judge_window`` triggers when it is at most
+an ``ok`` ``drift_share`` row from the ``monitoring`` container). When that window has a
+``decision_failed`` row in ``retraining_decision_errors``, the decision is no trigger with the
+reason ``window_decision_failed``: the alert only ever judges the latest window, so an older
+one is never judged instead, and only a newer measured window can trigger. Otherwise
+``judge_window`` triggers when it is at most
 ``ALERT_MAX_AGE`` old, its version is known, it has at least ``ALERT_MIN_ENTRIES`` entries,
 the previous window (``ALERT_PREVIOUS_WINDOW`` earlier) was a data pass of the same version,
 that version's ``drift_share`` threshold is ``ok`` and alerts, and the drift share is strictly
@@ -17,14 +20,22 @@ lock is held (the database clock), judges the window at that time, and records a
 event (``UNIQUE(window_end)``) unless a recent event blocks it (the cooldown): a ``trained`` or
 ``failed`` event finished within the cooldown (owner decision 2026-12-05: a failure waits the
 same 15 minutes as a success, so a deterministic failure is not retried every window), or a
-``claimed``, ``submitted`` or ``training`` event younger than ``CLAIM_EXPIRY``. Expired events
-never block.
+``claimed``, ``submitted`` or ``training`` event whose current attempt is younger than
+``CLAIM_EXPIRY``. Expired events never block.
+
+Expiry (owner decision 2026-12-05): ``CLAIM_EXPIRY`` counts per attempt, from the attempt's
+``submitted_at``; before the attempt is submitted, from its ``attempt_started_at`` (the claim
+for attempt 1, the resubmission for later attempts; ``claimed_at`` when a migrated row has
+neither). ``expiry_anchor`` and ``_anchor`` compute it; every expiry check uses them. The
+training cutoff stays ``claimed_at``.
 
 States: ``claimed`` (decided, not yet accepted by Prefect) -> ``submitted`` (Prefect returned
 the flow run of this ``attempt``) -> ``training`` (a worker owns the event) -> ``trained`` |
 ``failed``. A worker owns an event only for its ``claimed_at`` and ``attempt`` and only while
-the claim has not expired; the monitoring flow reconciles the other cases
-(``jerisk.monitoring.flow.retraining_step``).
+its attempt has not expired; the monitoring flow reconciles the other cases
+(``jerisk.monitoring.flow.retraining_step``). ``failed`` is final except for one case: an
+event failed with ``claim_expired`` after its worker passed its last ownership check becomes
+``trained`` when reconciliation finds its registered version (``record_registry_outcome``).
 
 Training data: ``released_training_lines`` rebuilds the stored entries whose ground truth was
 released by the event's ``claimed_at``, one row per stored line, with the entry's label and
@@ -57,6 +68,10 @@ ALERT_PREVIOUS_WINDOW = timedelta(minutes=5)
 COOLDOWN = timedelta(minutes=15)
 CLAIM_EXPIRY = timedelta(minutes=60)
 MAX_ATTEMPTS = 3  # submissions of one event, the first included
+# A failed event whose last reason is claim_expired and that recorded an MLflow run is looked
+# up in the registry again while it was claimed less than this long ago (a worker past its
+# last ownership check may still register its version).
+EXPIRED_LOOKUP_PERIOD = timedelta(hours=24)
 # pg_advisory_xact_lock key serialising claims across monitoring runs ("jerisk" in ASCII).
 CLAIM_LOCK_KEY = 0x6A657269736B
 # A decision error without an identified window is recorded at most once per this period.
@@ -71,6 +86,7 @@ CLAIMED, SUBMITTED, TRAINING, TRAINED, FAILED = (
 )
 ACTIVE = (CLAIMED, SUBMITTED, TRAINING)
 DECISION_FAILED = "decision_failed"
+CLAIM_EXPIRED = "claim_expired"
 UNKNOWN_MODEL_VERSION = "unknown"  # jerisk.monitoring.flow.UNKNOWN_MODEL_VERSION
 LINE_COLUMNS = [*TRAINING_COLUMNS, "label", "marking"]
 # Tags identifying a retraining on its MLflow run and registered version.
@@ -160,21 +176,51 @@ def _clock_value(conn: Connection, clock: Clock):
     return reference_time(conn, clock)
 
 
-def _not_expired(conn: Connection, clock: Clock):
+def _anchor():
+    """The current attempt's expiry anchor, as a column expression (module docstring)."""
     e = t.retraining_events
-    return e.c.claimed_at > _clock_value(conn, clock) - CLAIM_EXPIRY
+    return sa.func.coalesce(
+        e.c.submitted_at, e.c.attempt_started_at, e.c.claimed_at, type_=e.c.claimed_at.type
+    )
+
+
+def expiry_anchor(row) -> datetime:
+    """The current attempt's expiry anchor of an event row (module docstring)."""
+    for value in (row.submitted_at, row.attempt_started_at, row.claimed_at):
+        if value is not None:
+            return to_utc(value)
+    raise ValueError(f"retraining event {row.id} has no claimed_at")
+
+
+def _not_expired(conn: Connection, clock: Clock):
+    return _anchor() > _clock_value(conn, clock) - CLAIM_EXPIRY
+
+
+def _last_reason(conn: Connection):
+    """The last element of ``reasons``, as text."""
+    e = t.retraining_events
+    if conn.dialect.name == "postgresql":
+        return e.c.reasons.op("->>", return_type=sa.Text)(sa.literal(-1, sa.Integer))
+    return sa.func.json_extract(e.c.reasons, "$[#-1]", type_=sa.Text)
 
 
 # --- the decision -------------------------------------------------------------------------
 
 
 def latest_measured_window(conn: Connection, now: datetime):
-    """The latest fully measured window at ``now`` that has no ``decision_failed`` row, as a
-    row ``(window_end, model_version, n_entries, value)``; None when there is none."""
+    """The latest fully measured window at ``now``, as a row ``(window_end, model_version,
+    n_entries, value, decision_failed)``, ``decision_failed`` true when the window has a
+    ``decision_failed`` row; None when there is none."""
     p, m, d = t.monitoring_passes, t.monitoring_metrics, t.retraining_decision_errors
     failed = sa.exists().where(d.c.window_end == p.c.window_end, d.c.code == DECISION_FAILED)
     return conn.execute(
-        sa.select(p.c.window_end, p.c.model_version, p.c.n_entries, m.c.value)
+        sa.select(
+            p.c.window_end,
+            p.c.model_version,
+            p.c.n_entries,
+            m.c.value,
+            failed.label("decision_failed"),
+        )
         .join(
             m,
             sa.and_(
@@ -184,7 +230,7 @@ def latest_measured_window(conn: Connection, now: datetime):
                 m.c.status == "ok",
             ),
         )
-        .where(p.c.kind == "data", p.c.status == "ok", p.c.window_end <= now, ~failed)
+        .where(p.c.kind == "data", p.c.status == "ok", p.c.window_end <= now)
         .order_by(p.c.window_end.desc())
         .limit(1)
     ).first()
@@ -238,6 +284,15 @@ def judge_window(conn: Connection, latest, now: datetime) -> RetrainDecision:
     return RetrainDecision(True, end, version, reasons)
 
 
+def _failed_window(latest) -> RetrainDecision | None:
+    """No trigger when the latest measured window's decision already failed (alert parity:
+    an older window is never judged instead)."""
+    if latest.decision_failed:
+        end = to_utc(latest.window_end)
+        return RetrainDecision(False, end, latest.model_version, ["window_decision_failed"])
+    return None
+
+
 def should_retrain(conn: Connection, now: datetime) -> RetrainDecision:
     """The decision at ``now``, as a pure read (tests and logs). The claim never uses it:
     ``decide_and_claim`` decides again under the lock, at the claim's own clock."""
@@ -245,7 +300,7 @@ def should_retrain(conn: Connection, now: datetime) -> RetrainDecision:
     latest = latest_measured_window(conn, now)
     if latest is None:
         return RetrainDecision(False, None, None, ["no_measured_window"])
-    return judge_window(conn, latest, now)
+    return _failed_window(latest) or judge_window(conn, latest, now)
 
 
 def _decide(conn: Connection, now: datetime) -> RetrainDecision:
@@ -257,6 +312,9 @@ def _decide(conn: Connection, now: datetime) -> RetrainDecision:
         raise RetrainDecisionFailed(None) from exc
     if latest is None:
         return RetrainDecision(False, None, None, ["no_measured_window"])
+    failed = _failed_window(latest)
+    if failed is not None:
+        return failed
     try:
         return judge_window(conn, latest, now)
     except Exception as exc:
@@ -278,22 +336,34 @@ def _claim_locked(
     taken = conn.execute(sa.select(e.c.id).where(e.c.window_end == window_end)).first()
     if taken is not None:
         return None
-    blocking = conn.execute(
-        sa.select(e.c.id).where(
-            sa.or_(
-                sa.and_(e.c.state.in_([TRAINED, FAILED]), e.c.finished_at > at - cooldown),
-                sa.and_(e.c.state.in_(ACTIVE), e.c.claimed_at > at - CLAIM_EXPIRY),
-            )
-        )
-    ).first()
-    if blocking is not None:
+    if blocking_events(conn, at, cooldown):
         return None
     inserted = conn.execute(
         e.insert().values(
-            window_end=window_end, state=CLAIMED, claimed_at=at, reasons=list(reasons), attempt=1
+            window_end=window_end,
+            state=CLAIMED,
+            claimed_at=at,
+            attempt_started_at=at,
+            reasons=list(reasons),
+            attempt=1,
         )
     )
     return ClaimedEvent(int(inserted.inserted_primary_key[0]), at, 1)
+
+
+def blocking_events(conn: Connection, at: datetime, cooldown: timedelta = COOLDOWN) -> list:
+    """The events that block a claim at reference time ``at`` (the cooldown): ``trained`` or
+    ``failed`` finished less than ``cooldown`` before ``at``, or active with a current attempt
+    younger than ``CLAIM_EXPIRY`` (``_anchor``). Events dated after ``at`` block too."""
+    e = t.retraining_events
+    return conn.execute(
+        sa.select(e).where(
+            sa.or_(
+                sa.and_(e.c.state.in_([TRAINED, FAILED]), e.c.finished_at > at - cooldown),
+                sa.and_(e.c.state.in_(ACTIVE), _anchor() > at - CLAIM_EXPIRY),
+            )
+        )
+    ).all()
 
 
 def decide_and_claim(
@@ -340,9 +410,9 @@ def claim_window(
     reference time is read once the lock is held (``reference_time``); it is the event's
     ``claimed_at`` and the end of both cooldown windows. None when the window already has an
     event, or when a ``trained`` or ``failed`` event finished less than ``cooldown`` ago or an
-    active (``claimed``, ``submitted``, ``training``) event is younger than ``CLAIM_EXPIRY``
-    (strictly: an event exactly that old no longer blocks). Events dated after the reference
-    time block too. Outcomes date ``finished_at`` with the same clock.
+    active (``claimed``, ``submitted``, ``training``) event's current attempt is younger than
+    ``CLAIM_EXPIRY`` (strictly: an attempt exactly that old no longer blocks). Events dated
+    after the reference time block too. Outcomes date ``finished_at`` with the same clock.
     """
     with conn.begin():
         _lock(conn)
@@ -403,9 +473,28 @@ def active_events(conn: Connection) -> list:
     return conn.execute(sa.select(e).where(e.c.state.in_(ACTIVE)).order_by(e.c.id)).all()
 
 
-def is_expired(conn: Connection, claimed_at: datetime, clock: Clock = None) -> bool:
-    """True when a claim made at ``claimed_at`` has expired at the reference time."""
-    return to_utc(claimed_at) <= reference_time(conn, clock) - CLAIM_EXPIRY
+def expired_registrations(conn: Connection, clock: Clock = None) -> list:
+    """``failed`` events whose last reason is ``claim_expired`` and that recorded an MLflow
+    run (their worker passed its first ownership check, so it may have registered after the
+    expiry), claimed less than ``EXPIRED_LOOKUP_PERIOD`` ago; oldest first."""
+    e = t.retraining_events
+    at = reference_time(conn, clock)
+    return conn.execute(
+        sa.select(e)
+        .where(
+            e.c.state == FAILED,
+            e.c.run_id.is_not(None),
+            e.c.claimed_at > at - EXPIRED_LOOKUP_PERIOD,
+            _last_reason(conn) == CLAIM_EXPIRED,
+        )
+        .order_by(e.c.id)
+    ).all()
+
+
+def is_expired(conn: Connection, anchor: datetime, clock: Clock = None) -> bool:
+    """True when an attempt anchored at ``anchor`` (``expiry_anchor``) has expired at the
+    reference time."""
+    return to_utc(anchor) <= reference_time(conn, clock) - CLAIM_EXPIRY
 
 
 def _update(conn: Connection, event_id: int, where, **values) -> bool:
@@ -441,8 +530,8 @@ def take_ownership(
 ) -> bool:
     """The worker's ownership, in one conditional UPDATE: ``claimed`` or ``submitted`` ->
     ``training`` with ``started_at`` and this worker's ``flow_run_id``, only for this
-    ``claimed_at`` and ``attempt`` and while the claim has not expired (``CLAIM_EXPIRY``, by
-    the reference clock). False otherwise (``refusal_code`` says why)."""
+    ``claimed_at`` and ``attempt`` and while the attempt has not expired (``CLAIM_EXPIRY`` from
+    ``_anchor``, by the reference clock). False otherwise (``refusal_code`` says why)."""
     e = t.retraining_events
     return _update(
         conn,
@@ -468,7 +557,7 @@ def refusal_code(
     - ``retraining_event_invalid``: no such event, or it failed for another reason;
     - ``retraining_event_superseded``: another ``claimed_at`` (a database reset) or attempt;
     - ``retraining_event_already_started``: a worker owns or trained it;
-    - ``claim_expired``: the claim expired.
+    - ``claim_expired``: the current attempt expired (``expiry_anchor``).
     """
     row = read_event(conn, event_id)
     if row is None:
@@ -477,11 +566,11 @@ def refusal_code(
         return "retraining_event_superseded"
     if row.state in (TRAINING, TRAINED):
         return "retraining_event_already_started"
-    if is_expired(conn, row.claimed_at, clock):
+    if is_expired(conn, expiry_anchor(row), clock):
         if row.state in (CLAIMED, SUBMITTED):
-            mark_failed(conn, event_id, "claim_expired", states=(CLAIMED, SUBMITTED), clock=clock)
+            mark_failed(conn, event_id, CLAIM_EXPIRED, states=(CLAIMED, SUBMITTED), clock=clock)
             return "claim_expired"
-        if row.state == FAILED and "claim_expired" in row.reasons:
+        if row.state == FAILED and CLAIM_EXPIRED in row.reasons:
             return "claim_expired"
     return "retraining_event_invalid"
 
@@ -490,7 +579,7 @@ def confirm_ownership(
     conn: Connection, event_id: int, flow_run_id: str, run_id: str, *, clock: Clock = None
 ) -> bool:
     """Record the MLflow run on the event if this worker still owns it: ``training``, its own
-    ``flow_run_id``, claim not expired. False otherwise (nothing may be registered)."""
+    ``flow_run_id``, attempt not expired. False otherwise (nothing may be registered)."""
     e = t.retraining_events
     return _update(
         conn,
@@ -501,8 +590,9 @@ def confirm_ownership(
 
 
 def release_ownership(conn: Connection, event_id: int, flow_run_id: str) -> bool:
-    """``training`` -> ``submitted`` after a transient input failure: ``started_at`` cleared,
-    ``claimed_at`` (the cutoff) and ``attempt`` kept, so reconciliation resubmits it."""
+    """``training`` -> ``submitted`` after a transient failure before registration:
+    ``started_at`` and ``run_id`` (no version was registered from it) cleared, ``claimed_at``
+    (the cutoff) and ``attempt`` kept, so reconciliation resubmits it."""
     e = t.retraining_events
     return _update(
         conn,
@@ -510,6 +600,7 @@ def release_ownership(conn: Connection, event_id: int, flow_run_id: str) -> bool
         [e.c.state == TRAINING, e.c.flow_run_id == flow_run_id],
         state=SUBMITTED,
         started_at=None,
+        run_id=None,
     )
 
 
@@ -547,15 +638,22 @@ def record_registry_outcome(
     run_id: str,
     new_version: str,
     promoted: bool,
+    last_reason: str | None = None,
     clock: Clock = None,
 ) -> bool:
     """Reconciliation: ``state`` -> ``trained`` from a registered version found in MLflow,
-    if the event is still in ``state`` at ``attempt``."""
+    if the event is still in ``state`` at ``attempt`` (and, when given, its last reason is
+    ``last_reason``). This is the only transition out of ``failed``: reconciliation uses it
+    with ``state="failed"`` and ``last_reason="claim_expired"`` only (``expired_registrations``).
+    """
     e = t.retraining_events
+    where = [e.c.state == state, e.c.attempt == attempt]
+    if last_reason is not None:
+        where.append(_last_reason(conn) == last_reason)
     return _update(
         conn,
         event_id,
-        [e.c.state == state, e.c.attempt == attempt],
+        where,
         state=TRAINED,
         finished_at=_clock_value(conn, clock),
         run_id=run_id,
@@ -564,16 +662,23 @@ def record_registry_outcome(
     )
 
 
-def resubmit(conn: Connection, event_id: int, attempt: int) -> bool:
-    """Reconciliation: a ``submitted`` event at ``attempt`` whose run ended without training
-    goes back to ``claimed`` with the next attempt (same ``claimed_at``, the cutoff)."""
+def resubmit(
+    conn: Connection, event_id: int, state: str, attempt: int, *, clock: Clock = None
+) -> bool:
+    """Reconciliation: a ``submitted`` or ``training`` event, still in ``state`` at
+    ``attempt`` and with no MLflow run recorded (nothing was selected or registered), whose
+    run ended goes back to ``claimed`` with the next attempt. ``claimed_at`` (the cutoff) is
+    kept; ``attempt_started_at`` is the reference time, the new attempt's expiry anchor."""
     e = t.retraining_events
+    if state not in (SUBMITTED, TRAINING):
+        raise ValueError(f"cannot resubmit a {state} event")
     return _update(
         conn,
         event_id,
-        [e.c.state == SUBMITTED, e.c.attempt == attempt],
+        [e.c.state == state, e.c.attempt == attempt, e.c.run_id.is_(None)],
         state=CLAIMED,
         attempt=attempt + 1,
+        attempt_started_at=_clock_value(conn, clock),
         flow_run_id=None,
         submitted_at=None,
         started_at=None,
@@ -588,28 +693,28 @@ def mark_failed(
     states: tuple[str, ...] = (CLAIMED,),
     attempt: int | None = None,
     flow_run_id: str | None = None,
+    last_reason: str | None = None,
     clock: Clock = None,
 ) -> bool:
-    """Move an event in one of ``states`` (and at ``attempt`` / owned by ``flow_run_id`` when
-    given) to ``failed``, appending the literal ``code`` to its reasons; False otherwise.
-    ``finished_at`` comes from the claim's clock."""
+    """Move an event in one of ``states`` (and at ``attempt`` / owned by ``flow_run_id`` /
+    with the last reason ``last_reason`` when given) to ``failed``, appending the literal
+    ``code`` to its reasons; False otherwise. ``finished_at`` comes from the claim's clock; an
+    event already ``failed`` keeps its ``finished_at``, so its cooldown does not restart."""
     e = t.retraining_events
     where = [e.c.state.in_(states)]
     if attempt is not None:
         where.append(e.c.attempt == attempt)
     if flow_run_id is not None:
         where.append(e.c.flow_run_id == flow_run_id)
-    row = conn.execute(sa.select(e.c.reasons).where(e.c.id == event_id, *where)).first()
+    if last_reason is not None:
+        where.append(_last_reason(conn) == last_reason)
+    row = conn.execute(sa.select(e.c.state, e.c.reasons).where(e.c.id == event_id, *where)).first()
     if row is None:
         return False
-    return _update(
-        conn,
-        event_id,
-        where,
-        state=FAILED,
-        finished_at=_clock_value(conn, clock),
-        reasons=[*row.reasons, code],
-    )
+    values = {"state": FAILED, "reasons": [*row.reasons, code]}
+    if row.state != FAILED:
+        values["finished_at"] = _clock_value(conn, clock)
+    return _update(conn, event_id, [*where, e.c.state == row.state], **values)
 
 
 # --- training data ------------------------------------------------------------------------
