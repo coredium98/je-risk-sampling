@@ -193,8 +193,9 @@ MLFLOW_RETRY_ERROR_CODES = frozenset(
 # ``mlflow.exceptions.HTTP_STATUS_TO_ERROR_CODE`` (500 INTERNAL_ERROR, 501 NOT_IMPLEMENTED, 503
 # TEMPORARILY_UNAVAILABLE, 504 DEADLINE_EXCEEDED), falling back to INTERNAL_ERROR for any other
 # status (502, 505-599). Treated as a server error only at a registry call site
-# (``_registry_read``), where the exception comes from an HTTP answer; elsewhere INTERNAL_ERROR
-# is ambiguous and NOT_IMPLEMENTED can be a client-side "unsupported".
+# (``_registry_read``), and INTERNAL_ERROR there only with MLflow's ``error_class``
+# ``CP_INTERNAL_ERROR``; elsewhere INTERNAL_ERROR is ambiguous and NOT_IMPLEMENTED can be a
+# client-side "unsupported".
 REGISTRY_SERVER_ERROR_CODES = frozenset(
     {"INTERNAL_ERROR", "NOT_IMPLEMENTED", "TEMPORARILY_UNAVAILABLE", "DEADLINE_EXCEEDED"}
 )
@@ -275,10 +276,11 @@ _SSL_DISCONNECTS = (ssl.SSLEOFError, ssl.SSLZeroReturnError)
 _TLS_DISCONNECTS = (*_SSL_DISCONNECTS, ConnectionResetError, BrokenPipeError, TimeoutError)
 
 
-def _wrapped_errors(exc: BaseException):
+def _wrapped_errors(exc: BaseException, into_transfers: bool = True):
     """``exc`` and the errors it wraps: ``__cause__``, the exceptions among its ``args``, a
     ``reason`` that is an exception (``URLError``, urllib3's ``MaxRetryError``), the ``errors``
-    of an ``ArtifactTransferError``, and ``__context__`` only for an ``_IMPLICIT_WRAPPERS``.
+    of an ``ArtifactTransferError`` (unless ``into_transfers`` is False), and ``__context__``
+    only for an ``_IMPLICIT_WRAPPERS``.
 
     The implicit context of any other error is not followed: it is whatever was being handled
     when that error was raised, not what it wraps. A database error raised while writing a
@@ -303,7 +305,7 @@ def _wrapped_errors(exc: BaseException):
         reason = getattr(current, "reason", None)
         if isinstance(reason, BaseException):
             pending.append(reason)
-        if isinstance(current, ArtifactTransferError):
+        if into_transfers and isinstance(current, ArtifactTransferError):
             pending += current.errors
 
 
@@ -319,15 +321,28 @@ def _tls_failure(exc: BaseException) -> str | None:
     - None: no TLS error, or a TLS disconnect (EOF, reset, broken pipe, timeout), which stays
       transient.
 
-    Both are permanent even though requests reports them as a ``ConnectionError``."""
-    errors = list(_wrapped_errors(exc))
+    Both are permanent even though requests reports them as a ``ConnectionError``. Each file
+    transfer of an ``ArtifactTransferError`` is judged on its own, so a disconnect only excuses
+    the TLS error it wraps: one permanent TLS failure in any transfer makes the whole download
+    permanent, even if another transfer timed out (``tls_untrusted`` before ``tls_failed``)."""
+    errors = list(_wrapped_errors(exc, into_transfers=False))
+    codes = [
+        _tls_failure(transfer)
+        for error in errors
+        if isinstance(error, ArtifactTransferError)
+        for transfer in error.errors
+    ]
     if any(isinstance(e, ssl.SSLCertVerificationError) for e in errors):
+        codes.append("tls_untrusted")
+    elif any(isinstance(e, _TLS_ERRORS) for e in errors) and not any(
+        isinstance(e, _TLS_DISCONNECTS) for e in errors
+    ):
+        codes.append("tls_failed")
+    if "tls_untrusted" in codes:
         return "tls_untrusted"
-    if not any(isinstance(e, _TLS_ERRORS) for e in errors):
-        return None
-    if any(isinstance(e, _TLS_DISCONNECTS) for e in errors):
-        return None
-    return "tls_failed"
+    if "tls_failed" in codes:
+        return "tls_failed"
+    return None
 
 
 def _raise_if_tls_failed(exc: BaseException) -> None:
@@ -397,9 +412,19 @@ def _registry_read(read: Callable[[], object]):
 
     - a permanent TLS failure is ``tls_untrusted`` or ``tls_failed`` (``_raise_if_tls_failed``);
     - HTTP 401 or 403 is ``registry_denied``;
-    - a transient failure propagates as it is;
+    - a transient failure propagates as it is (a refused connection included: MLflow's
+      transport wrapper keeps the requests error as its implicit ``__context__``);
     - an ``MlflowException`` whose code is one MLflow gives an HTTP 5xx answer
-      (``REGISTRY_SERVER_ERROR_CODES``) raises ``RegistryServerError``, which is transient;
+      (``REGISTRY_SERVER_ERROR_CODES``) raises ``RegistryServerError``, which is transient. For
+      ``INTERNAL_ERROR`` that also needs MLflow's ``error_class`` ``CP_INTERNAL_ERROR``, which
+      ``verify_rest_response`` sets for a plain-text non-2xx answer
+      (``mlflow/utils/rest_utils.py:469-474``, ``mlflow/error_classification.py:175``);
+    - ``INTERNAL_ERROR`` with ``error_class`` ``CLIENT_INTERNAL_ERROR`` (the default of
+      ``MlflowException``, ``mlflow/exceptions.py:104-108``, ``error_classification.py:142``) is
+      ``registry_unusable``: the client could not use what it got (a 200 that is not JSON,
+      such as a proxy's login page, ``rest_utils.py:486``; a redirect loop, wrapped at
+      ``rest_utils.py:398``; a download URI whose scheme has no artifact repository). A
+      configuration error, permanent;
     - anything else propagates (an HTTP 404 included, for the caller to name).
 
     Refusals are dependency refusals, not errors in this code, so they do not fail the run."""
@@ -410,6 +435,12 @@ def _registry_read(read: Callable[[], object]):
         if _is_denied(exc):
             raise Unavailable("registry_denied") from exc
         if _is_transient(exc) or not isinstance(exc, MlflowException):
+            raise
+        if exc.error_code == "INTERNAL_ERROR":
+            if exc.error_class == "CP_INTERNAL_ERROR":
+                raise RegistryServerError(exc.error_code) from exc
+            if exc.error_class == "CLIENT_INTERNAL_ERROR":
+                raise Unavailable("registry_unusable") from exc
             raise
         if exc.error_code in REGISTRY_SERVER_ERROR_CODES:
             raise RegistryServerError(exc.error_code) from exc
@@ -994,7 +1025,8 @@ def run_monitoring_once(
     temporary MLflow error code) stops that loop, writes nothing and returns, so the next run
     retries the same window. Every other failure is permanent: the pass writes it as
     ``unavailable``, with the literal code of an ``Unavailable`` (a dependency refusal
-    included: ``model_missing``, ``registry_denied``, ``tls_untrusted``, ``tls_failed``) or as
+    included: ``model_missing``, ``registry_denied``, ``registry_unusable``, ``tls_untrusted``,
+    ``tls_failed``) or as
     ``processing_failed`` (logged with its traceback), and the cursor moves on. A permanent
     error raised before the window's scoring version is known is written the same way under
     ``UNKNOWN_MODEL_VERSION`` (``window_load_failed``). Bad-input codes leave

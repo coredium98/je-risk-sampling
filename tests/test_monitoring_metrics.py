@@ -1956,6 +1956,8 @@ _REGISTRY_ANSWERS = {
     "json_501": ((501, _JSON_501, "application/json"), None),
     "plain_403": ((403, b"Forbidden", "text/plain"), "registry_denied"),
     "plain_404": ((404, b"Not Found", "text/plain"), "model_missing"),
+    # Round 7c, R1: a 200 that is not an MLflow answer (an SSO proxy's login page).
+    "html_200": ((200, b"<html><body>Sign in</body></html>", "text/html"), "registry_unusable"),
 }
 
 
@@ -1967,7 +1969,8 @@ def test_registry_5xx_is_transient_and_recovers_while_403_and_404_stay_permanent
     """Round 7 finding 9 and round 7b (Zacharie's decision A): a real ``MlflowClient`` against
     a local registry, no retry. A 5xx answer to the version or run lookup, plain-text or JSON,
     is transient and the next lookup succeeds. 403 is ``registry_denied``; 404 stays permanent
-    (``model_missing`` for the version lookup)."""
+    (``model_missing`` for the version lookup); a 200 whose body is not JSON is
+    ``registry_unusable`` (round 7c)."""
     from jerisk.monitoring.flow import _model_version, _tracking_run
 
     monkeypatch.setenv("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
@@ -2033,3 +2036,120 @@ def test_registry_502_inside_a_loader_is_transient(monkeypatch, loader):
             load("1")
     assert not isinstance(raised.value, Unavailable)
     assert _is_transient(raised.value)
+
+
+def test_mlflow_marks_a_plain_5xx_apart_from_a_client_side_internal_error():
+    """Round 7c, R1 guard: the registry call sites retry ``INTERNAL_ERROR`` only with MLflow's
+    ``error_class`` ``CP_INTERNAL_ERROR``. Both exceptions are built by MLflow's own
+    ``verify_rest_response``, so an MLflow upgrade that changes the field fails here."""
+    from mlflow.utils.rest_utils import verify_rest_response
+
+    endpoint = "/api/2.0/mlflow/model-versions/get"
+
+    def raised(status: int, body: bytes) -> MlflowException:
+        response = _response(status, body)
+        with pytest.raises(MlflowException) as caught:
+            verify_rest_response(response, endpoint)
+        return caught.value
+
+    server = raised(502, b"Bad Gateway")
+    client = raised(200, b"<html><body>Sign in</body></html>")
+    assert (server.error_code, server.error_class) == ("INTERNAL_ERROR", "CP_INTERNAL_ERROR")
+    assert (client.error_code, client.error_class) == ("INTERNAL_ERROR", "CLIENT_INTERNAL_ERROR")
+    # The transport-exception wrapper and the artifact repository registry use the default
+    # constructor too.
+    assert MlflowException("API request failed").error_class == "CLIENT_INTERNAL_ERROR"
+
+
+@pytest.mark.parametrize("lookup", ["version", "run"])
+def test_registry_redirect_loop_is_registry_unusable(monkeypatch, lookup):
+    """Round 7c, R1: a redirect loop (requests' TooManyRedirects inside MLflow's
+    transport-exception wrapper) is a configuration error, written once."""
+    from jerisk.monitoring.flow import _model_version, _tracking_run
+
+    monkeypatch.setenv("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
+
+    def handle(handler):
+        handler.send_response(302)
+        handler.send_header("Location", handler.path)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+
+    with _http_server(handle) as url:
+        client = mlflow.MlflowClient(tracking_uri=url, registry_uri=url)
+        read = {
+            "version": lambda: _model_version(client, "1"),
+            "run": lambda: _tracking_run(client, "run-1"),
+        }[lookup]
+        with pytest.raises(Unavailable) as raised:
+            read()
+    assert raised.value.code == "registry_unusable"
+    assert isinstance(raised.value.__cause__.__context__, requests.exceptions.TooManyRedirects)
+
+
+def test_unreachable_registry_stays_transient_through_the_transport_wrapper(monkeypatch):
+    """Round 7c, R1: MLflow wraps a refused connection in the same client-side
+    ``INTERNAL_ERROR`` (``rest_utils.http_request``), with the requests error as its implicit
+    ``__context__``; that typed error keeps it transient, not ``registry_unusable``."""
+    import socket
+
+    from jerisk.monitoring.flow import _model_version
+
+    monkeypatch.setenv("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
+    port = socket.create_server(("127.0.0.1", 0))
+    url = f"http://127.0.0.1:{port.getsockname()[1]}"
+    port.close()  # nothing listens: connection refused
+    client = mlflow.MlflowClient(tracking_uri=url, registry_uri=url)
+    with pytest.raises(MlflowException) as raised:
+        _model_version(client, "1")
+    assert raised.value.error_class == "CLIENT_INTERNAL_ERROR"
+    assert isinstance(raised.value.__context__, requests.exceptions.ConnectionError)
+    assert _is_transient(raised.value)
+
+
+def test_unsupported_artifact_scheme_from_the_registry_is_registry_unusable(monkeypatch):
+    """Round 7c, R1: the artifact repository registry refuses a scheme with a client-side
+    ``INTERNAL_ERROR``; read through a registry call site, it is permanent."""
+    from jerisk.monitoring.flow import _registry_read
+
+    with pytest.raises(Unavailable) as raised:
+        _registry_read(lambda: flow_module.get_artifact_repository("nosuchscheme://bucket/x"))
+    assert raised.value.code == "registry_unusable"
+
+
+def _read_timeout() -> requests.exceptions.ReadTimeout:
+    """requests' ReadTimeout over the builtin TimeoutError, as urllib3 chains it."""
+    return _raised_while_handling(
+        requests.exceptions.ReadTimeout("read timed out"), TimeoutError("timed out")
+    )
+
+
+@pytest.mark.parametrize("tls", ["untrusted", "wrong_version"])
+def test_one_permanent_tls_transfer_makes_the_download_permanent(
+    untrusted_https_url, plain_http_url, tls
+):
+    """Round 7c, R2: a disconnect only excuses the TLS error it wraps. A timeout in one
+    transfer does not make another transfer's TLS failure transient."""
+    from jerisk.monitoring.flow import _tls_failure
+    from jerisk.registry import ArtifactTransferError
+
+    make_error, code = _TLS_ERRORS[tls]
+    failure = make_error((untrusted_https_url, plain_http_url))
+    exc = ArtifactTransferError([failure, _read_timeout(), failure])
+    assert _tls_failure(exc) == code
+    assert not _is_transient(exc)
+
+
+def test_tls_failure_in_one_bundle_file_is_permanent_despite_a_timeout_in_another(
+    monkeypatch, plain_http_url
+):
+    """Round 7c, R2, through the loader: the bundle files fail alternately with a wrong TLS
+    version and a read timeout."""
+    errors = [_wrong_version_error(plain_http_url), _read_timeout()]
+    calls = iter(range(100))
+    _http_artifact_store(
+        monkeypatch, _LOADERS["bundle"][1], lambda: errors[next(calls) % len(errors)]
+    )
+    with pytest.raises(Unavailable) as raised:
+        load_version_bundle("1")
+    assert raised.value.code == "tls_failed"
