@@ -150,7 +150,7 @@ counted and logged with the posting ID and response, and replay continues.
 If the API stored a prediction but its response was lost, retrying can add a
 second prediction for that ID.
 
-Drift is off by default. When enabled, synthetic entries make up approximately
+With the default `DRIFT_SOURCE=manipulation`, drift is off by default. When enabled, synthetic entries make up approximately
 30% of the scheduled population. The fixed seed keeps injected IDs and contents
 stable across restarts. For rows with `is_injected=1`, markings 1–4 identify
 fabricated amounts, round amounts, duplicates under new IDs, and after-hours
@@ -159,6 +159,16 @@ entries by a new user, respectively. Original entries keep their DIB markings.
 Switch drift during replay with
 `docker compose exec simulator sh -c 'echo on > /control/drift'`. Write `off`
 to the same file to disable injection. The simulator checks it every minute.
+
+Run `DRIFT_SOURCE=generator DRIFT=on docker compose up -d simulator` to replace the replay
+with 320 generated 2024 sales. This fixed batch uses the DIB notebook’s sales factory with
+its price multiplier raised from 1.03 to 3.09. The control file applies only to manipulation
+mode. The `gen-` posting ID prefix identifies generated sales in delayed ground truth.
+These sales carry `is_injected=0`,
+`label=0` and `marking=0`. Rebuild the batch offline with `python -m simulator.generator`.
+The vendored notebook and derived batch use [DIB General Ledger Data by Jan Gronewald,
+Sebastian Stephan, Alexander Rombach and Peter Fettke](https://doi.org/10.5281/zenodo.22014653)
+under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 Stop traffic with `docker compose stop simulator` and resume with
 `docker compose start simulator`. Use `docker compose down` to stop the stack.
