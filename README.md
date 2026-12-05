@@ -12,7 +12,7 @@ A high score gives the auditor a reason to request evidence. For example, an unu
 
 ## Architecture
 
-The diagram matches the services in `docker-compose.yml` (postgres, mlflow, prefect, flows, bootstrap, api, monitoring, frontend, simulator, prometheus, alert-sink, grafana) and the CD workflow (`.github/workflows/cd.yml`), checked at commit `4093222`. The Prefect `monitoring_flow` (in the `flows` container) and the Evidently `monitoring` container are separate nodes: the flow prepares the windows, the container computes the drift and classification metrics from them. Numbered arrows trace a user's request from the frontend to the model.
+The diagram matches the services in `docker-compose.yml` (postgres, mlflow, prefect, flows, bootstrap, api, monitoring, frontend, simulator, prometheus, alert-sink, grafana) and the CD workflow (`.github/workflows/cd.yml`). Its edges were checked against `docker-compose.yml`, that workflow and the code at commit `33eb4ae`. The Prefect `monitoring_flow` (in the `flows` container) and the Evidently `monitoring` container are separate nodes: the flow prepares the windows, the container computes the drift and classification metrics from them. Numbered arrows trace a user's request from the frontend to the model.
 
 ```mermaid
 flowchart LR
@@ -52,6 +52,7 @@ flowchart LR
 
     zenodo -->|download + checksum| train
     boot -->|run training deployment if no matching production model| prefect
+    boot -->|"read production alias + code digest, load model, smoke score"| reg
     prefect -->|runs| train
     prefect -->|runs every 2 min| mon
     train -->|log runs and model artifacts| mlflow
@@ -60,16 +61,19 @@ flowchart LR
     mlflow -->|backend store| pg
     reg -->|alias resolved, version loaded at start and on refresh| model
     user -->|1 submit entry| fe
-    fe -->|2 POST /score| api
+    fe -->|"2 POST /score?explain=true"| api
     api -->|3 predict| model
     model -->|4 score| api
-    api -->|5 score + band| fe
+    api -->|"5 score, band, up to 3 upward factors (TreeSHAP)"| fe
+    fe -->|"POST /sample, POST /feedback, GET /sample/id.md"| api
     api -->|log entry, prediction, feedback, working paper| pg
+    zenodo -->|"2024 replay via shared ledger cache"| sim
     sim -->|POST /score| api
     sim -->|ground truth after fieldwork delay| pg
-    api -->|/metrics scrape| prom
+    prom -->|"scrapes /metrics"| api
     pg -->|predictions + released labels| mon
-    reg -->|reference bundle| mon
+    reg -->|"model version + reference bundle"| mon
+    zenodo -->|"2023 holdout for calibration"| mon
     mon -->|prepared windows, passes, thresholds| pg
     pg -->|prepared windows| evid
     evid -->|drift and classification metrics| pg
