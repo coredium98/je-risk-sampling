@@ -43,8 +43,8 @@ def test_drift_alert_uses_only_the_last_full_eligible_window():
             (end,),
         )
         conn.execute(
-            """INSERT INTO monitoring_thresholds (model_version, metric, status, value)
-               VALUES ('7', 'drift_share', 'ok', 0.1)"""
+            """INSERT INTO monitoring_thresholds (model_version, metric, status, value, alerts)
+               VALUES ('7', 'drift_share', 'ok', 0.1, true)"""
         )
         assert crossed() == 0  # first window seen under this version
         conn.execute(
@@ -113,9 +113,44 @@ def test_drift_alert_uses_only_the_last_full_eligible_window():
             )
             assert crossed() == 0  # apply the size guard to the latest measured window
 
-        # PR #20 has no policy column. PR #24 supplies one on each threshold.
-        conn.execute("ALTER TABLE monitoring_thresholds ADD COLUMN IF NOT EXISTS alerts boolean")
-        conn.execute("UPDATE monitoring_thresholds SET alerts = false")
+        # Only the older crossing is measurable. A newer failed pass or drift row
+        # cannot reset its age, even though that newer window is still fresh.
+        for status, n, drift_status in (
+            ("insufficient_data", 13, None),
+            ("unavailable", 600, None),
+            ("ok", 600, "unavailable"),
+        ):
+            with conn.transaction(force_rollback=True):
+                for table in ("monitoring_passes", "monitoring_metrics"):
+                    conn.execute(
+                        f"UPDATE {table} SET window_end = window_end + (now() - %s) - interval '15 minutes'",
+                        (end,),
+                    )
+                conn.execute(
+                    """INSERT INTO monitoring_passes (window_end, kind, status, n_entries, model_version)
+                       VALUES (now() - interval '10 minutes', 'data', %s, %s, '7')""",
+                    (status, n),
+                )
+                if drift_status:
+                    conn.execute(
+                        """INSERT INTO monitoring_metrics (window_end, kind, metric, status, value)
+                           VALUES (now() - interval '10 minutes', 'drift', 'drift_share', %s, NULL)""",
+                        (drift_status,),
+                    )
+                assert crossed() == 1, (status, n, drift_status)
+                for table in ("monitoring_passes", "monitoring_metrics"):
+                    conn.execute(
+                        f"UPDATE {table} SET window_end = window_end - interval '1 second'"
+                    )
+                assert crossed() == 0, (status, n, drift_status)
+
+        # Keep both per-version thresholds. The dashboard-only digit row cannot
+        # stand in for a disabled drift-share threshold.
+        conn.execute(
+            """INSERT INTO monitoring_thresholds (model_version, metric, status, value, alerts)
+               VALUES ('7', 'digit_mad', 'ok', 0.01, false)"""
+        )
+        conn.execute("UPDATE monitoring_thresholds SET alerts = false WHERE metric = 'drift_share'")
         assert crossed() == 0
-        conn.execute("UPDATE monitoring_thresholds SET alerts = true")
+        conn.execute("UPDATE monitoring_thresholds SET alerts = true WHERE metric = 'drift_share'")
         assert crossed() == 1

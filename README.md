@@ -363,7 +363,7 @@ A volume with the earlier schema (no `indicator_columns`) still needs `docker co
 1. Start the stack with `docker compose up -d`. On a fresh stack, wait for bootstrap to promote a model and the simulator to start replaying the ledger. The simulator defaults to drift off. If reusing a stack, run `docker compose exec simulator sh -c 'echo off > /control/drift'` to override a saved toggle.
 2. Open [Population monitoring](http://localhost:3000/d/je-risk-population/population-monitoring) in Grafana. Leave drift off for at least ten minutes of scored traffic. Wait until **Population drift** shows both a measured share and the calibrated threshold. First-start calibration and delayed audit labels take additional time. **Window status** gives the pass result and recorded reason for missing measurements.
 3. Run `docker compose exec simulator sh -c 'echo on > /control/drift'`. The simulator checks the file once a minute. Allow a complete five-minute window after the switch, then allow for the two-minute Prefect schedule and the Evidently worker’s 120-second polling interval. First-time calibration adds processing time. Watch **Population drift** and **Drift alert** together. To check delivery, run `docker compose logs alert-sink | grep 'Possible manipulation'`. Use the same toggle command with `off` to return to ordinary traffic.
-4. Every 30 seconds the rule compares the latest fully measured five-minute window with its scoring version's threshold. It keeps using that measurement while the next one is being prepared, for up to 15 minutes from the measured window end. A newer normal measurement clears the alert immediately at the next evaluation; an expired measurement also clears it. It requires a measured drift share, a usable threshold, at least 600 entries (the study's evaluation size), and the same version in the preceding window. Equality is normal. A slow replay can produce a plotted measurement without enough entries to alert. First-digit MAD is a dashboard signal only. **Retraining events** reads recorded events; Task 9b will supply the writer.
+4. Every 30 seconds the rule compares the latest fully measured five-minute window with its scoring version's threshold. If a newer window is pending, has fewer than 300 entries, or lacks an OK data pass or OK drift measurement, the rule skips it. An earlier crossing stays firing through 15 minutes from that crossing’s window end. Skipped windows do not extend the deadline. At the next evaluation, a newer measured normal result, a measured window with 300–599 entries, or expiry of the earlier measurement clears the alert. It requires a measured drift share, a usable threshold, at least 600 entries (the study's evaluation size), and the same version in the preceding window. Equality is normal. A slow replay can produce a plotted measurement without enough entries to alert. First-digit MAD is a dashboard signal only. **Retraining events** reads recorded events; Task 9b will supply the writer.
 
 Default-stack replay on 2026-12-05, model version 1. Each row covers five minutes. Injected counts use scored posting IDs joined to simulator ground truth.
 
@@ -381,6 +381,12 @@ Grafana recorded 25 healthy Normal evaluations from 04:56:40 to 05:08:40 UTC bef
 ![Population monitoring during ordinary traffic, including the Auditor disagreement panel](docs/img/normal.png)
 
 ![Population monitoring during sustained drift, with the alert firing](docs/img/drift.png)
+
+Webhook receipt from `docker compose logs --timestamps --no-color --no-log-prefix alert-sink` during this replay (only the payload is omitted):
+
+```text
+2026-12-05T05:17:40.020597753Z {"event": "notification", "receiver": "alert-sink", "status": "firing", "title": "[FIRING:1] Possible manipulation \u2014 investigate je-risk (warning)", "alerts": [{"alertname": "Possible manipulation \u2014 investigate", "status": "firing", "startsAt": "2026-12-05T05:17:10Z"}], "payload": …}
+```
 
 ### Review a score
 
