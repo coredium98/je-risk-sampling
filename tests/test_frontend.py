@@ -405,10 +405,12 @@ def contribution(label="Entry amount", value=1500.5, amount=0.8, feature="amount
     }
 
 
-def with_contributions(contributions):
+def with_contributions(contributions, user_factors_withheld=False):
     body = {"posting_id": "JE-1", "score": 0.9, "band": "high", "model_version": "v1"}
     if contributions is not ...:
         body["contributions"] = contributions
+    if isinstance(contributions, list):
+        body["user_factors_withheld"] = user_factors_withheld
     return score_api(body)
 
 
@@ -416,13 +418,14 @@ def test_contributions_are_listed_in_words():
     items = [
         contribution(),
         contribution("Round amount (a multiple of 100)", 1, 0.5, "is_round_100"),
-        contribution("Entered on a weekend", 0, 0.2, "is_weekend"),
+        contribution("Entered on a weekday", 0, 0.2, "is_weekend"),
     ]
     html = post_form(with_contributions(items), VALID_FORM).text
     assert "Selected upward factors" in html
     assert "Entry amount: 1,500.5" in html
     assert "Round amount (a multiple of 100): yes" in html
-    assert "Entered on a weekend: no" in html
+    assert "Entered on a weekday" in html
+    assert "Entered on a weekday: no" not in html
     assert (
         "These factors increased the model’s score relative to its baseline. Other factors can offset them."
         in html
@@ -443,11 +446,16 @@ def test_no_contributions_shows_nothing_about_explanations(contributions):
     assert ("scaled ranking score" in html) == (contributions is None)
 
 
-def test_contribution_labels_are_escaped_and_made_visible():
+def test_training_user_factor_is_rejected_by_frontend():
     items = [contribution("Entered by user <script>x</script>\n", 1, 0.3, "user_<script>")]
-    html = post_form(with_contributions(items), VALID_FORM).text
-    assert "<script>x" not in html
-    assert "Entered by user &lt;script&gt;x&lt;/script&gt;\\n: yes" in html
+    response = post_form(with_contributions(items), VALID_FORM)
+    assert UNAVAILABLE in response.text
+    assert 'id="result-title"' not in response.text
+
+
+def test_withheld_user_factor_is_disclosed_without_an_identity():
+    html = post_form(with_contributions([contribution()], True), VALID_FORM).text
+    assert "Factors specific to the entry's user are not shown." in html
 
 
 @pytest.mark.parametrize(

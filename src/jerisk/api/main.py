@@ -280,18 +280,20 @@ def create_app(
             out = served.model.predict(frame)
         latency_ms = (time.perf_counter() - start) * 1000
         if explain:
-            items = model.explain_features(features)[posting_id]
-            if items is not None:
-                contributions = [ContributionOut(**item) for item in items]
+            explanation = model.explain_features(features)[posting_id]
+            if explanation.factors is not None:
+                contributions = [ContributionOut(**item) for item in explanation.factors]
         score = float(out.loc[out["posting_id"] == posting_id, "score"].iloc[0])
-        result_fields = dict(
-            posting_id=posting_id,
-            score=score,
-            band=band_for(score),
-            model_version=served.version,
-        )
+        result_fields = {
+            "posting_id": posting_id,
+            "score": score,
+            "band": band_for(score),
+            "model_version": served.version,
+        }
         if explain:
             result_fields["contributions"] = contributions
+            if explanation.factors is not None:
+                result_fields["user_factors_withheld"] = explanation.user_factors_withheld
         result = ScoreOut(**result_fields)
         db.store_scoring(engine, posting_id, header, lines, served.version, score, latency_ms)
         return result

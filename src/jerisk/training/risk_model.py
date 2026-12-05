@@ -3,10 +3,12 @@
 ``RiskModel`` is an MLflow pyfunc model. It bundles the reference statistics, the feature tiers,
 the fitted estimator and, for the isolation forest, the min-max bounds used to map raw anomaly
 scores to [0, 1]. Consumers call ``predict`` for scores and, for one entry at a time,
-``explain`` for the features that raised the score.
+``score_with_features`` and then ``explain_features`` when one captured feature row must supply
+both a score and its selected upward factors.
 """
 
 import re
+from typing import NamedTuple
 
 import mlflow.pyfunc
 import numpy as np
@@ -24,6 +26,13 @@ from jerisk.features.labels import feature_label
 from jerisk.training.models import make_iforest, make_lgbm
 
 SERVABLE_TIERS = frozenset({"R", "T"})
+
+
+class EntryExplanation(NamedTuple):
+    """Public factors for one entry and whether a private top factor was withheld."""
+
+    factors: list[dict] | None
+    user_factors_withheld: bool
 
 
 def _check_tiers(tiers: str) -> None:
@@ -200,7 +209,7 @@ class RiskModel(mlflow.pyfunc.PythonModel):
             raw = np.clip((raw - low) / (high - low), 0.0, 1.0)
         return pd.DataFrame({"posting_id": x.index.to_numpy(), "score": raw.astype(float)})
 
-    def explain(self, lines: pd.DataFrame, top: int = 3) -> dict[str, list[dict] | None]:
+    def explain(self, lines: pd.DataFrame, top: int = 3) -> dict[str, EntryExplanation]:
         """For each entry, the ``top`` features that raised its score, by posting ID.
 
         LightGBM: native TreeSHAP (``pred_contrib``, the algorithm of shap's TreeExplainer), in
@@ -209,11 +218,10 @@ class RiskModel(mlflow.pyfunc.PythonModel):
         ``{"feature", "label", "indicator", "value", "contribution"}``; ``value`` is an int for the 0/1
         indicator columns and a float otherwise. An entry with no displayable upward factor maps to ``[]``.
 
-        Isolation forest: every entry maps to ``None`` (no explanation for this model), which is
-        not the same as ``[]``. ``predict`` is unchanged and pays no SHAP cost.
+        Isolation forest: every entry has ``factors=None`` (no explanation for this model),
+        which is not the same as ``[]``. ``predict`` is unchanged and pays no SHAP cost.
         """
-        if isinstance(top, bool) or not isinstance(top, int) or top < 1:
-            raise ValueError(f"top must be a positive integer, got {top!r}")
+        self._validate_explanation_top(top)
         if lines.empty:
             coerce_lines(lines)  # still reject missing columns
             return {}
@@ -225,9 +233,23 @@ class RiskModel(mlflow.pyfunc.PythonModel):
         x = self.features(lines)
         return self._score_features(x), x
 
+    @staticmethod
+    def _validate_explanation_top(top: int) -> None:
+        if isinstance(top, bool) or not isinstance(top, int) or top < 1:
+            raise ValueError(f"top must be a positive integer, got {top!r}")
+
     def explain_features(self, x, top=3):
+        """Explain captured entry features without recomputing them.
+
+        LightGBM returns at most ``top`` strictly positive native TreeSHAP factors, ordered by
+        contribution then feature name. Private training-user columns and absent account/user
+        indicators are removed before displayable factors are ranked. ``user_factors_withheld``
+        is true only when a private training-user column would otherwise have ranked in the raw
+        top list. Isolation Forest returns ``factors=None``. ``top`` must be a positive integer.
+        """
+        self._validate_explanation_top(top)
         if self.family != "lgbm":
-            return {posting_id: None for posting_id in x.index}
+            return {posting_id: EntryExplanation(None, False) for posting_id in x.index}
         contributions = np.asarray(self.estimator.predict(x, pred_contrib=True))
         if (
             contributions.shape != (len(x), len(x.columns) + 1)
@@ -236,22 +258,24 @@ class RiskModel(mlflow.pyfunc.PythonModel):
             raise ValueError("invalid LightGBM contribution matrix")
         indicators = set(indicator_columns(self.reference, set(self.tiers)))
         columns = list(x.columns)
-        out: dict[str, list[dict] | None] = {}
+        private_users = {f"user_{name}" for name in self.reference.users} - {"user_unknown"}
+        out: dict[str, EntryExplanation] = {}
         for row, posting_id in enumerate(x.index):
-            raised = sorted(
+            candidates = sorted(
                 (
                     (column, float(contributions[row, i]))
                     for i, column in enumerate(columns)
                     if contributions[row, i] > 0
-                    and (not column.startswith("user_") or column == "user_unknown")
                     and (not column.startswith(("account_", "user_")) or x.iat[row, i] == 1)
                 ),
                 key=lambda pair: (-pair[1], pair[0]),
-            )[:top]
-            out[posting_id] = [
+            )
+            user_factors_withheld = any(column in private_users for column, _ in candidates[:top])
+            raised = [pair for pair in candidates if pair[0] not in private_users][:top]
+            factors = [
                 {
                     "feature": column,
-                    "label": feature_label(column),
+                    "label": feature_label(column, x.iloc[row][column]),
                     "indicator": column in indicators,
                     "value": int(x.iloc[row][column])
                     if column in indicators
@@ -260,6 +284,7 @@ class RiskModel(mlflow.pyfunc.PythonModel):
                 }
                 for column, contribution in raised
             ]
+            out[posting_id] = EntryExplanation(factors, user_factors_withheld)
         return out
 
 

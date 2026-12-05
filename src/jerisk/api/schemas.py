@@ -299,7 +299,9 @@ class ScoreOut(BaseModel):
     """Up to three displayable upward factors in descending order when requested.
 
     An empty list means none qualified. Null means the requested model family has no
-    attributions. The field is unset when no explanation was requested.
+    attributions. The field is unset when no explanation was requested. For supported
+    explanations, ``user_factors_withheld`` says whether a private user factor was in the raw
+    top list.
     """
 
     posting_id: str
@@ -307,6 +309,7 @@ class ScoreOut(BaseModel):
     band: Literal["low", "review", "high"]
     model_version: str
     contributions: Annotated[list[ContributionOut], Field(max_length=3)] | None = None
+    user_factors_withheld: bool | None = None
 
 
 class HealthOut(BaseModel):

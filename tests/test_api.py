@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import mlflow
+import numpy as np
 import pandas as pd
 import pytest
 import sqlalchemy as sa
@@ -243,6 +244,57 @@ def test_score_form_uses_reloaded_model(client):
     for factor in body["contributions"]:
         assert factor["label"] in page.text
         assert str(factor["contribution"]) not in page.text
+
+
+def test_training_user_identity_is_withheld_through_score_page(client, rt_model, monkeypatch):
+    import httpx
+    from lightgbm import LGBMClassifier
+    from test_frontend import make_app, make_form, post_form
+
+    original_predict = LGBMClassifier.predict
+
+    def controlled_predict(estimator, features, *args, **kwargs):
+        if not kwargs.get("pred_contrib"):
+            return original_predict(estimator, features, *args, **kwargs)
+        raw = np.zeros((len(features), len(features.columns) + 1))
+        private_feature = next(
+            column
+            for column in features.columns
+            if column.startswith("user_")
+            and column != "user_unknown"
+            and features.iloc[0][column] == 1
+        )
+        raw[:, features.columns.get_loc(private_feature)] = 100
+        raw[:, features.columns.get_loc("n_lines")] = 1
+        return raw
+
+    monkeypatch.setattr(LGBMClassifier, "predict", controlled_predict)
+    body = client.post("/score?explain=true", json=VALID).json()
+    assert body["user_factors_withheld"] is True
+    public_factors = json.dumps(body["contributions"])
+    assert all(name not in public_factors for name in rt_model.reference.users)
+    assert not any(
+        item["feature"].startswith("user_") and item["feature"] != "user_unknown"
+        for item in body["contributions"]
+    )
+
+    def forward(request):
+        response = client.request(request.method, str(request.url), content=request.content)
+        return httpx.Response(response.status_code, json=response.json())
+
+    form = make_form(
+        ("3400", "100.00", "D", "0"),
+        ("1600", "100.00", "C", "0"),
+        posting_id="t-page",
+        posting_date="2024-03-05",
+        document_date="2024-03-05",
+        entered_date="2024-03-05T10:00",
+        user="David",
+    )
+    page = post_form(make_app(forward), form)
+    result = page.text.split('<section class="result"', 1)[1].split("</section>", 1)[0]
+    assert "Factors specific to the entry's user are not shown." in result
+    assert all(name not in result for name in rt_model.reference.users)
 
 
 def test_contributions_are_null_for_an_isolation_forest(registry, make_client, sample_ledger):

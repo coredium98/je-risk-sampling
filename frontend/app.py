@@ -107,10 +107,10 @@ def _is_number(value) -> bool:
         return False
 
 
-def shown_value(feature: str, value: float, indicator: bool = False) -> str:
-    """A feature value in words: yes/no for 0/1 indicators, else a number with up to 2 decimals."""
+def shown_value(feature: str, value: float, indicator: bool = False) -> str | None:
+    """A positive indicator or a number in words; zero indicators already use fact labels."""
     if indicator:
-        return "yes" if value == 1 else "no"
+        return "yes" if value == 1 else None
     if feature == "amount_pct_in_account":
         return f"{value:.1%}"
     if feature == "posting_hour":
@@ -132,6 +132,8 @@ def valid_contributions(raw) -> list[dict] | None:
         feature, label = item.get("feature"), item.get("label")
         value, contribution = item.get("value"), item.get("contribution")
         if not (isinstance(feature, str) and isinstance(label, str) and label.strip()):
+            raise ServiceUnavailable
+        if feature.startswith("user_") and feature != "user_unknown":
             raise ServiceUnavailable
         if not (_is_number(value) and _is_number(contribution) and contribution > 0):
             raise ServiceUnavailable
@@ -222,13 +224,18 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
         posting_id = body["posting_id"]
         if not isinstance(posting_id, str) or not posting_id.strip():
             raise ServiceUnavailable
+        contributions = valid_contributions(body.get("contributions"))
+        user_factors_withheld = body.get("user_factors_withheld", False)
+        if isinstance(body.get("contributions"), list) and type(user_factors_withheld) is not bool:
+            raise ServiceUnavailable
         return {
             "posting_id": posting_id,
             "score": float(value),
             "band": band,
             "model_version": body.get("model_version"),
             "has_explanation_field": "contributions" in body,
-            "contributions": valid_contributions(body.get("contributions")),
+            "contributions": contributions,
+            "user_factors_withheld": user_factors_withheld,
         }
 
     def score(payload: dict) -> tuple[dict | None, list[dict]]:

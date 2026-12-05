@@ -3,6 +3,8 @@
 import mlflow.pyfunc
 import pandas as pd
 
+from jerisk.training.risk_model import EntryExplanation
+
 
 class ConstantModel(mlflow.pyfunc.PythonModel):
     def __init__(self, score: float):
@@ -17,4 +19,4 @@ class ConstantModel(mlflow.pyfunc.PythonModel):
         return out, lines
 
     def explain_features(self, lines):
-        return dict.fromkeys(lines["posting_id"])
+        return {posting_id: EntryExplanation(None, False) for posting_id in lines["posting_id"]}
