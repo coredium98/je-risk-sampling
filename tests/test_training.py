@@ -1,8 +1,10 @@
 import dataclasses
+import json
 
 import mlflow
 import pandas as pd
 import pytest
+from conftest import FIXTURE
 
 from jerisk.data.split import entry_ids_hash, holdout_split, split_by_year
 from jerisk.training import flow
@@ -13,6 +15,7 @@ from jerisk.training.flow import (
     make_folds,
     matrix_table,
     run_experiments,
+    training_flow,
 )
 from jerisk.training.models import (
     IFOREST_GRID,
@@ -397,3 +400,16 @@ def test_run_experiments_rejects_overlapping_entries_before_any_run(tiny_split, 
 def test_random_baseline_pr_auc_is_labelled_as_no_skill_reference(experiments_tiny):
     run = mlflow.MlflowClient().get_run(experiments_tiny["baseline_random"].run_id)
     assert "no-skill" in run.data.tags["pr_auc_definition"]
+
+
+def test_training_flow_logs_the_training_ids_artifact(tmp_path, monkeypatch, prefect_harness):
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", f"sqlite:///{tmp_path}/mlflow.db")
+    monkeypatch.setenv("JERISK_LOCK_DIR", str(tmp_path / "locks"))
+    monkeypatch.chdir(tmp_path)
+    outcome = training_flow(FIXTURE, n_trials=N_TRIALS)
+    path = mlflow.MlflowClient().download_artifacts(outcome.run_id, "training_ids.json")
+    with open(path, encoding="utf-8") as handle:
+        artifact = json.load(handle)
+    assert artifact["training_ids"] == sorted(outcome.training_ids)
+    assert artifact["training_ids"]
+    assert artifact["extra_audited_ids"] == []

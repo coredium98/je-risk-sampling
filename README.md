@@ -351,6 +351,9 @@ Claim: in one transaction under a Postgres advisory lock, the monitoring run rea
 clock (`clock_timestamp()`, after the lock wait), decides, and writes a `claimed` row in
 `retraining_events` (one per window, `UNIQUE(window_end)`).
 
+The training flow records the posting ids that entered training, and those of the extra
+audited lines, in `training_ids.json` on the MLflow run of the registered model.
+
 States: `claimed` → `submitted` → `training` → `trained` | `failed`.
 
 - `claimed`: decided, not yet accepted by Prefect.
