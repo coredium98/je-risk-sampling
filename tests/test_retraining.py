@@ -1057,35 +1057,55 @@ def test_resubmitted_attempt_expires_from_its_resubmission(engine):
     assert event(engine, event_id)["state"] == "training"
 
 
-def test_resubmitted_and_submitted_attempt_expires_from_its_submission(engine):
+def test_submission_does_not_restart_the_attempt_clock(engine):
+    """Owner decision 2026-12-05 (wave 5): each attempt has 60 minutes in total from its
+    creation (``attempt_started_at``); submitting it one minute later does not reset that."""
     event_id = claim(engine, W, NOW)
     with engine.begin() as conn:
         assert mark_submitted(conn, event_id, 1, "run-1", clock=lambda: NOW)
     resubmit_at(engine, event_id, NOW + timedelta(minutes=55))
     with engine.begin() as conn:
         assert mark_submitted(conn, event_id, 2, "run-2", clock=lambda: NOW + timedelta(minutes=56))
-    assert start(engine, event_id, NOW + timedelta(minutes=115), flow_run_id="run-2")
+    assert start(engine, event_id, NOW + timedelta(minutes=114), flow_run_id="run-2")
     with engine.begin() as conn:
         assert rules.confirm_ownership(
-            conn, event_id, "run-2", "r", clock=lambda: NOW + timedelta(minutes=115)
+            conn, event_id, "run-2", "r", clock=lambda: NOW + timedelta(minutes=114)
         )
         assert not rules.confirm_ownership(
-            conn, event_id, "run-2", "r", clock=lambda: NOW + timedelta(minutes=116)
+            conn, event_id, "run-2", "r", final=True, clock=lambda: NOW + timedelta(minutes=115)
         )
 
 
-def test_attempt_submitted_over_an_hour_ago_is_refused_claim_expired(engine):
-    event_id = claim(engine, W, NOW)
-    submitted = NOW + timedelta(minutes=5)
+def test_attempt_created_50_minutes_ago_and_just_submitted_expires_in_10_minutes(engine):
+    """An attempt created 50 minutes ago and submitted 5 minutes ago is refused with
+    ``claim_expired`` 11 minutes later: the submission does not extend the attempt."""
+    created = NOW
+    event_id = claim(engine, W, created)
+    submitted = created + timedelta(minutes=45)
     with engine.begin() as conn:
         assert mark_submitted(conn, event_id, 1, "run-1", clock=lambda: submitted)
-    late = submitted + CLAIM_EXPIRY + timedelta(seconds=1)
+    late = created + timedelta(minutes=50 + 11)
     assert not start(engine, event_id, late)
     with engine.begin() as conn:
-        code = rules.refusal_code(conn, event_id, NOW, 1, clock=lambda: late)
+        code = rules.refusal_code(conn, event_id, created, 1, clock=lambda: late)
     assert code == "claim_expired"
     row = event(engine, event_id)
     assert row["reasons"] == ["drift_above_threshold", "claim_expired"]
+
+
+def test_submitted_attempt_is_marked_claim_expired_from_its_creation(engine):
+    """Reconciliation's expiry mark and the cooldown's blocking rule use the same anchor."""
+    prefect = FakePrefect()
+    event_id = claim(engine, W, NOW)
+    with engine.begin() as conn:
+        assert mark_submitted(conn, event_id, 1, "run-1", clock=lambda: NOW + timedelta(minutes=50))
+    prefect.states["run-1"] = "SCHEDULED"
+    at = NOW + CLAIM_EXPIRY
+    with engine.connect() as conn:
+        assert event_id not in [b.id for b in rules.blocking_events(conn, at)]
+    step(engine, prefect, at)
+    row = event(engine, event_id)
+    assert (row["state"], row["reasons"]) == ("failed", ["drift_above_threshold", "claim_expired"])
 
 
 def test_cooldown_and_reconciliation_count_expiry_per_attempt(engine):
@@ -2045,6 +2065,51 @@ def test_transient_error_in_the_final_fit_with_its_release_lost_resubmits(
     assert (row["state"], row["attempt"], row["run_id"]) == ("submitted", 2, None)
     assert row["reasons"] == ["drift_above_threshold"]
     assert to_utc(row["claimed_at"]) == NOW
+
+
+def test_final_check_committed_with_a_lost_reply_then_released_resubmits(training_env, monkeypatch):
+    """Finding N1 (wave 4 review): the final check commits (``registering_at`` stamped) but
+    both tries report a transient error, so the worker never registers and releases the
+    event. The release clears ``registering_at``: the next run resubmits, no ``training_lost``.
+    """
+    from jerisk.monitoring import flow as monitoring_module
+    from jerisk.training import flow as training_module
+
+    engine = training_env
+    event_id = claim(engine, W, NOW)
+    real = monitoring_module.write_retrying_once
+    armed = {"on": False}
+
+    def reply_lost(eng, write):
+        if armed["on"]:
+            armed["on"] = False
+            real(eng, write)  # commits
+            raise TRANSIENT_DB  # the reply is lost, and so is the retry's
+        return real(eng, write)
+
+    def final_check_reply_lost(data_path, extra, n_trials, *, guard=None, version_tags=None):
+        guard("run-x")
+        armed["on"] = True
+        guard("run-x", final=True)
+        raise AssertionError("not reached")
+
+    monkeypatch.setattr(training_module, "_train", final_check_reply_lost)
+    monkeypatch.setattr(training_module, "released_training_lines", fake_lines)
+    monkeypatch.setattr(monitoring_module, "write_retrying_once", reply_lost)
+    with pytest.raises(sa.exc.OperationalError):
+        retrain(engine, event_id)
+    monkeypatch.setattr(monitoring_module, "write_retrying_once", real)
+    row = event(engine, event_id)
+    assert (row["state"], row["run_id"], row["registering_at"]) == ("submitted", None, None)
+    prefect = FakePrefect()
+    prefect.states[row["flow_run_id"]] = "FAILED"
+    step(engine, prefect, NOW + timedelta(minutes=5))
+    row = event(engine, event_id)
+    assert (row["state"], row["attempt"], row["reasons"]) == (
+        "submitted",
+        2,
+        ["drift_above_threshold"],
+    )
 
 
 def test_final_check_records_registering_at(training_env, monkeypatch):

@@ -412,11 +412,11 @@ Attempts: one event is submitted at most 3 times (`MAX_ATTEMPTS`), always with t
 `claimed_at`, which is the training cutoff. After the third, it is `failed` with
 `retries_exhausted`.
 
-Expiry: each attempt has 60 minutes (`CLAIM_EXPIRY`), counted from its own `submitted_at`.
-Before an attempt is submitted, they are counted from `attempt_started_at`: the claim for
-attempt 1, the resubmission for attempts 2 and 3. Ownership, the checks before registration,
-reconciliation and the cooldown all use this per-attempt expiry. The training cutoff stays
-`claimed_at`.
+Expiry: each attempt has 60 minutes in total (`CLAIM_EXPIRY`), counted from when the attempt
+was created (`attempt_started_at`): the claim for attempt 1, the resubmission for attempts 2
+and 3. Submitting the attempt does not restart the clock: `submitted_at` is recorded but is not
+used for expiry. Ownership, the checks before registration, reconciliation and the cooldown all
+use this per-attempt expiry. The training cutoff stays `claimed_at`.
 
 Ownership: before reading any data, the worker takes the event in one conditional update. The
 event must be `claimed` or `submitted`, with the worker's `claimed_at` and `attempt`, and its
@@ -445,10 +445,12 @@ that would repeat is not retried on every window. Failures include `submit_faile
 `retries_exhausted`, `reconciliation_failed` and `registry_lookup_failed`. An expired event
 never blocks, so a training run that died without reporting does not stop retraining for good.
 A claimed window keeps its event and is never claimed again. One event can block claims for at
-most about 3 hours 15 minutes: 3 attempts of up to 60 minutes each, then the 15-minute cooldown
-after its failure.
+most about 3 hours 15 minutes: 3 attempts of at most 60 minutes each from their creation, then
+the 15-minute cooldown after the event ends. The end of the last attempt is recorded by the next
+monitoring run (every 2 minutes), so the figure can grow by up to one such interval.
 
-Training should finish within 60 minutes of its attempt's submission. A run whose attempt
+Training should finish within 60 minutes of its attempt's creation, waiting for submission
+included. A run whose attempt
 expires before its last ownership check registers nothing. A run that passed that check
 registers its version even if the expiry is recorded meanwhile: the event is first `failed`
 with `claim_expired`, then becomes `trained` when the next monitoring run finds the tagged

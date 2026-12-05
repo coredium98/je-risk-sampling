@@ -23,11 +23,12 @@ same 15 minutes as a success, so a deterministic failure is not retried every wi
 ``claimed``, ``submitted`` or ``training`` event whose current attempt is younger than
 ``CLAIM_EXPIRY``. Expired events never block.
 
-Expiry (owner decision 2026-12-05): ``CLAIM_EXPIRY`` counts per attempt, from the attempt's
-``submitted_at``; before the attempt is submitted, from its ``attempt_started_at`` (the claim
-for attempt 1, the resubmission for later attempts; ``claimed_at`` when a migrated row has
-neither). ``expiry_anchor`` and ``_anchor`` compute it; every expiry check uses them. The
-training cutoff stays ``claimed_at``.
+Expiry (owner decisions 2026-12-05): each attempt has ``CLAIM_EXPIRY`` in total, counted from
+its creation, ``attempt_started_at``: the claim for attempt 1, the resubmission for attempts 2
+and 3 (``claimed_at`` when a migrated row has none). Submission does not restart the clock:
+``submitted_at`` is recorded but is not the anchor. ``expiry_anchor`` and ``_anchor`` compute
+it; every expiry check uses them (ownership, the checks before registration, reconciliation
+and the cooldown). The training cutoff stays ``claimed_at``.
 
 States: ``claimed`` (decided, not yet accepted by Prefect) -> ``submitted`` (Prefect returned
 the flow run of this ``attempt``) -> ``training`` (a worker owns the event) -> ``trained`` |
@@ -184,14 +185,12 @@ def _clock_value(conn: Connection, clock: Clock):
 def _anchor():
     """The current attempt's expiry anchor, as a column expression (module docstring)."""
     e = t.retraining_events
-    return sa.func.coalesce(
-        e.c.submitted_at, e.c.attempt_started_at, e.c.claimed_at, type_=e.c.claimed_at.type
-    )
+    return sa.func.coalesce(e.c.attempt_started_at, e.c.claimed_at, type_=e.c.claimed_at.type)
 
 
 def expiry_anchor(row) -> datetime:
     """The current attempt's expiry anchor of an event row (module docstring)."""
-    for value in (row.submitted_at, row.attempt_started_at, row.claimed_at):
+    for value in (row.attempt_started_at, row.claimed_at):
         if value is not None:
             return to_utc(value)
     raise ValueError(f"retraining event {row.id} has no claimed_at")
@@ -610,8 +609,9 @@ def confirm_ownership(
 
 def release_ownership(conn: Connection, event_id: int, flow_run_id: str) -> bool:
     """``training`` -> ``submitted`` after a transient failure before registration:
-    ``started_at`` and ``run_id`` (no version was registered from it) cleared, ``claimed_at``
-    (the cutoff) and ``attempt`` kept, so reconciliation resubmits it."""
+    ``started_at``, ``run_id`` and ``registering_at`` cleared (no version was registered: a
+    final check may have committed with its reply lost, but the worker never registered),
+    ``claimed_at`` (the cutoff) and ``attempt`` kept, so reconciliation resubmits it."""
     e = t.retraining_events
     return _update(
         conn,
@@ -620,6 +620,7 @@ def release_ownership(conn: Connection, event_id: int, flow_run_id: str) -> bool
         state=SUBMITTED,
         started_at=None,
         run_id=None,
+        registering_at=None,
     )
 
 
