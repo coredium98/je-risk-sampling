@@ -402,6 +402,11 @@ def _rows(engine, table, **where):
         return conn.execute(query).mappings().all()
 
 
+def no_submission(event_id: int) -> None:
+    """``submit_training`` for tests that must never start a training deployment."""
+    pytest.fail(f"unexpected training submission for retraining event {event_id}")
+
+
 @pytest.fixture
 def run_once(model, bundle, parts):
     """``run_monitoring_once`` with the fixture model, bundle and holdout for every version."""
@@ -411,6 +416,7 @@ def run_once(model, bundle, parts):
             "load_model": lambda version: model,
             "load_bundle": lambda version: bundle,
             "load_holdout": lambda version: parts[1],
+            "submit_training": no_submission,
         }
         return run_monitoring_once(
             engine, now=now, label_delay_sec=LABEL_DELAY, **{**defaults, **loaders}
@@ -809,6 +815,7 @@ def test_error_before_the_scoring_version_is_known_is_unavailable_once(
             load_bundle=lambda version: bundle,
             load_holdout=lambda version: parts[1],
             label_delay_sec=LABEL_DELAY,
+            submit_training=no_submission,
         )
     data = _passes(engine)
     assert set(data) == {first, second}
@@ -827,7 +834,11 @@ def test_error_before_the_scoring_version_is_known_is_unavailable_once(
     assert unknown == []
     loaders = dict.fromkeys(("load_model", "load_bundle", "load_holdout"), never_called)
     retry = run_monitoring_once(
-        engine, now=mature + timedelta(minutes=1), label_delay_sec=LABEL_DELAY, **loaders
+        engine,
+        now=mature + timedelta(minutes=1),
+        label_delay_sec=LABEL_DELAY,
+        submit_training=no_submission,
+        **loaders,
     )
     assert retry.data_passes == [] and retry.performance_passes == []
 
@@ -1028,7 +1039,11 @@ def test_window_below_300_is_insufficient_without_loading_any_model(engine, stre
     loaders = {"load_model": never_called, "load_bundle": never_called}
     loaders["load_holdout"] = never_called
     run_monitoring_once(
-        engine, now=T0 + timedelta(minutes=6), label_delay_sec=LABEL_DELAY, **loaders
+        engine,
+        now=T0 + timedelta(minutes=6),
+        label_delay_sec=LABEL_DELAY,
+        submit_training=no_submission,
+        **loaders,
     )
     (data,) = _passes(engine).values()
     assert (data["status"], data["n_entries"], data["model_version"]) == (
@@ -1046,7 +1061,13 @@ def test_window_below_300_is_insufficient_without_loading_any_model(engine, stre
     )
     assert metrics["n_entries"]["status"] == "insufficient_data"
     mature = T0 + timedelta(minutes=5, seconds=LABEL_DELAY + 60)
-    run_monitoring_once(engine, now=mature, label_delay_sec=LABEL_DELAY, **loaders)
+    run_monitoring_once(
+        engine,
+        now=mature,
+        label_delay_sec=LABEL_DELAY,
+        submit_training=no_submission,
+        **loaders,
+    )
     performance = {
         r["metric"]: r for r in _rows(engine, tables.monitoring_metrics, kind="performance")
     }
@@ -1151,6 +1172,7 @@ def test_malformed_bundle_is_unavailable_and_later_versions_continue(
         now=T0 + timedelta(minutes=10, seconds=30),
         load_holdout=lambda version: parts[1],
         label_delay_sec=LABEL_DELAY,
+        submit_training=no_submission,
     )
     assert result.data_passes == [T0 + timedelta(minutes=5), T0 + timedelta(minutes=10)]
     data = _passes(engine)
@@ -1187,6 +1209,7 @@ def test_corrupted_model_artifact_is_unavailable_and_later_versions_continue(
         load_bundle=lambda version: bundle,
         load_holdout=lambda version: parts[1],
         label_delay_sec=LABEL_DELAY,
+        submit_training=no_submission,
     )
     assert result.data_passes == [T0 + timedelta(minutes=5), T0 + timedelta(minutes=10)]
     data = _passes(engine)

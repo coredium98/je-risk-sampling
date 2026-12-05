@@ -20,6 +20,7 @@ from test_monitoring_metrics import (
     T0,
     bundle,
     engine,
+    fill_window,
     model,
     parts,
     run_once,
@@ -34,6 +35,9 @@ from jerisk.monitoring.rules import (
     ALERT_MIN_ENTRIES,
     ALERT_PREVIOUS_WINDOW,
     CLAIM_EXPIRY,
+    CLAIM_LOCK_KEY,
+    COOLDOWN,
+    NoReleasedLabels,
     RetrainingEventInvalid,
     claim_window,
     mark_failed,
@@ -146,9 +150,15 @@ def decide(engine, now=NOW):
         return should_retrain(conn, now)
 
 
-def claim(engine, window_end, now, reasons=("drift_above_threshold",)):
+def claim(engine, window_end, at, reasons=("drift_above_threshold",)):
+    """Claim ``window_end`` with the claim's clock reading ``at``."""
     with engine.connect() as conn:
-        return claim_window(conn, window_end, now, list(reasons))
+        return claim_window(conn, window_end, list(reasons), clock=lambda: at)
+
+
+def rows(engine, table):
+    with engine.connect() as conn:
+        return conn.execute(sa.select(table)).mappings().all()
 
 
 def events(engine):
@@ -339,6 +349,41 @@ def test_mark_only_moves_a_claimed_event(engine):
     assert event(engine, first)["reasons"] == ["drift_above_threshold", "submit_failed"]
 
 
+def test_claim_at_exact_cooldown_and_expiry_boundaries(engine):
+    """Strict ``>``: an event exactly ``COOLDOWN`` / ``CLAIM_EXPIRY`` old no longer blocks."""
+    first = claim(engine, W, NOW)
+    assert claim(engine, W + timedelta(minutes=5), NOW + CLAIM_EXPIRY) is not None
+    with engine.begin() as conn:
+        conn.execute(tables.retraining_events.delete())
+    first = claim(engine, W, NOW)
+    with engine.begin() as conn:
+        mark_trained(conn, first, NOW, run_id="r", new_version="2", promoted=False)
+    assert claim(engine, W + timedelta(minutes=5), NOW + COOLDOWN - timedelta(seconds=1)) is None
+    assert claim(engine, W + timedelta(minutes=10), NOW + COOLDOWN) is not None
+
+
+def test_event_finished_after_the_runs_now_blocks(engine):
+    """Training that finished while a monitoring run was busy still starts the cooldown."""
+    first = claim(engine, W, NOW - timedelta(minutes=30))
+    with engine.begin() as conn:
+        mark_trained(
+            conn, first, NOW + timedelta(seconds=30), run_id="r", new_version="2", promoted=False
+        )
+    assert claim(engine, W + timedelta(minutes=5), NOW) is None
+
+
+def test_event_claimed_after_the_runs_now_blocks(engine):
+    """A concurrent run that claimed with a later clock still blocks this claim."""
+    assert claim(engine, W, NOW + timedelta(seconds=10)) is not None
+    assert claim(engine, W + timedelta(minutes=5), NOW) is None
+
+
+def test_claim_records_the_claim_clock(engine):
+    event_id = claim(engine, W, NOW + timedelta(minutes=3))
+    claimed_at = pd.Timestamp(event(engine, event_id)["claimed_at"]).tz_localize(None)
+    assert claimed_at == pd.Timestamp(NOW + timedelta(minutes=3)).tz_localize(None)
+
+
 # --- released labels only -----------------------------------------------------------------
 
 
@@ -440,6 +485,57 @@ def test_submit_failure_marks_event_failed(engine, run_once):
     assert row["reasons"] == ["drift_above_threshold", "submit_failed"]
 
 
+def test_failed_mark_after_failed_submission_does_not_fail_the_run(
+    engine, run_once, monkeypatch, caplog
+):
+    from jerisk.monitoring import flow as flow_module
+
+    drifted(engine)
+
+    def refuse(event_id):
+        raise RuntimeError("Prefect API unreachable")
+
+    def broken_mark(*args, **kwargs):
+        raise RuntimeError("database refused the update")
+
+    monkeypatch.setattr(flow_module, "mark_failed", broken_mark)
+    result = run_once(engine, NOW, submit_training=refuse)
+    (row,) = events(engine)
+    assert result.retraining_event == row["id"] and row["state"] == "claimed"
+    assert "stays claimed" in caplog.text
+
+
+def test_transient_rule_error_is_left_for_the_next_run(engine, stream, run_once, monkeypatch):
+    from jerisk.monitoring import flow as flow_module
+
+    fill_window(engine, stream[:40], W)
+
+    def unreachable(conn, now):
+        raise sa.exc.OperationalError("SELECT 1", {}, Exception("connection refused"))
+
+    monkeypatch.setattr(flow_module, "should_retrain", unreachable)
+    result = run_once(engine, W + timedelta(minutes=6))
+    assert result.data_passes == [W + timedelta(minutes=5)]
+    assert result.retraining_event is None
+
+
+def test_unexpected_rule_error_fails_the_run_after_the_passes(
+    engine, stream, run_once, monkeypatch
+):
+    from jerisk.monitoring import flow as flow_module
+
+    fill_window(engine, stream[:40], W)
+
+    def broken(conn, now):
+        raise RuntimeError("rule bug")
+
+    monkeypatch.setattr(flow_module, "should_retrain", broken)
+    with pytest.raises(RuntimeError, match="rule bug"):
+        run_once(engine, W + timedelta(minutes=6))
+    passes = [p for p in rows(engine, tables.monitoring_passes) if p["kind"] == "data"]
+    assert len(passes) == 1
+
+
 def test_default_submission_starts_the_training_deployment(monkeypatch):
     from jerisk import flows_runner
     from jerisk.monitoring import flow as flow_module
@@ -454,6 +550,7 @@ def test_default_submission_starts_the_training_deployment(monkeypatch):
     assert kwargs["parameters"] == {"retraining_event_id": 7}
     assert kwargs["timeout"] == 0  # never wait for training in the monitoring slot
     assert kwargs["as_subflow"] is False
+    assert kwargs["idempotency_key"] == "retraining-event-7"
 
 
 # --- the training run records its outcome on the event ----------------------------------
@@ -501,6 +598,50 @@ def test_training_failure_marks_event_failed(training_env, stream):
     assert mlflow.get_experiment_by_name("je-risk-sampling") is None  # nothing was trained
 
 
+def test_no_released_labels_fails_with_its_own_code(training_env, stream):
+    engine = training_env
+    posting_id = score(engine, stream[0], NOW - timedelta(minutes=10))
+    release(engine, posting_id, released_at=NOW + timedelta(minutes=1))  # after the claim
+    event_id = claim(engine, W, NOW)
+    with pytest.raises(NoReleasedLabels) as raised:
+        training_flow(FIXTURE, n_trials=N_TRIALS, retraining_event_id=event_id)
+    assert raised.value.code == "no_released_labels"
+    row = event(engine, event_id)
+    assert row["state"] == "failed"
+    assert row["reasons"] == ["drift_above_threshold", "no_released_labels"]
+    assert mlflow.get_experiment_by_name("je-risk-sampling") is None
+
+
+def test_failed_mark_keeps_the_training_error(training_env, stream, monkeypatch):
+    from jerisk.training import flow as training_module
+
+    engine = training_env
+    posting_id = score(engine, stream[0], NOW - timedelta(minutes=10))
+    release(engine, posting_id, released_at=NOW - timedelta(minutes=1), label=1, marking=0)
+    event_id = claim(engine, W, NOW)
+
+    def broken_mark(*args, **kwargs):
+        raise RuntimeError("database refused the update")
+
+    monkeypatch.setattr(training_module, "mark_failed", broken_mark)
+    with pytest.raises(DataValidationError):
+        training_flow(FIXTURE, n_trials=N_TRIALS, retraining_event_id=event_id)
+    assert event(engine, event_id)["state"] == "claimed"
+
+
+def test_outcome_on_an_event_no_longer_claimed_raises(training_env, stream, monkeypatch):
+    from jerisk.monitoring.rules import RetrainingEventNotClaimed
+    from jerisk.training import flow as training_module
+
+    engine = training_env
+    audited_population(engine, stream, NOW)
+    event_id = claim(engine, W, NOW)
+    monkeypatch.setattr(training_module, "mark_trained", lambda *args, **kwargs: False)
+    with pytest.raises(RetrainingEventNotClaimed) as raised:
+        training_flow(FIXTURE, n_trials=N_TRIALS, retraining_event_id=event_id)
+    assert raised.value.code == "retraining_event_not_claimed"
+
+
 def test_invalid_event_does_not_train(training_env):
     engine = training_env
     with pytest.raises(RetrainingEventInvalid) as unknown:
@@ -519,32 +660,84 @@ def test_invalid_event_does_not_train(training_env):
 # --- Postgres: concurrent claims ----------------------------------------------------------
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("same_window", [True, False], ids=["same_window", "two_windows"])
-def test_concurrent_claims_one_winner(same_window):
-    """Two monitoring runs claiming at once: the advisory lock lets exactly one win."""
+@pytest.fixture
+def pg():
+    """The stack's Postgres, and a far-future base time unique to this test; every event this
+    test claims is deleted afterwards (a claim's cooldown is not bounded above)."""
     from test_api_integration import DATABASE_URL
 
     engine = sa.create_engine(DATABASE_URL)
-    # A unique instant in 1990, far from real events and from other runs of this test.
-    base = datetime(1990, 1, 1, tzinfo=UTC) + timedelta(minutes=(time.time_ns() // 1000) % 10**7)
-    ends = [base, base if same_window else base - timedelta(minutes=5)]
-    barrier = threading.Barrier(2)
-
-    def run(window_end):
-        with engine.connect() as conn:
-            barrier.wait(timeout=30)
-            return claim_window(conn, window_end, base, ["drift_above_threshold"])
-
+    base = datetime(2190, 1, 1, tzinfo=UTC) + timedelta(minutes=(time.time_ns() // 1000) % 10**7)
     try:
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(run, ends, timeout=60))
-        assert len([r for r in results if r is not None]) == 1
+        yield engine, base
     finally:
         with engine.begin() as conn:
             conn.execute(
                 tables.retraining_events.delete().where(
-                    tables.retraining_events.c.window_end.in_(set(ends))
+                    tables.retraining_events.c.window_end.between(
+                        base - timedelta(days=1), base + timedelta(days=1)
+                    )
                 )
             )
         engine.dispose()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("same_window", [True, False], ids=["same_window", "two_windows"])
+def test_concurrent_claims_one_winner(pg, same_window):
+    """Two monitoring runs claiming at once, with different clocks: exactly one wins."""
+    engine, base = pg
+    ends = [base, base if same_window else base - timedelta(minutes=5)]
+    clocks = [base + timedelta(seconds=10), base]
+    barrier = threading.Barrier(2)
+
+    def run(i):
+        with engine.connect() as conn:
+            barrier.wait(timeout=30)
+            return claim_window(conn, ends[i], ["drift_above_threshold"], clock=lambda: clocks[i])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(run, [0, 1], timeout=60))
+    assert len([r for r in results if r is not None]) == 1
+
+
+@pytest.mark.integration
+def test_claim_waits_for_the_lock_and_sees_the_committed_claim(pg):
+    """Deterministic: while another transaction holds the advisory lock the claim waits; once
+    that transaction commits a newer claimed event, the claim returns None."""
+    engine, base = pg
+    with engine.connect() as holder:
+        holder.begin()
+        holder.execute(sa.text("SELECT pg_advisory_xact_lock(:key)"), {"key": CLAIM_LOCK_KEY})
+        with ThreadPoolExecutor(max_workers=1) as pool:
+
+            def run():
+                with engine.connect() as conn:
+                    return claim_window(conn, base, ["drift_above_threshold"], clock=lambda: base)
+
+            pending = pool.submit(run)
+            time.sleep(0.5)
+            assert not pending.done()  # blocked on the lock
+            holder.execute(
+                tables.retraining_events.insert().values(
+                    window_end=base - timedelta(minutes=5),
+                    state="claimed",
+                    claimed_at=base + timedelta(seconds=10),
+                    reasons=["drift_above_threshold"],
+                )
+            )
+            holder.commit()
+            assert pending.result(timeout=30) is None
+
+
+@pytest.mark.integration
+def test_default_claim_clock_is_the_database_clock(pg):
+    engine, base = pg
+    with engine.connect() as conn:
+        event_id = claim_window(conn, base, ["drift_above_threshold"])
+        claimed_at, db_now = conn.execute(
+            sa.select(tables.retraining_events.c.claimed_at, sa.func.now()).where(
+                tables.retraining_events.c.id == event_id
+            )
+        ).one()
+    assert abs(db_now - claimed_at) < timedelta(minutes=1)
