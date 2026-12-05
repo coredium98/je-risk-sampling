@@ -2,7 +2,8 @@
 
 ``RiskModel`` is an MLflow pyfunc model. It bundles the reference statistics, the feature tiers,
 the fitted estimator and, for the isolation forest, the min-max bounds used to map raw anomaly
-scores to [0, 1]. Consumers only call ``predict``.
+scores to [0, 1]. Consumers call ``predict`` for scores and, for one entry at a time,
+``explain`` for the features that raised the score.
 """
 
 import re
@@ -17,7 +18,9 @@ from jerisk.features.build import (
     build_entry_features,
     entry_labels,
     fit_reference,
+    indicator_columns,
 )
+from jerisk.features.labels import feature_label
 from jerisk.training.models import make_iforest, make_lgbm
 
 SERVABLE_TIERS = frozenset({"R", "T"})
@@ -193,6 +196,53 @@ class RiskModel(mlflow.pyfunc.PythonModel):
             low, high = self.bounds
             raw = np.clip((raw - low) / (high - low), 0.0, 1.0)
         return pd.DataFrame({"posting_id": x.index.to_numpy(), "score": raw.astype(float)})
+
+
+    def explain(self, lines: pd.DataFrame, top: int = 3) -> dict[str, list[dict] | None]:
+        """For each entry, the ``top`` features that raised its score, by posting ID.
+
+        LightGBM: native TreeSHAP (``pred_contrib``, the algorithm of shap's TreeExplainer), in
+        the model's log-odds space; the bias column is dropped. Only strictly positive
+        contributions are kept, largest first (ties by feature name). Each item is
+        ``{"feature", "label", "value", "contribution"}``; ``value`` is an int for the 0/1
+        indicator columns and a float otherwise. An entry nothing raised maps to ``[]``.
+
+        Isolation forest: every entry maps to ``None`` (no explanation for this model), which is
+        not the same as ``[]``. ``predict`` is unchanged and pays no SHAP cost.
+        """
+        if isinstance(top, bool) or not isinstance(top, int) or top < 1:
+            raise ValueError(f"top must be a positive integer, got {top!r}")
+        if lines.empty:
+            coerce_lines(lines)  # still reject missing columns
+            return {}
+        x = self.features(lines)
+        if self.family != "lgbm":
+            return {posting_id: None for posting_id in x.index}
+        contributions = np.asarray(self.estimator.predict(x, pred_contrib=True))[:, :-1]
+        indicators = set(indicator_columns(self.reference, set(self.tiers)))
+        columns = list(x.columns)
+        out: dict[str, list[dict] | None] = {}
+        for row, posting_id in enumerate(x.index):
+            raised = sorted(
+                (
+                    (column, float(contributions[row, i]))
+                    for i, column in enumerate(columns)
+                    if contributions[row, i] > 0
+                ),
+                key=lambda pair: (-pair[1], pair[0]),
+            )[:top]
+            out[posting_id] = [
+                {
+                    "feature": column,
+                    "label": feature_label(column),
+                    "value": int(x.iloc[row][column])
+                    if column in indicators
+                    else float(x.iloc[row][column]),
+                    "contribution": contribution,
+                }
+                for column, contribution in raised
+            ]
+        return out
 
 
 def fit_risk_model(
