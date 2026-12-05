@@ -52,7 +52,7 @@
     .result p:not(.small) { font-size: .9rem; }
     .result p.small { margin-top: .5rem; }
 
-    #lines-table, #lines-table tbody { display: block; }
+    .lines-table, .lines-table tbody { display: block; }
     #lines tr { display: grid; grid-template-columns: 1.1fr 1.2fr 1fr .8fr; gap: .5rem .75rem; margin-bottom: .5rem; }
     #lines td { display: block; padding: 0; border: 0; min-width: 0; }
     #lines tr + tr label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
@@ -117,7 +117,7 @@
     </div>
     <h2>Lines</h2>
     {{ field_errors("lines") }}
-    <table id="lines-table">
+    <table class="lines-table">
       <tbody id="lines">
         {% for line in lines %}{{ line_row(loop.index0, line) }}{% endfor %}
       </tbody>
