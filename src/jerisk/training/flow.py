@@ -16,12 +16,14 @@ import argparse
 import os
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 import mlflow
 import numpy as np
 import optuna
 import pandas as pd
+import sqlalchemy as sa
 from prefect import flow
 from sklearn.metrics import average_precision_score
 from sklearn.model_selection import StratifiedKFold
@@ -37,6 +39,14 @@ from jerisk.evaluation.topk import (
     topk_recall,
 )
 from jerisk.features.build import ReferenceStats, build_entry_features, entry_labels, fit_reference
+from jerisk.monitoring.rules import (
+    CLAIMED,
+    RetrainingEventInvalid,
+    mark_failed,
+    mark_trained,
+    read_event,
+    released_training_lines,
+)
 from jerisk.registry import build_reference_bundle, register_and_promote
 from jerisk.training.models import (
     IFOREST_GRID,
@@ -459,6 +469,7 @@ def training_flow(
     data_path: Path | None = None,
     extra_audited_lines: pd.DataFrame | None = None,
     n_trials: int = 20,
+    retraining_event_id: int | None = None,
 ) -> TrainingOutcome:
     """Matrix, selection, packaging, registration and promotion, in one Prefect flow.
 
@@ -470,9 +481,60 @@ def training_flow(
     ``training_lines`` and ``extra_audited_entries`` (0 where extras are not used), and runs
     that used them also ``extra_audited_data_sha``. The tracking location comes from ``MLFLOW_TRACKING_URI``.
 
+    ``retraining_event_id`` (Task 9b, set by the monitoring flow through the ``training``
+    deployment; deployment parameters are JSON) names a ``claimed`` row of
+    ``retraining_events`` in ``JERISK_DATABASE_URL``. The extra audited lines are then the
+    stored entries whose labels were released by the event's ``claimed_at``
+    (``released_training_lines``), and the outcome is recorded on the event: ``trained`` with
+    the run, the new version and whether it was promoted, or ``failed`` with the literal code
+    ``training_failed`` (the error is re-raised). An unknown or not ``claimed`` event trains
+    nothing and raises ``RetrainingEventInvalid`` (code ``retraining_event_invalid``).
+
     Single writer: run one ``training_flow`` per registered model at a time (see
     ``register_and_promote``).
     """
+    if retraining_event_id is None:
+        return _train(data_path, extra_audited_lines, n_trials)
+    if extra_audited_lines is not None:
+        raise ValueError("pass extra_audited_lines or retraining_event_id, not both")
+    engine = sa.create_engine(os.environ["JERISK_DATABASE_URL"], pool_pre_ping=True)
+    try:
+        return _retrain(engine, retraining_event_id, data_path, n_trials)
+    finally:
+        engine.dispose()
+
+
+def _retrain(
+    engine: sa.Engine, event_id: int, data_path: Path | None, n_trials: int
+) -> TrainingOutcome:
+    """Train on the lines released by the event's claim, and record the outcome on it."""
+    with engine.connect() as conn:
+        event = read_event(conn, event_id)
+    if event is None or event.state != CLAIMED:
+        raise RetrainingEventInvalid(event_id)
+    try:
+        with engine.connect() as conn:
+            extra = released_training_lines(conn, event.claimed_at)
+        outcome = _train(data_path, extra, n_trials)
+    except Exception:
+        with engine.begin() as conn:
+            mark_failed(conn, event_id, datetime.now(UTC), "training_failed")
+        raise
+    with engine.begin() as conn:
+        mark_trained(
+            conn,
+            event_id,
+            datetime.now(UTC),
+            run_id=outcome.run_id,
+            new_version=outcome.version,
+            promoted=outcome.promoted,
+        )
+    return outcome
+
+
+def _train(
+    data_path: Path | None, extra_audited_lines: pd.DataFrame | None, n_trials: int
+) -> TrainingOutcome:
     lines = load_ledger(data_path if data_path is not None else fetch_dib(DEFAULT_CACHE_DIR))
     train, holdout, _ = holdout_split(split_by_year(lines)[0])  # frozen holdout, fixed seed
     base_tags = {"training_lines": "2023 training part", "extra_audited_entries": "0"}

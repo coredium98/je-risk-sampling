@@ -56,11 +56,13 @@ from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST, ErrorCode
 from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
 from mlflow.utils import rest_utils
 from prefect import flow
+from prefect.deployments import run_deployment
 from sqlalchemy.engine import Engine
 
 from jerisk.data.download import DownloadHTTPError, fetch_dib, load_ledger
 from jerisk.data.schema import TRAINING_COLUMNS
 from jerisk.data.split import entry_ids_hash, holdout_split, split_by_year
+from jerisk.deployment_names import TRAINING_DEPLOYMENT
 from jerisk.features.build import indicator_columns
 from jerisk.features.digits import (
     CALIBRATION_N_WINDOWS,
@@ -89,6 +91,7 @@ from jerisk.monitoring.metrics import (
     tumbling_windows,
     window_features,
 )
+from jerisk.monitoring.rules import claim_window, mark_failed, should_retrain
 from jerisk.registry import (
     PACKAGE_DIR,
     REGISTERED_MODEL,
@@ -99,7 +102,7 @@ from jerisk.registry import (
     download_keeping_transfer_errors,
     load_reference_bundle_at,
 )
-from jerisk.training.flow import DEFAULT_CACHE_DIR
+from jerisk.training.flow import DEFAULT_CACHE_DIR, training_flow
 from jerisk.training.risk_model import RiskModel
 
 logger = logging.getLogger(__name__)
@@ -125,6 +128,7 @@ DIGIT_DECISION = "false_alarm_rate_above_bound"
 class MonitoringRun:
     data_passes: list[datetime] = field(default_factory=list)  # window ends written this run
     performance_passes: list[datetime] = field(default_factory=list)
+    retraining_event: int | None = None  # the retraining event claimed this run, if any
 
 
 class Unavailable(Exception):
@@ -1244,6 +1248,53 @@ def _cached(load: Callable[[str], object]) -> Callable[[str], object]:
     return get
 
 
+def submit_training_deployment(event_id: int) -> None:
+    """Start the ``training`` deployment for a claimed retraining event, without waiting.
+
+    ``timeout=0`` returns as soon as the flow run is created: a 15-30 minute training run must
+    never hold the monitoring slot (``jerisk.flows_runner``). ``as_subflow=False`` keeps the
+    training run independent of this monitoring run, so cancelling one never cancels the other.
+    The training run records its outcome on the event.
+    """
+    run_deployment(
+        f"{training_flow.name}/{TRAINING_DEPLOYMENT}",
+        parameters={"retraining_event_id": event_id},
+        timeout=0,
+        as_subflow=False,
+    )
+
+
+def retraining_step(
+    engine: Engine, now: datetime, submit_training: Callable[[int], None]
+) -> int | None:
+    """Apply the retraining rule: decide, claim the window, submit training; the event id.
+
+    None when the rule does not trigger or the claim is refused (the window already has an
+    event, or the cooldown blocks it). A submission that fails marks the event ``failed`` with
+    ``submit_failed`` and does not fail the monitoring run. Errors of the rule's own queries
+    propagate to the caller.
+    """
+    with engine.connect() as conn:
+        decision = should_retrain(conn, now)
+    if not decision.trigger:
+        logger.info("retraining: not triggered (%s)", ", ".join(decision.reasons))
+        return None
+    with engine.connect() as conn:
+        event_id = claim_window(conn, decision.window_end, now, decision.reasons)
+    if event_id is None:
+        logger.info("retraining: window %s not claimed (taken or cooldown)", decision.window_end)
+        return None
+    try:
+        submit_training(event_id)
+    except Exception:
+        logger.exception("retraining: submitting training for event %d failed", event_id)
+        with engine.begin() as conn:
+            mark_failed(conn, event_id, now, "submit_failed")
+    else:
+        logger.info("retraining: event %d claimed, training submitted", event_id)
+    return event_id
+
+
 def run_monitoring_once(
     engine: Engine,
     now: datetime | None = None,
@@ -1253,6 +1304,7 @@ def run_monitoring_once(
     load_holdout: Callable[[str], pd.DataFrame] = load_calibration_holdout,
     size_minutes: int = WINDOW_MINUTES,
     label_delay_sec: int | None = None,
+    submit_training: Callable[[int], None] = submit_training_deployment,
 ) -> MonitoringRun:
     """One monitoring pass over the database at ``engine`` (see the module docstring).
 
@@ -1275,6 +1327,11 @@ def run_monitoring_once(
     writing the ``unavailable`` pass itself) stops that loop and writes nothing, so that
     window stays pending and is retried; the performance loop still runs, and the exception is
     raised at the end too.
+
+    After both loops the retraining rule runs (``retraining_step``; ``submit_training`` starts
+    the training deployment for a claimed event). A transient error of the rule is logged and
+    left for the next run, which judges the same window again; any other error of the rule is
+    logged and raised at the end like the others.
     """
     now = datetime.now(UTC) if now is None else to_utc(now)
     delay = _label_delay_sec() if label_delay_sec is None else label_delay_sec
@@ -1338,6 +1395,14 @@ def run_monitoring_once(
             break
         if done:
             result.performance_passes.append(window.end)
+    try:
+        result.retraining_event = retraining_step(engine, now, submit_training)
+    except Exception as exc:
+        if _is_transient(exc):
+            logger.warning("retraining rule failed, retrying next run", exc_info=True)
+        else:
+            logger.exception("retraining rule failed unexpectedly")
+            unexpected.append(exc)
     logger.info(
         "monitoring: %d data pass(es), %d performance pass(es)",
         len(result.data_passes),
