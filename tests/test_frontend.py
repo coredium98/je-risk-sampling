@@ -459,7 +459,8 @@ def test_contribution_labels_are_autoescaped():
     html = post_form(
         with_contributions([contribution("Entry <script>alert(1)</script>")]), VALID_FORM
     ).text
-    assert "Entry &lt;script&gt;alert(1)&lt;/script&gt;: 1,500.5" in html
+    text = re.sub(r"<[^>]+>", "", html)  # the label and its value sit in separate spans
+    assert "Entry &lt;script&gt;alert(1)&lt;/script&gt;: 1,500.5" in text
     assert "Entry <script>alert(1)</script>" not in html
 
 
