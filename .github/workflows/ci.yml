@@ -21,6 +21,10 @@ jobs:
         run: |
           docker build --target test -t jerisk-monitoring:test monitoring
           docker run --rm jerisk-monitoring:test
+      - name: Alert query tests (promtool)
+        run: >-
+          docker run --rm -v "$PWD/prometheus/tests:/tests:ro" --entrypoint promtool
+          prom/prometheus:v3.16.0 test rules /tests/api-alerts.test.yml
       - name: Start the integration stack
         run: docker compose -f docker-compose.ci.yml up -d --wait
       - name: Integration tests

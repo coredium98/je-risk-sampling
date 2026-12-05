@@ -163,3 +163,14 @@ def test_sample_working_paper_on_postgres(api, conn):
     ).one()
     assert stored.data_hash == paper["data_hash"]
     assert (str(stored.period_start), str(stored.period_end)) == ("2023-07-10", "2023-07-12")
+
+
+def test_feedback_on_scored_entry_is_durable(api, conn):
+    posting_id = f"feedback-{uuid.uuid4()}"
+    assert api.post("/score", json=with_fields(VALID, posting_id=posting_id)).status_code == 200
+    feedback = {"posting_id": posting_id, "decision": "overrule", "reason": "Invoice reconciled"}
+    assert api.post("/feedback", json=feedback).status_code == 201
+    row = conn.execute(
+        sa.text("SELECT decision, reason FROM overrules WHERE posting_id=:posting_id"), feedback
+    ).one()
+    assert tuple(row) == ("overrule", "Invoice reconciled")

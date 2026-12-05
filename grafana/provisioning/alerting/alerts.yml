@@ -1,0 +1,199 @@
+# Alert rules (Grafana v13.3 "Use configuration files to provision alerting resources" > Import
+# alert rules). Part 1 of Task 10: "API degraded", "API down" and "API telemetry missing". The
+# monitoring alerts ("Possible manipulation — investigate", "Retraining triggered") come with the
+# monitoring tables.
+#
+# Every rule waits 1m before firing, against flapping. Three states stay distinct:
+# - idle API: its /score series exist (the API creates them at 0 on startup), so the degraded
+#   queries answer 0, never "no data";
+# - missing telemetry: the queries answer nothing (no fallback manufactures a value), the
+#   degraded rule stays normal (noDataState OK), and "API telemetry missing" fires instead;
+# - confirmed outage: "API down", only for an API Prometheus has seen up.
+# The Prometheus expressions are mirrored, character for character, in
+# prometheus/tests/rules.yml and tested with promtool (prometheus/tests/api-alerts.test.yml);
+# tests/test_observability_config.py checks that both copies are identical.
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: api
+    folder: je-risk
+    interval: 30s
+    rules:
+      - uid: api-degraded
+        title: API degraded
+        condition: C
+        data:
+          # A: share of /score responses that were server errors (5xx) over the last 5 minutes.
+          # api_score_outcomes_total has an "error" and a "success" child, both created at 0
+          # when the API starts: a first burst of errors between two scrapes is an increase
+          # from 0, not a new series Prometheus cannot take an increase of. Idle: 0 / 1 = 0.
+          # No series: no data. /score only: health probes and scrapes would dilute the share.
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: prometheus
+            model:
+              refId: A
+              datasource:
+                type: prometheus
+                uid: prometheus
+              expr: >-
+                sum(increase(api_score_outcomes_total{outcome="error"}[5m]))
+                / clamp_min(sum(increase(api_score_outcomes_total[5m])), 1)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+          # B: p95 /score latency in seconds over the last 5 minutes. histogram_quantile
+          # answers NaN when /score had no request in the window; ">= 0" drops that NaN and
+          # the right-hand side answers 0 instead, but only if the /score histogram buckets
+          # exist (the API creates them at 0 on startup; the +Inf bucket stands for them). No
+          # buckets, even with a growing request count: no data, and "API telemetry missing"
+          # fires (PR #23 review round 2).
+          - refId: B
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: prometheus
+            model:
+              refId: B
+              datasource:
+                type: prometheus
+                uid: prometheus
+              expr: >-
+                (histogram_quantile(0.95, sum by (le)
+                (rate(api_request_latency_seconds_bucket{endpoint="/score"}[5m]))) >= 0)
+                or (sum(rate(api_request_latency_seconds_bucket{endpoint="/score",le="+Inf"}[5m])) * 0)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+          # C: degraded when the error share is above 5% or p95 is above 1 s.
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              datasource:
+                type: __expr__
+                uid: __expr__
+              type: math
+              expression: $A > 0.05 || $B > 1
+        dashboardUid: je-risk
+        panelId: 3
+        # No data means missing telemetry or a stopped API, reported by "API telemetry
+        # missing" and "API down"; this rule then stays normal.
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        annotations:
+          summary: >-
+            The model API is degraded: more than 5% of /score responses were server errors, or
+            /score p95 latency was above 1 s, over the last 5 minutes.
+        labels:
+          severity: warning
+
+      - uid: api-down
+        title: API down
+        condition: B
+        data:
+          # A: per API target, 1 when its latest scrape failed and 0 when it succeeded, as long
+          # as Prometheus saw it up at some point in the last day. No data otherwise: the API
+          # was never up (the first start trains for 15-30 min before the API exists), or has
+          # been down for more than a day, or the target is missing (see "API telemetry
+          # missing"). noDataState KeepLast keeps the last state through no data: never up
+          # stays normal, and an outage longer than a day stays firing until a successful
+          # scrape answers 0. Grafana (v13.3.1, pkg/services/ngalert/state/manager.go) applies
+          # KeepLast to every existing instance of the rule, so the firing {instance, job}
+          # instance is the one kept.
+          # Limit: KeepLast needs the last state. Grafana keeps rule state in its database
+          # (grafana-data volume); if that state is lost during an outage over a day long
+          # (volume removed), the rule restarts normal and does not fire again until the API
+          # has been up once.
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: prometheus
+            model:
+              refId: A
+              datasource:
+                type: prometheus
+                uid: prometheus
+              expr: (up{job="api"} == bool 0) and (max_over_time(up{job="api"}[1d]) == 1)
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              datasource:
+                type: __expr__
+                uid: __expr__
+              type: math
+              expression: $A == 1
+        dashboardUid: je-risk
+        panelId: 1
+        noDataState: KeepLast
+        execErrState: Error
+        for: 1m
+        annotations:
+          summary: >-
+            The model API is down: it was up earlier, and Prometheus could not scrape its
+            /metrics endpoint for at least 1 minute.
+        labels:
+          severity: critical
+
+      - uid: api-telemetry-missing
+        title: API telemetry missing
+        condition: B
+        data:
+          # A: 1 when Prometheus has no "api" target at all, or scrapes the API successfully
+          # but one of the /score series the alerts read is absent: either outcome counter, the
+          # latency count, or the latency buckets (+Inf) that p95 needs (an API build without
+          # them, a renamed metric). No data when the telemetry is there, and also while the API is
+          # down or not yet started (up is 0: that is "API down", or the first start).
+          - refId: A
+            relativeTimeRange:
+              from: 600
+              to: 0
+            datasourceUid: prometheus
+            model:
+              refId: A
+              datasource:
+                type: prometheus
+                uid: prometheus
+              expr: >-
+                max(absent(up{job="api"})
+                or on() (max(up{job="api"}) == 1
+                unless on() (count(api_score_outcomes_total{job="api",outcome="success"})
+                and on() count(api_score_outcomes_total{job="api",outcome="error"})
+                and on() count(api_request_latency_seconds_count{job="api",endpoint="/score"})
+                and on() count(api_request_latency_seconds_bucket{job="api",endpoint="/score",le="+Inf"}))))
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: B
+            datasourceUid: __expr__
+            model:
+              refId: B
+              datasource:
+                type: __expr__
+                uid: __expr__
+              type: math
+              expression: $A == 1
+        # No data is the healthy answer of this query.
+        noDataState: OK
+        execErrState: Error
+        for: 1m
+        annotations:
+          summary: >-
+            The API's /score telemetry is missing: Prometheus has no API target, or scrapes the
+            API but finds no /score metrics. The API degraded alert cannot evaluate until it
+            returns.
+        labels:
+          severity: warning

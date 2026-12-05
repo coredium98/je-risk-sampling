@@ -4,10 +4,13 @@ Source: Zenodo record 22014653 (DOI 10.5281/zenodo.22014653), CC-BY 4.0.
 """
 
 import hashlib
+import http.client
 import multiprocessing
 import os
 import pickle
+import ssl
 import tempfile
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -32,14 +35,71 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+class DownloadInterrupted(ConnectionError):
+    """The connection was lost while the response body was being received.
+
+    The server had answered (status and headers), so the request itself was valid; only the
+    transport failed, which may clear on its own. Raised for a chunked body left unfinished
+    (``http.client.IncompleteRead``), a body shorter than its ``Content-Length`` (which
+    ``http.client`` returns without an error), a connection reset or a TLS EOF mid-body, or a
+    redirect's body cut short (read inside ``urlopen``).
+    A ``ConnectionError``, so it is transient wherever ``ConnectionError`` is, and picklable,
+    so it crosses the process boundary with its type. ``received``/``expected`` are byte
+    counts; ``expected`` is None when the server did not announce one.
+    """
+
+    def __init__(self, received: int, expected: int | None):
+        super().__init__(f"connection lost after {received} of {expected} body bytes")
+        self.received = received
+        self.expected = expected
+
+    def __reduce__(self):
+        return (type(self), (self.received, self.expected))
+
+
 def _download(url: str, dest: Path) -> None:
-    """Stream ``url`` to ``dest``; each socket operation times out after ``DOWNLOAD_TIMEOUT_S``."""
-    with (
-        urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT_S) as response,
-        open(dest, "wb") as out,
-    ):
-        while chunk := response.read(_CHUNK):
-            out.write(chunk)
+    """Stream ``url`` to ``dest``; each socket operation times out after ``DOWNLOAD_TIMEOUT_S``.
+
+    A body cut short raises ``DownloadInterrupted`` here, before any checksum is computed.
+    """
+    try:
+        response = urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT_S)
+    except http.client.IncompleteRead as exc:  # a redirect's body, read inside urlopen
+        received = len(exc.partial)
+        expected = None if exc.expected is None else received + exc.expected
+        raise DownloadInterrupted(received, expected) from exc
+    with response, open(dest, "wb") as out:
+        received = 0
+        try:
+            while chunk := response.read(_CHUNK):
+                out.write(chunk)
+                received += len(chunk)
+        except (http.client.IncompleteRead, ConnectionError, ssl.SSLEOFError) as exc:
+            raise DownloadInterrupted(received, _expected_length(response, received)) from exc
+        # ``http.client`` ends a Content-Length body at EOF without an error; ``length`` is the
+        # count of announced bytes still missing (None for a chunked or unannounced body).
+        if response.length:
+            raise DownloadInterrupted(received, received + response.length)
+
+
+def _expected_length(response, received: int) -> int | None:
+    return None if response.length is None else received + response.length
+
+
+class DownloadHTTPError(OSError):
+    """An HTTP error status from the download server, as the parent process receives it.
+
+    ``urllib.error.HTTPError`` cannot cross the process boundary (unpickling it calls its
+    constructor without arguments), so the child sends this instead, with the status kept.
+    """
+
+    def __init__(self, status: int, url: str):
+        super().__init__(f"HTTP {status} from {url}")
+        self.status = status
+        self.url = url
+
+    def __reduce__(self):
+        return (type(self), (self.status, self.url))
 
 
 def _child(conn, url: str, dest: Path) -> None:
@@ -49,7 +109,11 @@ def _child(conn, url: str, dest: Path) -> None:
     """
     try:
         _download(url, dest)
-    except (OSError, ValueError) as exc:  # URLError, HTTPError, TimeoutError are OSError
+    except urllib.error.HTTPError as exc:
+        exc.close()  # it holds the response; only its status is sent
+        conn.send(DownloadHTTPError(exc.code, url))
+        return
+    except (OSError, ValueError) as exc:  # URLError, TimeoutError are OSError
         try:
             conn.send(exc)
         except (pickle.PicklingError, TypeError, AttributeError):  # e.g. HTTPError holds a socket
@@ -76,7 +140,10 @@ def _download_bounded(url: str, dest: Path, deadline_s: float | None = None) -> 
         proc.kill()
         proc.join()
         raise TimeoutError(f"download exceeded deadline of {deadline_s}s")
-    error = receiver.recv() if receiver.poll() else None
+    try:
+        error = receiver.recv() if receiver.poll() else None
+    except EOFError:  # the child died without reporting (an uncaught error): see its exit code
+        error = None
     if error is None and proc.exitcode != 0:
         error = RuntimeError(f"download process exited with code {proc.exitcode}")
     if error is not None:

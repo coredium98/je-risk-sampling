@@ -11,7 +11,9 @@ tables built here by the jerisk side, exactly as the monitoring flow builds them
 - ``calibration.csv`` and ``calibration_windows.json``: the drift-share calibration of that
   model (``jerisk.monitoring.flow.prepare_calibration``): the label-0 entries of the holdout's
   calibration half with their ``posting_id``, and the 200 windows of 300 posting ids;
-- ``columns.json``: the numerical and categorical columns (``feature_kinds``).
+- ``columns.json``: the numerical and categorical columns (``feature_kinds``) and the
+  indicator columns, as ``jerisk.monitoring.flow`` stores them with the reference: the
+  categorical columns that ``jerisk.features.build.indicator_columns`` declares.
 
 Run from the repository root: ``python tests/fixtures/make_monitoring_fixture.py``.
 ``tests/test_monitoring_metrics.py`` fails when the committed files differ from this output.
@@ -30,6 +32,7 @@ sys.path.insert(0, str(ROOT))  # the simulator package lives at the repository r
 from jerisk.data.download import load_ledger
 from jerisk.data.schema import TRAINING_COLUMNS
 from jerisk.data.split import holdout_split, split_by_year
+from jerisk.features.build import indicator_columns
 from jerisk.monitoring.flow import prepare_calibration
 from jerisk.monitoring.metrics import feature_kinds
 from jerisk.registry import build_reference_bundle
@@ -64,7 +67,13 @@ def monitoring_fixture_frames() -> tuple[dict[str, pd.DataFrame], dict, list[lis
     calibration = prepare_calibration(model, holdout)
     frames["calibration"] = calibration.features.rename_axis("posting_id").reset_index()
     numerical, categorical = feature_kinds(reference)
-    return frames, {"numerical": numerical, "categorical": categorical}, calibration.windows
+    declared = set(indicator_columns(model.reference, set(model.tiers)))
+    kinds = {
+        "numerical": numerical,
+        "categorical": categorical,
+        "indicator": [c for c in categorical if c in declared],
+    }
+    return frames, kinds, calibration.windows
 
 
 def main() -> None:

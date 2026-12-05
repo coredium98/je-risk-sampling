@@ -1,6 +1,6 @@
 # Journal Entry Risk Sampling
 
-The goal: an MLOps system that will score journal entries for audit risk, build reproducible risk-based samples, and monitor the population, because in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates. **Status: in progress** — the Compose stack trains, registers and smoke-tests a model, and serves it through the scoring API and the frontend, which also builds reproducible risk-based samples (working papers). The traffic simulator replays the 2024 ledger through the API. Monitoring computes drift, first-digit and performance metrics per window; the dashboards and alerts are planned.
+The goal: an MLOps system that will score journal entries for audit risk, build reproducible risk-based samples, and monitor the population, because in audit, drift is the finding. Built for INSY 684 by Zacharie Houle with two AI agents as declared teammates. **Status: in progress** — the Compose stack trains, registers and smoke-tests a model, and serves it through the scoring API and the frontend, which also builds reproducible risk-based samples (working papers). The traffic simulator replays the 2024 ledger through the API. Prometheus scrapes the API, and Grafana ships with a provisioned API dashboard and alerts. Monitoring computes Evidently data drift, model performance and first-digit metrics per window (see Monitoring). Task 10 part 2 will add the drift panels and alert.
 
 ## Problem
 
@@ -76,7 +76,7 @@ Run `docker compose up -d` from a clean clone. An `.env` file is optional. The f
 
 Allow **15–30 minutes for the first start** because it trains the full matrix with `TRAINING_TRIALS=20` (20 trials per model family and feature tier). On macOS Docker Desktop, the clean-clone run at `fc94c10` took **29 min 43 s** from starting Compose with empty volumes through the image build, 20 trials per family/tier, promotion and bootstrap exit. Later starts reuse a production model with a matching code digest. If the digest differs, bootstrap runs the training deployment once and checks the resulting production version before scoring.
 
-Once bootstrap has exited, the model API starts and the [frontend](http://localhost:8080) scores an entry typed in its form (posting dates in the audited period 2023–2024). The [API](http://localhost:8000/docs) serves `POST /score`, `POST /sample`, `GET /sample/{id}`, `GET /sample/{id}.md`, `GET /health` and `GET /metrics`; it picks up a newly promoted model within 60 seconds.
+Once bootstrap has exited, the model API starts and the [frontend](http://localhost:8080) scores an entry typed in its form (posting dates in the audited period 2023–2024). The [API](http://localhost:8000/docs) serves `POST /score`, `POST /sample`, `GET /sample/{id}`, `GET /sample/{id}.md`, `POST /feedback`, `GET /health` and `GET /metrics`. It polls the MLflow production alias, waiting `MODEL_REFRESH_SECONDS` (default 60 seconds) between checks. It switches to a compatible version after loading it successfully and confirming that the alias still points to it.
 
 ### Build a sample
 
@@ -106,13 +106,25 @@ Open [Prefect](http://localhost:4200) and select **Deployments → training → 
 A Docker VM shared with other stacks can kill `flows` and `prefect` for lack of memory (exit
 code 137).
 
-LightGBM on macOS needs the OpenMP runtime: `brew install libomp`. Linux and the Docker images do not.
+To run LightGBM directly on macOS, install the OpenMP runtime with `brew install libomp`. When running in Docker, the API and flows images install `libgomp1` themselves.
 
 The training flow (`python -m jerisk.training.flow --register`) is a Prefect flow. Without a Prefect server it starts a temporary one whose database lives in `PREFECT_HOME` (default `~/.prefect`, shared by every Prefect project on the machine). Set a per-project home to keep it separate, for example `PREFECT_HOME=$PWD/.prefect-local python -m jerisk.training.flow --register` (`.prefect-local/` is git-ignored). The tests always use a temporary `PREFECT_HOME`.
 
 ## Teardown
 
 Run `docker compose down` to stop the stack and preserve its data. Adding `-v` removes the project volumes, including both databases, model artifacts, Prefect history and the downloaded ledger.
+
+## Dashboards and alerts
+
+Prometheus, Grafana and the alert receiver start with the rest of the stack. They're provisioned from files in [`prometheus/prometheus.yml`](prometheus/prometheus.yml) and [`grafana/provisioning/`](grafana/provisioning/).
+
+- [Prometheus](http://localhost:9090) scrapes the API's `/metrics` every 15 seconds. **Status → Target health** shows the `api` target as UP once the API has started.
+- [Grafana](http://localhost:3000) logs in as `admin` / `jerisk-dev` (dev defaults; override with `GRAFANA_ADMIN_USER` and `GRAFANA_ADMIN_PASSWORD`). Open **Dashboards → JE risk sampling** for request rate, p50/p95 latency, error rate and model refresh failures.
+- The **API degraded** alert fires when more than 5% of `/score` responses are server errors over the last 5 minutes, or when `/score` p95 latency over the last 5 minutes is above 1 s, for at least 1 minute. An idle API is healthy: it exports its `/score` series at 0 from startup, so a first burst of errors counts too. The **API down** alert fires when an API that Prometheus has seen up can't be scraped for 1 minute, and keeps firing until a scrape succeeds again, however long the outage (as long as Grafana keeps its own data volume). It doesn't fire during the first start, while the API doesn't exist yet. It does fire after `docker compose down` and `up` within a day of the last run, while the API waits for bootstrap, because the API really is down then. The **API telemetry missing** alert (a warning, distinct from an outage) fires when Prometheus has no API target, or scrapes the API but misses any of the `/score` series the other alerts read: the success or error outcome counter, the latency count, or the latency histogram buckets that p95 is computed from. The Prometheus queries of these alerts are tested with `promtool` in [`prometheus/tests/`](prometheus/tests/). Grafana sends every notification to the `alert-sink` webhook, which writes one JSON line per notification. To see them, run `docker compose logs alert-sink | grep '"event": "notification"'`.
+
+Grafana reads the `jerisk` database through a read-only role (`GRAFANA_PG_USER` / `GRAFANA_PG_PASSWORD`, default `grafana_ro` / `grafana-ro-dev`). The role can select from every table, including tables added later, but can't write, create tables, temporary tables or large objects, or connect to any other database (`mlflow`, `postgres`, `template1`). Postgres creates the role only when it initialises an empty data volume. If your volumes were created before this change, run `docker compose down -v` once to recreate them; this deletes the stack's data.
+
+Ports default to 9090 and 3000 on 127.0.0.1. Override them with `PROMETHEUS_PORT` and `GRAFANA_PORT`; links in alert notifications follow `GRAFANA_PORT`.
 
 ## Tools
 
@@ -140,7 +152,7 @@ Solo work was approved by the instructor. Zacharie is the only human on the team
 
 ## Data attribution
 
-_To be completed._ Dataset: DIB General Ledger Data, Zenodo DOI 10.5281/zenodo.22014653, licensed CC-BY 4.0.
+Dataset: DIB General Ledger Data, Zenodo DOI 10.5281/zenodo.22014653, licensed CC-BY 4.0.
 
 ### Traffic simulator
 
@@ -158,7 +170,7 @@ counted and logged with the posting ID and response, and replay continues.
 If the API stored a prediction but its response was lost, retrying can add a
 second prediction for that ID.
 
-Drift is off by default. When enabled, synthetic entries make up approximately
+With the default `DRIFT_SOURCE=manipulation`, drift is off by default. When enabled, synthetic entries make up approximately
 30% of the scheduled population. The fixed seed keeps injected IDs and contents
 stable across restarts. For rows with `is_injected=1`, markings 1–4 identify
 fabricated amounts, round amounts, duplicates under new IDs, and after-hours
@@ -167,6 +179,16 @@ entries by a new user, respectively. Original entries keep their DIB markings.
 Switch drift during replay with
 `docker compose exec simulator sh -c 'echo on > /control/drift'`. Write `off`
 to the same file to disable injection. The simulator checks it every minute.
+
+Run `DRIFT_SOURCE=generator DRIFT=on docker compose up -d simulator` to replace the replay
+with 320 generated 2024 sales. This fixed batch uses the DIB notebook’s sales factory with
+its price multiplier raised from 1.03 to 3.09. The control file applies only to manipulation
+mode. The `gen-` posting ID prefix identifies generated sales in delayed ground truth.
+These sales carry `is_injected=0`,
+`label=0` and `marking=0`. Rebuild the batch offline with `python -m simulator.generator`.
+The vendored notebook and derived batch use [DIB General Ledger Data by Jan Gronewald,
+Sebastian Stephan, Alexander Rombach and Peter Fettke](https://doi.org/10.5281/zenodo.22014653)
+under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 Stop traffic with `docker compose stop simulator` and resume with
 `docker compose start simulator`. Use `docker compose down` to stop the stack.
@@ -184,9 +206,55 @@ that model. It also runs the first-digit test and, once the audit labels are rel
 (`LABEL_DELAY_SEC` + 60 s after the window closes), the top-K hit rate at the 1% budget. All
 of it is written to Postgres. A window with fewer than 300 entries is `insufficient_data`
 without any model being loaded. A metric that cannot be computed (for example the digit test)
-is `unavailable` on its own, with a reason code. A whole window that cannot be measured for good (model version missing, code digest mismatch, …) is
-written as `unavailable` with a reason code, and monitoring moves on. Training runs one at a
-time and never holds monitoring up.
+is `unavailable` on its own, with a reason code. Only a transient failure is retried:
+Postgres unreachable or refusing the connection, a lost connection or a transient SQLSTATE
+(class 08 or 53, 57P01, 57P02, 57P03, 40001, 40P01); the MLflow server, the artifact store or
+the ledger host unreachable, a TLS disconnect (an EOF, a close-notify, a reset, a broken pipe
+or a timeout), or the connection lost while a response body is received (a chunked or
+fixed-length body cut short); an HTTP 408, 429 or 5xx answer (from the registry, in plain text
+or JSON, from the artifact store or from the ledger host), or a temporary MLflow error code
+(`TEMPORARILY_UNAVAILABLE`, `DEADLINE_EXCEEDED`, `REQUEST_LIMIT_EXCEEDED`,
+`RESOURCE_EXHAUSTED`). A failed artifact file transfer is judged by
+its own error, which MLflow's download would otherwise hide. Nothing is written and the next
+run starts again from the same window. A connection that fails before any session exists is
+always retried, because nothing can be written without it, not even an `unavailable` row. A
+wrong password or a missing database also arrives this way: psycopg reports it without a
+SQLSTATE, like an unreachable server, and does not tell these cases apart. It needs an
+operator to fix the configuration; until then no window can be recorded in that database, and
+the same error is logged on every run. An answer of the MLflow server to a registry or run
+lookup, in plain text or JSON, is judged by its HTTP status alone (`REGISTRY_STATUS_TABLE` in
+`src/jerisk/monitoring/flow.py`): 408, 429 and every 5xx are transient; 401 and 403 are
+`registry_denied`; 404 is `model_missing` for the reads that resolve the version (the version
+lookup and the `models:/` repository's download URI) and `processing_failed` for the run
+lookup; any other 4xx, and a 2xx or 3xx answer the client cannot use, is `registry_unusable`.
+That includes a 200 MLflow accepts but that does not hold what was asked for: an empty body,
+`{}` or `200 OK` (which MLflow reads as `{}`), a field of the wrong type, a version with
+another name or number or no run, a run with another id, or an empty download URI. The flows
+service sets `MLFLOW_HTTP_REQUEST_MAX_RETRIES=2` and `MLFLOW_HTTP_REQUEST_TIMEOUT=30` in
+`docker-compose.yml`, as `docker/api.Dockerfile` does for the API, so that MLflow's own retries
+(7 by default, with a growing backoff) do not delay a verdict by minutes; the classification
+does not depend on them. Every other failure is permanent, other database errors
+and HTTP 4xx answers included, and so is every TLS failure that is not a disconnect, and an
+answer at the registry's address that the MLflow client cannot use: the window is written once
+as `unavailable` with a reason code (`model_missing`, `registry_denied` for a refused version
+or run lookup, `registry_unusable` when the configured registry address does not serve this
+client's request: an HTTP 405 or 410, a 200 that is not JSON such as a proxy's login page or
+a 200 that does not hold the version, run or download URI asked for, a redirect loop or a
+download URI no artifact store can read, `tls_untrusted` for a certificate
+the client does not trust, `tls_failed` for any other TLS failure such as an `https://` URL on
+a plain HTTP port, `code_digest_mismatch`, `bundle_missing`, `bundle_invalid`, `model_invalid`,
+…, or
+`processing_failed` for an unexpected error, logged
+with its traceback), and monitoring moves on to the next window. A window that fails while
+it is read or while its scoring version is chosen is written the same way, as
+`window_load_failed` under the reserved model version `unknown`; once the version is chosen,
+any later failure is stored under that real version. Registry versions are always
+integers, so `unknown` never names a real version, and no model, bundle or reference is
+loaded for it. A run that wrote any `processing_failed` or `window_load_failed` window (an
+error in our own code rather than bad input) still writes every window, then ends **Failed**
+in Prefect; the next run does not retry those windows. If writing the `unavailable` rows
+itself fails, that window stays pending and is retried, and the run stops preparing windows
+there. Training runs one at a time and never holds monitoring up.
 
 The `monitoring` container runs Evidently 0.7.23 on pandas 2. Evidently does not support
 pandas 3 yet ([evidently#1974](https://github.com/evidentlyai/evidently/issues/1974)), so it
@@ -194,8 +262,26 @@ is kept apart from the rest of the code. Every `MONITORING_INTERVAL_SEC` (defaul
 reads the prepared windows and writes these metrics to `monitoring_metrics`:
 
 - the drift share (`DataDriftPreset`, the window against the model version's 2023 reference
-  features);
+  features). A JSON boolean is accepted only in the 0/1 indicator columns that the `flows`
+  container declares with the reference (`indicator_columns`, from the feature code), never
+  inferred from the stored values;
 - precision and recall of `score >= 0.5` against the released labels.
+
+The same rule holds here: only a database that cannot be reached or refuses the connection, a
+lost connection or one of the transient SQLSTATEs listed above leaves a window pending for the
+next run; any other database error is permanent. A wrong password or a missing database is
+retried the same way: it needs an operator to fix the configuration; until then no window can
+be recorded in that database, and the same error is logged on every run. Prepared data that
+can never give a metric (for example `features_invalid`,
+`columns_invalid`, `calibration_invalid`) and any other error, Evidently's included
+(`processing_failed`), are written once as `unavailable` with that reason code and never
+retried, so they hold up neither the next window nor a later run. Before running Evidently,
+the worker checks that it read as many window rows as the pass recorded (`n_entries`, and the
+data pass's count for a performance pass); if any are missing, it writes the metrics once as
+`unavailable` with `window_rows_incomplete` instead of measuring a smaller window. A run that wrote any
+`processing_failed` row ends with one ERROR log line counting them; the container keeps
+running. If writing the `unavailable` rows itself fails, that item stays pending and is
+retried by the next run, and the other items carry on.
 
 For each model version it also calibrates the drift-share threshold on normal traffic, the
 same way the first-digit threshold is calibrated. It takes 200 windows of 300 label-0 entries
@@ -216,9 +302,15 @@ but it does not raise alerts. For each model version the `flows` container store
 threshold in `monitoring_thresholds` (metric `digit_mad`, `alerts = false`), with the same
 calibration as the model's registry record: 200 random windows of 300 label-0 entries from
 the 2023 holdout's calibration half, 0.99 quantile. The record in the registry bundle is left
-as it is. Each window's digit status (pass or fail) is compared against the stored row. When
-that calibration cannot be computed, only the digit status is unavailable
-(`threshold_unavailable`); the window keeps its drift and performance passes.
+as it is. Each window's digit status (pass or fail) is compared against the stored row. The
+row is written once per version, by its first window of at least 300 entries. When it cannot
+be calibrated, the row is written once as `unavailable` with its reason: the holdout's code
+(for example `holdout_mismatch`), `threshold_unavailable` when the calibration refuses the
+holdout's amounts, or `processing_failed` for an unexpected error (the run then ends
+**Failed**, as above). Only a transient failure is retried. Every later window of that version
+has an `unavailable` digit status (`threshold_unavailable`) and keeps its drift and performance
+passes; other versions are not affected. A digit profile in the bundle that is not nine finite
+non-negative shares summing to one is refused when the bundle is loaded (`bundle_invalid`).
 
 The study behind this decision (2026-12-04, full DIB data) observed a year-over-year shift in
 the first-digit profile: the mean absolute deviation from the training profile is 0.0126 over
@@ -240,17 +332,46 @@ While a version's threshold is pending, windows still get their drift share, jud
 Follow it with `docker compose logs -f monitoring`.
 
 The monitoring tables are created by `db/init.sql`, and Postgres runs that script only when
-its volume is created. On a stack started before monitoring was added, run
-`docker compose down -v` once to recreate the volumes. This deletes the databases and the
-downloaded ledger, and the next start trains again. Until then the `monitoring` service keeps
-restarting.
+its volume is created. On a stack started before monitoring was added, or with an earlier
+version of this monitoring schema (its tables exist but `monitoring_references` has no
+`indicator_columns` column), run `docker compose down -v` once to recreate the volumes. No
+migration is provided. This deletes the databases and the downloaded ledger, and the next
+start trains again. On a stack started before monitoring was added, the `monitoring` service
+keeps restarting until then. On a volume with the earlier schema, the `flows` container fails
+to write the version's reference (SQLSTATE 42703, undefined column, a permanent error): every
+window of 300 entries or more is written `unavailable` with `processing_failed`, the run ends
+Failed, and the next runs do not retry those windows (checked on 2026-12-04 against a
+throwaway Postgres 16 with the earlier `db/init.sql`).
 
-A volume created with the first monitoring schema (#20) lacks the `alerts` column of
-`monitoring_thresholds`. To keep its audit history instead of recreating it, add the column
-once before starting the new images; every existing row is a drift-share threshold, which
-alerts. In `docker compose exec postgres psql -U jerisk -d jerisk`:
+A volume created with the monitoring schema of #20 as merged (`monitoring_references` has
+`indicator_columns`) lacks only the `alerts` column of `monitoring_thresholds`, added by the
+first-digit threshold. Until it is added, every write to that table fails with SQLSTATE 42703
+(undefined column), a permanent error. To keep the volume's audit history instead of
+recreating it, add the column once before starting the new images; every existing row is a
+drift-share threshold, which alerts. In `docker compose exec postgres psql -U jerisk -d jerisk`:
 
 ```sql
 ALTER TABLE monitoring_thresholds ADD COLUMN alerts boolean NOT NULL DEFAULT true;
 ALTER TABLE monitoring_thresholds ALTER COLUMN alerts DROP DEFAULT;
 ```
+
+A volume with the earlier schema (no `indicator_columns`) still needs `docker compose down -v`.
+
+### Review a score
+
+After scoring an entry, enter a reason (1–1,000 characters, at least one visible
+character; control and format characters are rejected except for tab and line endings) and choose **Accept** or **Overrule**. Each successful `POST /feedback` appends
+the decision and its reason to the entry’s review history. Feedback applies to the posting ID,
+including when that entry has been scored more than once.
+
+The **human-vs-model disagreement rate** is the fraction of reviewed entries whose latest
+decision is **Overrule**, across all stored feedback. The greatest feedback ID determines
+the latest decision for each entry. Later decisions can change the rate while preserving the
+audit trail. With no reviewed entries, the rate is undefined (SQL `NULL`).
+
+The Grafana Stat panel for disagreement rate is planned. The
+[windowed disagreement rate query](db/disagreement_rate_window.sql) is ready to use with the PostgreSQL datasource in Table format with the 0–1 percent unit.
+It counts the latest decision per entry among decisions made inside the selected time range.
+An empty range returns SQL `NULL`. The [lifetime query](db/disagreement_rate.sql) uses the full history.
+The API also exports `api_feedback_total` with the decision label `accept` or `overrule` as two cumulative
+event counts per process. Repeat decisions increment these counters.
