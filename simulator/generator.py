@@ -4,11 +4,13 @@ import gzip
 import hashlib
 import io
 import json
+import random
 import runpy
 import tempfile
 import zlib
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from jerisk.data.schema import TRAINING_COLUMNS, validate_ledger
@@ -34,11 +36,21 @@ def _verified(path, digest, *, compressed=False):
 
 def generate(seed=42, price_factor=3.09):
     """Run the notebook's definitions and its single-quantity sales factory offline."""
+    python_state = random.getstate()
+    numpy_state = np.random.get_state()
+    try:
+        return _generate(seed, price_factor)
+    finally:
+        random.setstate(python_state)
+        np.random.set_state(numpy_state)
+
+
+def _generate(seed, price_factor):
     cells = json.loads(_verified(NOTEBOOK, NOTEBOOK_SHA256, compressed=True))["cells"]
 
     def run_cells(indices, initial=None):
         source = "\n\n".join("".join(cells[index]["source"]) for index in indices)
-        # pandas 3.1 renamed this accessor; preserve the upstream weekday calculation.
+        # pandas 3.1 deprecated this accessor; preserve the upstream weekday calculation.
         source = source.replace(".dt.weekday", ".dt.day_of_week")
         with tempfile.TemporaryDirectory() as directory:
             script = Path(directory) / "dib_generator.py"
@@ -48,6 +60,8 @@ def generate(seed=42, price_factor=3.09):
     ns = run_cells((1, 3, 5, 7, 9, 11, 13, 16, 22, 24))
     ns["set_seed"](seed)
     ns["PRICE_DRIFT"][2024] = price_factor
+    # Restate cell 27 (df3 single-quantity sales) with a fresh draw. Keep c_1 as
+    # the batch-local start to preserve the published gen- IDs and replay checkpoints.
     calendar = ns["make_time"](
         2024, {i: int(i < 5) for i in range(7)}, dict.fromkeys(range(1, 13), 1)
     )
@@ -82,7 +96,7 @@ def load_batch(*, notebook=NOTEBOOK, batch=BATCH):
     validate_ledger(entries, mode="training")
     if not entries.posting_id.str.fullmatch(r"gen-[0-9a-f]{64}-c_[1-9][0-9]*").all():
         raise ValueError("generator posting ID outside reserved namespace")
-    return entries.assign(is_injected=1)
+    return entries.assign(is_injected=0)
 
 
 if __name__ == "__main__":

@@ -1,13 +1,36 @@
+import gzip
 import hashlib
 import json
+import random
 
 import httpx
+import numpy as np
 import pytest
 from sqlalchemy import create_engine, text
 
 from jerisk.api.schemas import parse_entry
 from jerisk.data.schema import DataValidationError
 from simulator import generator, run
+
+
+@pytest.mark.parametrize("seed", [42, -1])
+def test_generate_preserves_rng_state_even_on_invalid_seed(seed):
+    before = random.getstate()
+    numpy_before = np.random.get_state()
+    if seed == -1:
+        with pytest.raises(ValueError, match="Seed"):
+            generator.generate(seed=seed)
+    else:
+        generator.generate(seed=seed)
+    assert random.getstate() == before
+    np.testing.assert_equal(np.random.get_state(), numpy_before)
+
+
+def test_valid_gzip_with_wrong_notebook_fails_checksum(tmp_path):
+    path = tmp_path / "notebook.gz"
+    path.write_bytes(gzip.compress(b'{"cells": []}'))
+    with pytest.raises(ValueError, match="notebook.gz: checksum mismatch"):
+        generator.load_batch(notebook=path)
 
 
 def test_reproducible_shift_and_api_contract():
@@ -61,8 +84,11 @@ def test_verified_bytes_still_require_valid_ledger(tmp_path, invalid, monkeypatc
 def test_invalid_configuration_before_io(monkeypatch, source, drift):
     monkeypatch.setenv("DRIFT_SOURCE", source)
     monkeypatch.setenv("DRIFT", drift)
-    with pytest.raises(ValueError, match="DRIFT_SOURCE"):
+    with pytest.raises(ValueError, match="DRIFT_SOURCE") as startup:
         run.main()
+    with pytest.raises(ValueError) as direct:
+        run.replay(None, "http://api", 1, drift, source=source)
+    assert str(direct.value) == str(startup.value)
 
 
 def test_generated_replay_resumes_and_writes_delayed_outcomes(monkeypatch):
@@ -102,11 +128,8 @@ def test_generated_replay_resumes_and_writes_delayed_outcomes(monkeypatch):
     run.main()
     assert sent == ids
     with engine.connect() as conn:
-        assert (
-            conn.execute(
-                text(
-                    "SELECT label, marking, is_injected, unixepoch(released_at)-unixepoch(sent_at) FROM ground_truth"
-                )
-            ).all()
-            == [(0, 0, 1, 180)] * 4
-        )
+        assert conn.execute(
+            text(
+                "SELECT posting_id, label, marking, is_injected, unixepoch(released_at)-unixepoch(sent_at) FROM ground_truth ORDER BY rowid"
+            )
+        ).all() == [(posting_id, 0, 0, 0, 180) for posting_id in ids]

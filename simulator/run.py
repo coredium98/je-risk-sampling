@@ -120,6 +120,13 @@ def ground_truth_row(entry, sent_at, delay):
     }
 
 
+def _validate_source(source, drift):
+    if source not in ("generator", "manipulation"):
+        raise ValueError(f"unknown DRIFT_SOURCE {source!r}: expected manipulation or generator")
+    if source == "generator" and drift != "on":
+        raise ValueError("DRIFT_SOURCE=generator requires DRIFT=on")
+
+
 def replay(
     stream,
     api_url,
@@ -133,6 +140,7 @@ def replay(
     control=Path("/control/drift"),
     source="manipulation",
 ):
+    _validate_source(source, drift)
     if not math.isfinite(rate) or rate <= 0 or delay < 0:
         raise ValueError("rate must be positive and finite and delay nonnegative")
     if source == "generator":
@@ -193,15 +201,12 @@ def replay(
 def main():
     source = os.getenv("DRIFT_SOURCE", "manipulation")
     drift = os.getenv("DRIFT", "off")
+    _validate_source(source, drift)
     if source == "generator":
-        if drift != "on":
-            raise ValueError("DRIFT_SOURCE=generator requires DRIFT=on")
         stream = generator.load_batch()
-    elif source == "manipulation":
+    else:
         ledger = load_ledger(fetch_dib(Path.home() / ".cache/jerisk"))
         _, stream = split_by_year(ledger)
-    else:
-        raise ValueError(f"unknown DRIFT_SOURCE {source!r}: expected manipulation or generator")
     replay(
         stream,
         os.environ.get("API_URL", "http://api:8000"),

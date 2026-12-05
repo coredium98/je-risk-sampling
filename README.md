@@ -163,7 +163,8 @@ to the same file to disable injection. The simulator checks it every minute.
 Run `DRIFT_SOURCE=generator DRIFT=on docker compose up -d simulator` to replace the replay
 with 320 generated 2024 sales. This fixed batch uses the DIB notebook’s sales factory with
 its price multiplier raised from 1.03 to 3.09. The control file applies only to manipulation
-mode. Generated sales have stable `gen-` IDs and delayed ground truth with `is_injected=1`,
+mode. The `gen-` posting ID prefix identifies generated sales in delayed ground truth.
+These sales carry `is_injected=0`,
 `label=0` and `marking=0`. Rebuild the batch offline with `python -m simulator.generator`.
 The vendored notebook and derived batch use [DIB General Ledger Data by Jan Gronewald,
 Sebastian Stephan, Alexander Rombach and Peter Fettke](https://doi.org/10.5281/zenodo.22014653)
