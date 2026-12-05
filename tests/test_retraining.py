@@ -657,6 +657,54 @@ def test_training_flow_records_outcome(training_env, stream):
     assert not unreleased & outcome.training_ids
 
 
+def test_end_to_end_once(training_env, stream, run_once):
+    """Plan test 5, one chained run: monitoring -> rule -> claim -> training -> registry.
+
+    Test-only shortcut: ``submit_training`` runs ``training_flow`` in-process; production
+    submits the ``training`` deployment instead (``submit_training_deployment``).
+    """
+    from jerisk.registry import PRODUCTION_ALIAS, REGISTERED_MODEL
+
+    engine = training_env
+    drifted(engine)  # previous window, drifted window, threshold: the rule triggers
+    # The claim takes the wall clock, so labels are placed around the real time: released
+    # before it, or released a day later (still unreleased when training reads them).
+    cutoff = datetime.now(UTC)
+    released, unreleased, _ = audited_population(engine, stream, cutoff)
+    later = tables.ground_truth.c.released_at > cutoff
+    with engine.begin() as conn:
+        conn.execute(
+            tables.ground_truth.update().where(later).values(released_at=cutoff + timedelta(days=1))
+        )
+    client = mlflow.MlflowClient()
+    versions_before = len(client.search_model_versions(f"name='{REGISTERED_MODEL}'"))
+    submitted, outcomes = [], []
+
+    def train_in_process(claimed: ClaimedEvent) -> None:
+        submitted.append(claimed)
+        outcomes.append(training_flow(FIXTURE, n_trials=N_TRIALS, retraining_event_id=claimed.id))
+
+    first = run_once(engine, NOW, submit_training=train_in_process)
+    second = run_once(engine, NOW + timedelta(minutes=1), submit_training=train_in_process)
+
+    (row,) = events(engine)
+    assert row["state"] == "trained"
+    assert [c.id for c in submitted] == [row["id"]]
+    assert (first.retraining_event, second.retraining_event) == (row["id"], None)
+    (outcome,) = outcomes
+    versions = client.search_model_versions(f"name='{REGISTERED_MODEL}'")
+    assert len(versions) == versions_before + 1
+    assert (row["run_id"], row["new_version"]) == (outcome.run_id, outcome.version)
+    # promoted is the gate's decision, as the registry recorded it.
+    version = client.get_model_version(REGISTERED_MODEL, outcome.version)
+    assert row["promoted"] == outcome.promoted
+    assert version.tags["promoted"] == str(row["promoted"]).lower()
+    production = client.get_registered_model(REGISTERED_MODEL).aliases.get(PRODUCTION_ALIAS)
+    assert (str(production) == outcome.version) == row["promoted"]
+    assert released <= outcome.training_ids
+    assert not unreleased & outcome.training_ids
+
+
 def test_training_failure_marks_event_failed(training_env, stream):
     engine = training_env
     posting_id = score(engine, stream[0], NOW - timedelta(minutes=10))
