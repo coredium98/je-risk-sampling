@@ -58,7 +58,14 @@ def test_contributions_match_lightgbm_pred_contrib(lgbm, holdout_lines, explaine
             expected = raw[row, columns.index(item["feature"])]
             assert item["contribution"] == pytest.approx(expected)
             assert item["value"] == pytest.approx(x.iloc[row][item["feature"]])
-        positives = sorted(raw[row, :-1][raw[row, :-1] > 0], reverse=True)[:3]
+        eligible = [
+            raw[row, i]
+            for i, col in enumerate(columns)
+            if raw[row, i] > 0
+            and (not col.startswith("user_") or col == "user_unknown")
+            and (not col.startswith(("account_", "user_")) or x.iat[row, i] == 1)
+        ]
+        positives = sorted(eligible, reverse=True)[:3]
         assert [i["contribution"] for i in explained[posting_id]] == pytest.approx(positives)
 
 
@@ -79,6 +86,7 @@ def test_indicator_values_are_ints_and_others_floats(lgbm, explained):
     assert any(f in indicators for f in seen) and any(f not in indicators for f in seen)
     for feature, item in seen.items():
         expected = int if feature in indicators else float
+        assert item["indicator"] == (feature in indicators)
         assert type(item["value"]) is expected
         assert item["label"] == feature_label(feature)
 
@@ -121,3 +129,59 @@ def test_feature_label_covers_every_feature_column(sample_ledger):
 def test_feature_label_rejects_unknown_names(name):
     with pytest.raises(KeyError):
         feature_label(name)
+
+
+def test_hidden_features_are_removed_before_ranking(lgbm, holdout_lines, monkeypatch):
+    x = lgbm.features(holdout_lines).iloc[:1].copy()
+    raw = np.zeros((1, len(x.columns) + 1))
+
+    def weight(name, value):
+        raw[0, x.columns.get_loc(name)] = value
+
+    user = next(c for c in x if c.startswith("user_") and c != "user_unknown")
+    account = next(c for c in x if c.startswith("account_") and x.iloc[0][c] == 0)
+    weight("amount_total", -400)
+    weight(user, 99)
+    weight(account, 100)
+    raw[0, -1] = 300
+    monkeypatch.setattr(lgbm.estimator, "predict", lambda *args, **kwargs: raw)
+    assert list(lgbm.explain_features(x, 3).values()) == [[]]
+    for name in ["n_accounts", "n_lines", "first_digit"]:
+        weight(name, 1)
+    items = next(iter(lgbm.explain_features(x, 3).values()))
+    assert [item["feature"] for item in items] == ["first_digit", "n_accounts", "n_lines"]
+
+
+def test_full_tree_contributions_sum_to_binary_margin(lgbm, holdout_lines):
+    x = lgbm.features(holdout_lines)
+    margin = lgbm.estimator.predict(x, raw_score=True)
+    np.testing.assert_allclose(lgbm.estimator.predict(x, pred_contrib=True).sum(axis=1), margin)
+    np.testing.assert_allclose(1 / (1 + np.exp(-margin)), lgbm.raw_scores(x))
+    scores, features = lgbm.score_with_features(holdout_lines)
+    reasons = lgbm.explain_features(features)
+    pd.testing.assert_frame_equal(scores, lgbm.predict(None, holdout_lines))
+    assert reasons == lgbm.explain(holdout_lines)
+
+
+def test_literal_unknown_training_user_stays_anonymous(split, monkeypatch):
+    train, lines = split
+    model = fit_risk_model(train.assign(user="unknown"), "lgbm", "RT", PARAMS, seed=42)
+    for name, expected in [
+        ("unknown", []),
+        ("new-user", ["Entered by a user not seen in training"]),
+    ]:
+        x = model.features(lines.assign(user=name))
+        raw = np.zeros((len(x), len(x.columns) + 1))
+        raw[:, x.columns.get_loc("user_unknown")] = 1
+        monkeypatch.setattr(model.estimator, "predict", lambda *a, raw=raw, **kw: raw)
+        items = next(iter(model.explain_features(x).values()))
+        assert [i["label"] for i in items] == expected
+
+
+@pytest.mark.parametrize("matrix", [np.array([1]), np.array([[np.nan]]), np.array([[np.inf]])])
+def test_invalid_attribution_matrix_is_refused(lgbm, holdout_lines, monkeypatch, matrix):
+    x = lgbm.features(holdout_lines)
+    raw = matrix if matrix.ndim == 1 else np.full((len(x), len(x.columns) + 1), matrix.item())
+    monkeypatch.setattr(lgbm.estimator, "predict", lambda *a, **kw: raw)
+    with pytest.raises(ValueError, match="contribution matrix"):
+        lgbm.explain_features(x)

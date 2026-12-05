@@ -7,8 +7,8 @@ raises ``KeyError``: a label is never guessed.
 
 FIXED_LABELS = {
     "amount_total": "Entry amount",
-    "amount_log": "Entry amount (log scale)",
-    "amount_pct_in_account": "Amount percentile within its account",
+    "amount_log": "Log of one plus the entry amount",
+    "amount_pct_in_account": "Amount percentile against the reference",
     "first_digit": "First digit of the amount",
     "is_round_100": "Round amount (a multiple of 100)",
     "n_lines": "Number of lines",

@@ -191,12 +191,14 @@ class RiskModel(mlflow.pyfunc.PythonModel):
             coerce_lines(model_input)  # still reject missing columns
             return pd.DataFrame({"posting_id": pd.Series(dtype=object), "score": []})
         x = self.features(model_input)
+        return self._score_features(x)
+
+    def _score_features(self, x):
         raw = self.raw_scores(x)
         if self.family == "iforest":
             low, high = self.bounds
             raw = np.clip((raw - low) / (high - low), 0.0, 1.0)
         return pd.DataFrame({"posting_id": x.index.to_numpy(), "score": raw.astype(float)})
-
 
     def explain(self, lines: pd.DataFrame, top: int = 3) -> dict[str, list[dict] | None]:
         """For each entry, the ``top`` features that raised its score, by posting ID.
@@ -204,8 +206,8 @@ class RiskModel(mlflow.pyfunc.PythonModel):
         LightGBM: native TreeSHAP (``pred_contrib``, the algorithm of shap's TreeExplainer), in
         the model's log-odds space; the bias column is dropped. Only strictly positive
         contributions are kept, largest first (ties by feature name). Each item is
-        ``{"feature", "label", "value", "contribution"}``; ``value`` is an int for the 0/1
-        indicator columns and a float otherwise. An entry nothing raised maps to ``[]``.
+        ``{"feature", "label", "indicator", "value", "contribution"}``; ``value`` is an int for the 0/1
+        indicator columns and a float otherwise. An entry with no displayable upward factor maps to ``[]``.
 
         Isolation forest: every entry maps to ``None`` (no explanation for this model), which is
         not the same as ``[]``. ``predict`` is unchanged and pays no SHAP cost.
@@ -216,9 +218,22 @@ class RiskModel(mlflow.pyfunc.PythonModel):
             coerce_lines(lines)  # still reject missing columns
             return {}
         x = self.features(lines)
+        return self.explain_features(x, top)
+
+    def score_with_features(self, lines: pd.DataFrame):
+        """Return scores alongside the exact features used, for subsequent attribution."""
+        x = self.features(lines)
+        return self._score_features(x), x
+
+    def explain_features(self, x, top=3):
         if self.family != "lgbm":
             return {posting_id: None for posting_id in x.index}
-        contributions = np.asarray(self.estimator.predict(x, pred_contrib=True))[:, :-1]
+        contributions = np.asarray(self.estimator.predict(x, pred_contrib=True))
+        if (
+            contributions.shape != (len(x), len(x.columns) + 1)
+            or not np.isfinite(contributions).all()
+        ):
+            raise ValueError("invalid LightGBM contribution matrix")
         indicators = set(indicator_columns(self.reference, set(self.tiers)))
         columns = list(x.columns)
         out: dict[str, list[dict] | None] = {}
@@ -228,6 +243,8 @@ class RiskModel(mlflow.pyfunc.PythonModel):
                     (column, float(contributions[row, i]))
                     for i, column in enumerate(columns)
                     if contributions[row, i] > 0
+                    and (not column.startswith("user_") or column == "user_unknown")
+                    and (not column.startswith(("account_", "user_")) or x.iat[row, i] == 1)
                 ),
                 key=lambda pair: (-pair[1], pair[0]),
             )[:top]
@@ -235,6 +252,7 @@ class RiskModel(mlflow.pyfunc.PythonModel):
                 {
                     "feature": column,
                     "label": feature_label(column),
+                    "indicator": column in indicators,
                     "value": int(x.iloc[row][column])
                     if column in indicators
                     else float(x.iloc[row][column]),
