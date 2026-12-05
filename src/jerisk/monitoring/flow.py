@@ -47,6 +47,7 @@ import pandas as pd
 import requests
 import sqlalchemy as sa
 import urllib3
+from google.protobuf.json_format import ParseError
 from mlflow.exceptions import MlflowException, RestException
 from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST, ErrorCode
 from mlflow.store.artifact.artifact_repository_registry import get_artifact_repository
@@ -156,8 +157,8 @@ class RegistryTransientAnswer(Exception):
 # or a Content-Length body alike); the ledger download raises ``DownloadInterrupted``, a
 # ``ConnectionError``. requests' ``ContentDecodingError`` is not listed: it is raised for a
 # complete body that does not decode, which is corrupt content. ``RegistryTransientAnswer``:
-# a registry read answered with a transient HTTP status (``REGISTRY_STATUS_TABLE``). A TLS failure other than a disconnect is
-# never transient, whatever wraps it (``_tls_failure``).
+# a registry read answered with a transient HTTP status (``REGISTRY_STATUS_TABLE``). A TLS
+# failure other than a disconnect is never transient, whatever wraps it (``_tls_failure``).
 TRANSIENT_ERRORS = (
     sa.exc.DisconnectionError,
     sa.exc.TimeoutError,
@@ -193,10 +194,14 @@ HTTP_RETRY_STATUSES = (408, 429)  # with every status >= 500, as MLflow retries 
 
 # How a registry read (``_registry_read``) treats the HTTP answer of the tracking server, by its
 # real status; the first row that holds the status wins. ``transient``: nothing is written and
-# the next run asks again. ``registry_denied``. ``not_found``: ``model_missing`` for the version
-# lookup, ``processing_failed`` for any other read. ``registry_unusable``: the configured
-# registry address does not serve this client's request (any other 4xx; a 2xx or 3xx answer
-# the client cannot use, such as a 200 that is not JSON). The README states the same rows.
+# the next run asks again. ``registry_denied``. ``not_found``: ``model_missing`` for the reads
+# that resolve the version (the version lookup and the ``models:/`` repository, whose reads ask
+# for that same version: ``_model_repository``), ``processing_failed`` for the run lookup, a
+# run the registered version names. ``registry_unusable``: the configured registry address
+# does not serve this client's request (any other 4xx; a 2xx or 3xx answer the client cannot
+# use, such as a 200 that is not JSON, or one MLflow accepts but that does not hold the entity
+# asked for: ``_model_version``, ``_tracking_run``, ``_model_repository``). The README states
+# the same rows.
 REGISTRY_STATUS_TABLE = (
     ((401, 403), "registry_denied"),
     ((404,), "not_found"),
@@ -481,6 +486,8 @@ def _registry_read(read: Callable[[], object], missing: str | None = None):
       exception as ``INTERNAL_ERROR`` (``mlflow/store/db/utils.py:189-191``) and serializes it
       with that default class (``mlflow/exceptions.py:104-108``) and status 500
       (``mlflow/server/handlers.py:1444-1447``);
+    - a 200 MLflow accepted but whose JSON has a field of the wrong type (protobuf's
+      ``ParseError``) is ``registry_unusable``;
     - without an HTTP answer: a transient failure propagates as it is (a refused connection
       included: MLflow's transport wrapper keeps the requests error as its implicit
       ``__context__``, ``rest_utils.py:398``); ``RESOURCE_DOES_NOT_EXIST`` from a store read
@@ -509,6 +516,8 @@ def _registry_read(read: Callable[[], object], missing: str | None = None):
             if missing is not None:  # outcome "not_found"
                 raise Unavailable(missing) from exc
             raise
+        if isinstance(exc, ParseError):  # a 200 MLflow accepted but could not parse
+            raise Unavailable("registry_unusable") from exc
         if _is_transient(exc) or not isinstance(exc, MlflowException):
             raise
         if missing is not None and exc.error_code == _MISSING:  # a store read without HTTP
@@ -522,16 +531,50 @@ def _registry_read(read: Callable[[], object], missing: str | None = None):
 
 def _model_version(client: mlflow.MlflowClient, version: str):
     """The registered version (``_registry_read``), with an HTTP 404 answer as
-    ``model_missing``. Anything else that is neither transient nor a refusal is written
+    ``model_missing``. MLflow accepts a 200 whose body is empty or ``200 OK`` as ``{}``
+    (``mlflow/utils/rest_utils.py:451-455``) and ignores unknown keys, which gives an empty
+    version: a version that is not the one asked for, or names no run, is
+    ``registry_unusable``. Anything else that is neither transient nor a refusal is written
     ``processing_failed`` by the pass."""
-    return _registry_read(
+    found = _registry_read(
         lambda: client.get_model_version(REGISTERED_MODEL, version), missing="model_missing"
     )
+    if (
+        found.name != REGISTERED_MODEL
+        or str(found.version) != str(version)
+        or not isinstance(found.run_id, str)
+        or not found.run_id
+    ):
+        raise Unavailable("registry_unusable")
+    return found
 
 
 def _tracking_run(client: mlflow.MlflowClient, run_id: str):
-    """``client.get_run(run_id)`` through ``_registry_read``."""
-    return _registry_read(lambda: client.get_run(run_id))
+    """``client.get_run(run_id)`` through ``_registry_read``; a run that is not the one asked
+    for (an empty answer included, as in ``_model_version``) is ``registry_unusable``."""
+    run = _registry_read(lambda: client.get_run(run_id))
+    if run.info.run_id != run_id:
+        raise Unavailable("registry_unusable")
+    return run
+
+
+def _model_repository(version: str):
+    """The ``models:/`` artifact repository of version ``version``. Building it is a registry
+    read: it resolves the version's download URI (``registered-models/get``,
+    ``model-versions/get-download-uri``), so a 404 means the version is not, or no longer, in
+    the registry: ``model_missing``, as for the version lookup. An empty download URI (a 200
+    ``{}``) is ``registry_unusable``: MLflow would make a local repository of the working
+    directory from it."""
+    repo = _registry_read(
+        lambda: get_artifact_repository(f"models:/{REGISTERED_MODEL}/{version}"),
+        missing="model_missing",
+    )
+    target = repo  # followed down as ``download_keeping_transfer_errors`` does
+    while getattr(target, "repo", None) is not None:
+        target = target.repo
+    if not target.artifact_uri:
+        raise Unavailable("registry_unusable")
+    return repo
 
 
 def load_scoring_model(version: str) -> RiskModel:
@@ -545,11 +588,7 @@ def load_scoring_model(version: str) -> RiskModel:
         # Downloaded here rather than by ``load_model("models:/...")`` so that a failed file
         # transfer keeps its type (``download_keeping_transfer_errors``). The model is fully
         # unpickled in memory once loaded, so its directory can go.
-        # Building a ``models:/`` repository resolves the version's download URI in the registry:
-        # a registry read.
-        repo = _registry_read(
-            lambda: get_artifact_repository(f"models:/{REGISTERED_MODEL}/{version}")
-        )
+        repo = _model_repository(version)
         with tempfile.TemporaryDirectory() as tmp:
             local = download_keeping_transfer_errors(repo, "", tmp)
             return mlflow.pyfunc.load_model(local).unwrap_python_model()

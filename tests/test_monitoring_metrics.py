@@ -7,6 +7,7 @@ fixture; no MLflow server, no Prefect server.
 
 import dataclasses
 import json
+import os
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
@@ -1227,13 +1228,13 @@ class _FakeClient:
     def get_model_version(self, name, version):
         if self.refusal is not None:
             self._refuse(self.refusal, "/api/2.0/mlflow/model-versions/get")
-        return SimpleNamespace(run_id="run-1")
+        return SimpleNamespace(name=name, version=version, run_id="run-1")
 
     def get_run(self, run_id):
         if self.run_refusal is not None:
             self._refuse(self.run_refusal, "/api/2.0/mlflow/runs/get")
         return SimpleNamespace(
-            info=SimpleNamespace(artifact_uri=self.artifact_uri),
+            info=SimpleNamespace(run_id=run_id, artifact_uri=self.artifact_uri),
             data=SimpleNamespace(tags={"code_digest": code_digest(PACKAGE_DIR)}),
         )
 
@@ -2155,20 +2156,64 @@ def test_tls_failure_in_one_bundle_file_is_permanent_despite_a_timeout_in_anothe
 # --- PR #20 round 8 (Codex re-review 6): the registry rule reads the real HTTP status ---------
 
 
+# The registry reads the loaders make, each answered by one scripted endpoint of the module's
+# registry; every other endpoint answers as a healthy MLflow server would.
+_READ_ENDPOINTS = {
+    "version": "/model-versions/get",
+    "run": "/runs/get",
+    "download_uri": "/model-versions/get-download-uri",
+}
+_HEALTHY_ANSWERS = {
+    "/model-versions/get": _VERSION_JSON,
+    "/runs/get": _RUN_JSON,
+    "/model-versions/get-download-uri": b'{"artifact_uri": "http://artifacts.invalid/run-1/m"}',
+    "/registered-models/get": b'{"registered_model": {"name": "je-risk"}}',
+}
+
+
 @pytest.fixture(scope="module")
 def scripted_registry():
-    """One local registry and one real ``MlflowClient`` (no retry) for a whole parametrization.
-    ``answer["next"]`` is the (status, body, content type) of the next request; ``calls``
-    counts requests."""
-    state = {"next": (200, _VERSION_JSON, "application/json"), "calls": 0}
+    """One local registry for a whole parametrization. ``state["endpoint"]`` answers with
+    ``state["next"]`` (status, body, content type); every other endpoint answers healthily.
+    The environment is set per test (``registry_client``), not here, so nothing leaks into
+    later tests."""
+    state = {"endpoint": None, "next": None}
 
     def handle(handler):
-        state["calls"] += 1
-        _answer(handler, *state["next"])
+        path = handler.path.split("?")[0]
+        if state["endpoint"] is not None and path.endswith(state["endpoint"]):
+            _answer(handler, *state["next"])
+            return
+        for endpoint in sorted(_HEALTHY_ANSWERS, key=len, reverse=True):
+            if path.endswith(endpoint):
+                _answer(handler, 200, _HEALTHY_ANSWERS[endpoint], "application/json")
+                return
+        _answer(handler, 404, b"Not Found", "text/plain")
 
-    with pytest.MonkeyPatch.context() as patch, _http_server(handle) as url:
-        patch.setenv("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
-        yield mlflow.MlflowClient(tracking_uri=url, registry_uri=url), state
+    with _http_server(handle) as url:
+        yield url, state
+
+
+@pytest.fixture
+def registry_client(scripted_registry, monkeypatch):
+    """A real ``MlflowClient`` on the module's registry, without retries, for one test."""
+    url, state = scripted_registry
+    monkeypatch.setenv("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", url)
+    monkeypatch.setenv("MLFLOW_REGISTRY_URI", url)
+    state["endpoint"] = state["next"] = None
+    return mlflow.MlflowClient(tracking_uri=url, registry_uri=url), state
+
+
+def _registry_lookup(client, read: str):
+    """The registry read ``read`` as the loaders make it."""
+    from jerisk.monitoring.flow import _model_repository, _model_version, _tracking_run
+
+    if read == "version":
+        return _model_version(client, "1")
+    if read == "run":
+        return _tracking_run(client, "run-1")
+    return _model_repository("1")
 
 
 def _status_body(status: int, form: str) -> tuple[int, bytes, str]:
@@ -2182,35 +2227,132 @@ def _status_body(status: int, form: str) -> tuple[int, bytes, str]:
     return status, json.dumps({"error_code": code, "message": "x"}).encode(), "application/json"
 
 
-_EXHAUSTIVE = [(s, form) for s in range(400, 600) for form in ("plain", "json")] + [(200, "html")]
+# Round 8b, R8-1: 200 answers MLflow accepts or parses but the client cannot use. MLflow turns
+# an empty body and "200 OK" into ``{}`` (``rest_utils.py:451-455``); ``{}`` and unknown keys
+# parse into an empty entity; a known field of the wrong type raises protobuf's ``ParseError``;
+# an entity of another version or run answers a question that was not asked.
+_UNUSABLE_200 = {
+    "html": {r: b"<html><body>Sign in</body></html>" for r in _READ_ENDPOINTS},
+    "empty": {r: b"" for r in _READ_ENDPOINTS},
+    "armeria_ok": {r: b"200 OK" for r in _READ_ENDPOINTS},
+    "empty_json": {r: b"{}" for r in _READ_ENDPOINTS},
+    "unknown_key": {r: b'{"foo": 1}' for r in _READ_ENDPOINTS},
+    "wrong_type": {
+        "version": b'{"model_version": {"run_id": 5}}',
+        "run": b'{"run": 3}',
+        "download_uri": b'{"artifact_uri": 5}',
+    },
+    "other_entity": {
+        "version": json.dumps(
+            {"model_version": {"name": "other-model", "version": "1", "run_id": "run-1"}}
+        ).encode(),
+        "run": _RUN_JSON.replace(b'"run_id": "run-1"', b'"run_id": "run-2"'),
+    },
+}
+_EXHAUSTIVE = [
+    (read, status, form)
+    for read in _READ_ENDPOINTS
+    for status in range(400, 600)
+    for form in ("plain", "json")
+] + [(read, 200, kind) for kind, bodies in _UNUSABLE_200.items() for read in bodies]
 
 
-@pytest.mark.parametrize(("status", "form"), _EXHAUSTIVE, ids=[f"{s}-{f}" for s, f in _EXHAUSTIVE])
-def test_every_registry_status_follows_the_status_table(scripted_registry, status, form):
-    """Round 8: every HTTP status 400-599, in plain text and JSON, plus a 200 that is not JSON,
-    through a real ``MlflowClient`` version lookup, gives exactly what
-    ``REGISTRY_STATUS_TABLE`` says: transient (and the next lookup succeeds),
-    ``registry_denied``, ``model_missing`` for 404, or ``registry_unusable``."""
-    from jerisk.monitoring.flow import _model_version, registry_status_outcome
+@pytest.mark.parametrize(
+    ("read", "status", "form"), _EXHAUSTIVE, ids=[f"{r}-{s}-{f}" for r, s, f in _EXHAUSTIVE]
+)
+def test_every_registry_status_follows_the_status_table(registry_client, read, status, form):
+    """Round 8 and 8b: for each registry read the loaders make (the version lookup, the run
+    lookup, the download URI of the ``models:/`` repository), every HTTP status 400-599 in
+    plain text and JSON, and every 200 the client cannot use, through a real ``MlflowClient``,
+    gives exactly what ``REGISTRY_STATUS_TABLE`` says: transient (and the next read succeeds),
+    ``registry_denied``, ``registry_unusable``, or for 404 ``model_missing`` on the reads that
+    resolve the version and ``processing_failed`` (the error propagates) on the run lookup."""
+    from jerisk.monitoring.flow import registry_status_outcome
 
-    client, state = scripted_registry
-    state["next"] = (
-        (200, b"<html><body>Sign in</body></html>", "text/html")
-        if form == "html"
-        else _status_body(status, form)
-    )
+    client, state = registry_client
+    state["endpoint"] = _READ_ENDPOINTS[read]
+    if status == 200:
+        state["next"] = (200, _UNUSABLE_200[form][read], "text/html")
+    else:
+        state["next"] = _status_body(status, form)
     expected = registry_status_outcome(status)
     with pytest.raises(Exception) as raised:
-        _model_version(client, "1")
+        _registry_lookup(client, read)
     if expected == "transient":
-        assert _is_transient(raised.value), (status, form, raised.value)
-        state["next"] = (200, _VERSION_JSON, "application/json")
-        assert _model_version(client, "1").run_id == "run-1"
+        assert _is_transient(raised.value), (read, status, form, raised.value)
+        state["endpoint"] = None
+        assert _registry_lookup(client, read) is not None
+    elif expected == "not_found" and read == "run":
+        assert not isinstance(raised.value, Unavailable), raised.value
+        assert not _is_transient(raised.value)  # written processing_failed
     else:
         code = "model_missing" if expected == "not_found" else expected
-        assert isinstance(raised.value, Unavailable), (status, form, raised.value)
+        assert isinstance(raised.value, Unavailable), (read, status, form, raised.value)
         assert raised.value.code == code
         assert not _is_transient(raised.value)
+
+
+_RETRIES_AT_IMPORT = os.environ.get("MLFLOW_HTTP_REQUEST_MAX_RETRIES")
+
+
+def test_mlflow_retry_setting_of_the_registry_tests_does_not_leak():
+    """Round 8b, R8-3: the module's shared registry sets no environment of its own; this test
+    runs after the exhaustive one in file order and finds the value the session started with."""
+    assert os.environ.get("MLFLOW_HTTP_REQUEST_MAX_RETRIES") == _RETRIES_AT_IMPORT
+
+
+@pytest.mark.parametrize("read", list(_READ_ENDPOINTS))
+@pytest.mark.parametrize("loader", ["model", "bundle", "holdout"])
+def test_unusable_200_inside_a_loader_is_registry_unusable(monkeypatch, parts, loader, read):
+    """Round 8b, R8-1: a 200 ``{}`` to any registry read a loader makes is ``registry_unusable``
+    at that read, not a crash further on (``get_run(None)`` raised ``TypeError``) and not
+    ``model_invalid`` (an empty download URI would make a local artifact repository of the
+    working directory). Only the scoring model resolves a download URI."""
+    from jerisk.registry import PACKAGE_DIR as package
+
+    if read == "download_uri" and loader != "model":
+        pytest.skip("only load_scoring_model builds a models:/ repository")
+    monkeypatch.setenv("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
+    run = json.loads(_RUN_JSON)
+    run["run"]["data"]["tags"][0]["value"] = code_digest(package)
+    healthy = {**_HEALTHY_ANSWERS, "/runs/get": json.dumps(run).encode()}
+    healthy[_READ_ENDPOINTS[read]] = b"{}"
+
+    def handle(handler):
+        path = handler.path.split("?")[0]
+        for endpoint in sorted(healthy, key=len, reverse=True):
+            if path.endswith(endpoint):
+                _answer(handler, 200, healthy[endpoint], "application/json")
+                return
+        _answer(handler, 404, b"Not Found", "text/plain")
+
+    with _http_server(handle) as url:
+        monkeypatch.setenv("MLFLOW_TRACKING_URI", url)
+        monkeypatch.setenv("MLFLOW_REGISTRY_URI", url)
+        load = {
+            "model": load_scoring_model,
+            "bundle": load_version_bundle,
+            "holdout": lambda version: check_holdout_identity(version, parts[1]),
+        }[loader]
+        with pytest.raises(Unavailable) as raised:
+            load("1")
+    assert raised.value.code == "registry_unusable"
+
+
+def test_flows_service_bounds_mlflow_retries_like_the_api_image():
+    """Round 8b, R8-5: the flows service, which runs the monitoring flow, sets MLflow's retry
+    count and request timeout to the api image's values, so a failing registry read reaches
+    its verdict in seconds. The worker (``monitoring/app.py``) does not read the registry."""
+    import yaml
+
+    root = Path(__file__).resolve().parents[1]
+    words = (root / "docker" / "api.Dockerfile").read_text().split()
+    api = dict(w.split("=", 1) for w in words if w.startswith("MLFLOW_HTTP_"))
+    assert set(api) == {"MLFLOW_HTTP_REQUEST_MAX_RETRIES", "MLFLOW_HTTP_REQUEST_TIMEOUT"}
+    services = yaml.safe_load((root / "docker-compose.yml").read_text())["services"]
+    flows = services["flows"]["environment"]
+    assert {name: flows.get(name) for name in api} == api
+    assert "mlflow" not in (root / "monitoring" / "app.py").read_text().lower()
 
 
 def test_registry_status_table_matches_the_rule():
@@ -2237,17 +2379,18 @@ def _registry_backed_bundle(bundle):
     return load
 
 
-@pytest.mark.parametrize("status", [405, 410])
-def test_registry_405_or_410_is_written_once_and_never_asked_again(
-    engine, stream, run_once, monkeypatch, bundle, status
+@pytest.mark.parametrize(("status", "body"), [(405, b"No"), (410, b"No"), (200, b"{}")])
+def test_unusable_registry_answer_is_written_once_and_never_asked_again(
+    engine, stream, run_once, monkeypatch, bundle, status, body
 ):
-    """Round 8, Codex re-review 6 finding 1: two runs over the same 300-entry window. The
-    first writes ``registry_unusable``; the second makes no registry call at all."""
+    """Round 8, Codex re-review 6 finding 1, and round 8b R8-1 (a 200 ``{}``): two runs over
+    the same 300-entry window. The first writes ``registry_unusable``; the second makes no
+    registry call at all."""
     calls = []
 
     def handle(handler):
         calls.append(handler.path)
-        _answer(handler, status, b"No", "text/plain")
+        _answer(handler, status, body, "text/plain")
 
     with _http_server(handle) as url:
         monkeypatch.setenv("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
