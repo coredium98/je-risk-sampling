@@ -402,9 +402,9 @@ def _rows(engine, table, **where):
         return conn.execute(query).mappings().all()
 
 
-def no_submission(event_id: int) -> None:
+def no_submission(claimed) -> None:
     """``submit_training`` for tests that must never start a training deployment."""
-    pytest.fail(f"unexpected training submission for retraining event {event_id}")
+    pytest.fail(f"unexpected training submission for retraining event {claimed}")
 
 
 @pytest.fixture
