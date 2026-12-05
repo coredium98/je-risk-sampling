@@ -355,7 +355,7 @@ States: `claimed` → `submitted` → `training` → `trained` | `failed`.
 - `claimed`: decided, not yet accepted by Prefect.
 - `submitted`: Prefect returned the flow run (`flow_run_id`, `submitted_at`) of this `attempt`.
 - `training`: a worker owns the event (`started_at`, its own `flow_run_id`, then the MLflow
-  `run_id`).
+  `run_id`, and `registering_at` once it passes its last check before registration).
 - `trained`: the version is registered (`new_version`, `promoted`).
 - `failed`: a literal code is appended to `reasons`.
 
@@ -378,25 +378,35 @@ submits.
   `retraining_claimed_at`). If a version is found, the event becomes `trained` from it, even
   when the worker's own final write was lost. Otherwise:
   - an expired attempt gives `claim_expired`;
-  - a run that ended before any MLflow run was recorded on the event (`submitted`, or
-    `training` with `run_id` empty) is resubmitted with the next attempt: nothing was
-    selected or registered;
-  - a run that ended while `training` with an MLflow run recorded gives `training_lost`.
-- A `failed` event whose last reason is `claim_expired` and that recorded an MLflow run is
-  looked up again while it was claimed less than 24 hours ago. Its worker had passed its first
-  ownership check and may have registered after the expiry was recorded. If a version is
-  found, the event becomes `trained` from it. This is the only way out of `failed`.
+  - a run that ended before the worker passed its last check before registration
+    (`registering_at` empty: `submitted`, or `training` stopped before registering) is
+    resubmitted with the next attempt: nothing was registered;
+  - a run that ended while `training` past that last check gives `training_lost`.
+- A `failed` event whose last reason is `claim_expired`, `training_lost` or
+  `reconciliation_failed`, and that recorded an MLflow run, is looked up again while it was
+  claimed less than 24 hours ago. Its worker had passed its first ownership check and may have
+  registered after the failure was recorded: for example a worker that Prefect marked CRASHED
+  (a lost heartbeat) while it was still registering. If a version is found, the event becomes
+  `trained` from it. This is the only way out of `failed`. If that lookup itself fails with a
+  permanent error, the event gets `registry_lookup_failed`, which is not in that list, so it
+  is not looked up again.
 
 A `submitted` event is left behind when the worker gave it back after a transient failure, or
-when the run ended before it started. A `training` event without an MLflow run is left behind
-when the worker could not give it back, for example during a database outage longer than its
-retries.
+when the run ended before it started. A `training` event that never reached registration is
+left behind when the worker could not write its outcome, for example during a database outage
+longer than its retries: a lost release after a transient error, or a lost `training_failed`
+or `no_released_labels` mark. Such an event is resubmitted, up to 3 attempts, then gets
+`retries_exhausted`; the original cause is then only in the worker's logs.
 
 Each event is reconciled on its own. A transient error (database, MLflow or Prefect
-unreachable, a 5xx, 408 or 429) leaves that event for the next run. Any other error marks that
-event `failed` with `reconciliation_failed` (the error type is logged, never used as a code),
-the other events are still settled, and the run ends Failed once. The next run no longer
-selects that event, so the same error does not fail every run.
+unreachable, a 5xx, 408 or 429) leaves that event for the next run. A permanent error reading
+the flow run state from Prefect (for example a 401 or 403) for an attempt that has not expired
+concerns Prefect, not the event, whose worker may still be running: it is logged, the run ends
+Failed once, and the event is left. The attempt's 60-minute expiry bounds this, so every
+monitoring run until then can end Failed. Any other permanent error marks that event `failed`
+with `reconciliation_failed` (the error type is logged, never used as a code), the other events
+are still settled, and the run ends Failed once. The next run no longer selects that event, so
+the same error does not fail every run.
 
 Attempts: one event is submitted at most 3 times (`MAX_ATTEMPTS`), always with the same
 `claimed_at`, which is the training cutoff. After the third, it is `failed` with
@@ -432,9 +442,11 @@ minutes old (`CLAIM_EXPIRY`). These ages are measured at the claim's own time, r
 database clock under the lock. A failure waits the same 15 minutes as a success, so a failure
 that would repeat is not retried on every window. Failures include `submit_failed`,
 `training_failed`, `no_released_labels`, `claim_expired`, `training_lost`,
-`retries_exhausted` and `reconciliation_failed`. An expired event never blocks, so a training
-run that died without reporting does not stop retraining for good. A claimed window keeps its
-event and is never claimed again.
+`retries_exhausted`, `reconciliation_failed` and `registry_lookup_failed`. An expired event
+never blocks, so a training run that died without reporting does not stop retraining for good.
+A claimed window keeps its event and is never claimed again. One event can block claims for at
+most about 3 hours 15 minutes: 3 attempts of up to 60 minutes each, then the 15-minute cooldown
+after its failure.
 
 Training should finish within 60 minutes of its attempt's submission. A run whose attempt
 expires before its last ownership check registers nothing. A run that passed that check
@@ -445,7 +457,8 @@ version.
 Decision errors: a permanent error while judging a window is recorded once in
 `retraining_decision_errors` as `(window_end, 'decision_failed')`, with a unique index on
 `(window_end, code)`, and the run ends Failed. While that window is still the latest measured
-one, later runs do not trigger and record the reason `window_decision_failed`: like the alert,
+one, later runs do not trigger and log the reason `window_decision_failed` (nothing more is
+written): like the alert,
 the rule never falls back to an older window, so only a newer measured window can trigger. A
 permanent error before any window is identified is
 recorded with `window_end` null, at most once per hour, and every such run ends Failed. A
@@ -511,7 +524,8 @@ ALTER TABLE retraining_events
     ADD COLUMN flow_run_id text,
     ADD COLUMN submitted_at timestamptz,
     ADD COLUMN started_at timestamptz,
-    ADD COLUMN attempt_started_at timestamptz;
+    ADD COLUMN attempt_started_at timestamptz,
+    ADD COLUMN registering_at timestamptz;
 CREATE TABLE retraining_decision_errors (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     occurred_at timestamptz NOT NULL,
