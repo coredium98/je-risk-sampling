@@ -370,52 +370,84 @@ than 408 or 429) marks the event `failed` with `submit_failed`. A connection err
 Reconciliation: every monitoring run first settles the events in progress, then decides, then
 submits.
 
-- Every `claimed` event whose claim has not expired is submitted with its current key. That
-  covers a new claim, a claim whose reply was lost, a submission that failed or whose reply was
-  lost, and a resubmitted attempt.
-- A `submitted` or `training` event whose flow run has ended, or whose claim has expired, is
-  looked up in MLflow by its tags (`retraining_event_id`, `retraining_claimed_at`). If a
-  version is found, the event becomes `trained` from it, even when the worker's own final write
-  was lost. Otherwise:
-  - an expired claim gives `claim_expired`;
-  - a run that ended with the event still `submitted` is resubmitted with the next attempt;
-  - a run that ended while `training` gives `training_lost`.
+- Every `claimed` event whose current attempt has not expired is submitted with its current
+  key. That covers a new claim, a claim whose reply was lost, a submission that failed or whose
+  reply was lost, and a resubmitted attempt.
+- A `submitted` or `training` event whose flow run has ended, or whose current attempt has
+  expired, is looked up in MLflow by its tags (`retraining_event_id`,
+  `retraining_claimed_at`). If a version is found, the event becomes `trained` from it, even
+  when the worker's own final write was lost. Otherwise:
+  - an expired attempt gives `claim_expired`;
+  - a run that ended before any MLflow run was recorded on the event (`submitted`, or
+    `training` with `run_id` empty) is resubmitted with the next attempt: nothing was
+    selected or registered;
+  - a run that ended while `training` with an MLflow run recorded gives `training_lost`.
+- A `failed` event whose last reason is `claim_expired` and that recorded an MLflow run is
+  looked up again while it was claimed less than 24 hours ago. Its worker had passed its first
+  ownership check and may have registered after the expiry was recorded. If a version is
+  found, the event becomes `trained` from it. This is the only way out of `failed`.
 
 A `submitted` event is left behind when the worker gave it back after a transient failure, or
-when the run ended before it started.
+when the run ended before it started. A `training` event without an MLflow run is left behind
+when the worker could not give it back, for example during a database outage longer than its
+retries.
+
+Each event is reconciled on its own. A transient error (database, MLflow or Prefect
+unreachable, a 5xx, 408 or 429) leaves that event for the next run. Any other error marks that
+event `failed` with `reconciliation_failed` (the error type is logged, never used as a code),
+the other events are still settled, and the run ends Failed once. The next run no longer
+selects that event, so the same error does not fail every run.
 
 Attempts: one event is submitted at most 3 times (`MAX_ATTEMPTS`), always with the same
 `claimed_at`, which is the training cutoff. After the third, it is `failed` with
 `retries_exhausted`.
 
+Expiry: each attempt has 60 minutes (`CLAIM_EXPIRY`), counted from its own `submitted_at`.
+Before an attempt is submitted, they are counted from `attempt_started_at`: the claim for
+attempt 1, the resubmission for attempts 2 and 3. Ownership, the checks before registration,
+reconciliation and the cooldown all use this per-attempt expiry. The training cutoff stays
+`claimed_at`.
+
 Ownership: before reading any data, the worker takes the event in one conditional update. The
 event must be `claimed` or `submitted`, with the worker's `claimed_at` and `attempt`, and its
-claim must not have expired by the database clock. Otherwise the worker trains nothing and fails
-with one of these codes:
+current attempt must not have expired by the database clock. Otherwise the worker trains nothing
+and fails with one of these codes:
 
-- `claim_expired`: the claim expired; the event is marked failed if it was still waiting;
+- `claim_expired`: the attempt expired; the event is marked failed if it was still waiting;
 - `retraining_event_already_started`: another run owns or trained it, which covers a rerun
   after a lost final write;
 - `retraining_event_superseded`: another `claimed_at` (a database reset) or attempt;
 - `retraining_event_invalid`: anything else.
 
 The worker checks ownership again once the experiments have selected a run and again just
-before registration. If the check fails, nothing is registered.
+before registration. If the check fails, nothing is registered. Before that last check, a
+transient training error gives the event back to `submitted`, so it is resubmitted, and any
+other error marks it `failed` with `training_failed`. After the last check, a version may
+already be registered, so an error leaves the event `training` and reconciliation settles it
+from the registry: `trained` when the tagged version exists, `training_lost` otherwise.
 
 Cooldown: no window is claimed while a `trained` or `failed` event finished less than 15
-minutes ago, or a `claimed`, `submitted` or `training` event is less than 60 minutes old
-(`CLAIM_EXPIRY`). These ages are measured from the claim's own time, read from the database
-clock under the lock. A failure waits the same 15 minutes as a success, so a failure that would
-repeat is not retried on every window. Failures include `submit_failed`, `training_failed`,
-`no_released_labels`, `claim_expired`, `training_lost` and `retries_exhausted`. An expired event
-never blocks, so a training run that died without reporting does not stop retraining for good.
-A claimed window keeps its event and is never claimed again. Training must finish within 60
-minutes of the claim; a run that is still training after that registers nothing.
+minutes ago, or a `claimed`, `submitted` or `training` event's current attempt is less than 60
+minutes old (`CLAIM_EXPIRY`). These ages are measured at the claim's own time, read from the
+database clock under the lock. A failure waits the same 15 minutes as a success, so a failure
+that would repeat is not retried on every window. Failures include `submit_failed`,
+`training_failed`, `no_released_labels`, `claim_expired`, `training_lost`,
+`retries_exhausted` and `reconciliation_failed`. An expired event never blocks, so a training
+run that died without reporting does not stop retraining for good. A claimed window keeps its
+event and is never claimed again.
+
+Training should finish within 60 minutes of its attempt's submission. A run whose attempt
+expires before its last ownership check registers nothing. A run that passed that check
+registers its version even if the expiry is recorded meanwhile: the event is first `failed`
+with `claim_expired`, then becomes `trained` when the next monitoring run finds the tagged
+version.
 
 Decision errors: a permanent error while judging a window is recorded once in
 `retraining_decision_errors` as `(window_end, 'decision_failed')`, with a unique index on
-`(window_end, code)`, and the run ends Failed. Later runs skip that window and judge the
-previous measured one, or a newer one. A permanent error before any window is identified is
+`(window_end, code)`, and the run ends Failed. While that window is still the latest measured
+one, later runs do not trigger and record the reason `window_decision_failed`: like the alert,
+the rule never falls back to an older window, so only a newer measured window can trigger. A
+permanent error before any window is identified is
 recorded with `window_end` null, at most once per hour, and every such run ends Failed. A
 transient error records nothing and is decided again next run.
 
@@ -459,13 +491,15 @@ ALTER TABLE monitoring_thresholds ALTER COLUMN alerts DROP DEFAULT;
 A volume with the earlier schema (no `indicator_columns`) still needs `docker compose down -v`.
 
 A volume created from `main` before the retraining reconciliation (PR #31) has
-`retraining_events` with only the states `claimed`, `trained` and `failed`, and no
-`retraining_decision_errors` table. The new code reads that table in every retraining decision
-and writes the new columns, so on such a volume the retraining step is expected to fail on every
-monitoring run (not reproduced). Bring the volume up to date once before starting the new
-images, in
-`docker compose exec postgres psql -U jerisk -d jerisk` (checked on 2026-12-05: the result
-matches a fresh `db/init.sql` on Postgres 16):
+`retraining_events` with only the states `claimed`, `trained` and `failed`, none of the new
+columns, and no `retraining_decision_errors` table. On such a volume the retraining step fails on
+every monitoring run: its first query, the reconciliation's read of the events in progress,
+fails with `column retraining_events.attempt does not exist` (SQLSTATE 42703, undefined column,
+a permanent error). The data and performance passes still run first, and only the run ends
+Failed (checked on 2026-12-05 with one `retraining_step` against a throwaway Postgres 16 built
+from `main`'s `db/init.sql`). Bring the volume up to date once before starting the new images,
+in `docker compose exec postgres psql -U jerisk -d jerisk` (checked on 2026-12-05: the result
+matches a fresh `db/init.sql` on Postgres 16, and the same `retraining_step` then completes):
 
 ```sql
 BEGIN;
@@ -476,7 +510,8 @@ ALTER TABLE retraining_events
     ADD COLUMN attempt smallint NOT NULL DEFAULT 1,
     ADD COLUMN flow_run_id text,
     ADD COLUMN submitted_at timestamptz,
-    ADD COLUMN started_at timestamptz;
+    ADD COLUMN started_at timestamptz,
+    ADD COLUMN attempt_started_at timestamptz;
 CREATE TABLE retraining_decision_errors (
     id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     occurred_at timestamptz NOT NULL,
