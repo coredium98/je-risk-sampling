@@ -900,10 +900,16 @@ def test_reconciliation_records_trained_from_the_registry(engine):
 
 
 def test_reconciliation_marks_training_lost(engine):
+    """``training_lost`` needs the worker's final check before registration
+    (``registering_at``): only then may a version have been registered."""
     prefect = FakePrefect()
     event_id = submitted_event(engine, prefect)
     with engine.begin() as conn:
-        conn.execute(tables.retraining_events.update().values(state="training", run_id="r9"))
+        conn.execute(
+            tables.retraining_events.update().values(
+                state="training", run_id="r9", registering_at=NOW
+            )
+        )
     prefect.states["run-1"] = "CRASHED"
     step(engine, prefect, NOW + timedelta(minutes=10))
     row = event(engine, event_id)
@@ -962,6 +968,60 @@ def test_reconciliation_marks_an_expired_submitted_event(engine):
     row = event(engine, event_id)
     assert row["state"] == "failed"
     assert row["reasons"] == ["drift_above_threshold", "claim_expired"]
+
+
+def test_resubmission_that_writes_nothing_is_not_logged_as_resubmitted(engine, monkeypatch, caplog):
+    """Finding M1: the conditional ``resubmit`` may match nothing (a concurrent change); the
+    log then says so instead of announcing the next attempt."""
+    from jerisk.monitoring import flow as flow_module
+
+    prefect = FakePrefect()
+    event_id = submitted_event(engine, prefect)
+    prefect.states["run-1"] = "FAILED"
+    monkeypatch.setattr(flow_module, "resubmit", lambda *args, **kwargs: False)
+    with caplog.at_level("INFO", logger="jerisk.monitoring.flow"):
+        step(engine, prefect, NOW + timedelta(minutes=5))
+    assert "attempt 2 resubmitted" not in caplog.text
+    assert any(
+        r.levelname == "WARNING" and "not resubmitted" in r.getMessage() for r in caplog.records
+    )
+    row = event(engine, event_id)
+    assert (row["state"], row["attempt"]) == ("submitted", 1)
+
+
+def test_permanent_state_read_error_leaves_the_event_and_is_reported_once(engine):
+    """R1 option 2: a permanent error reading the flow run state of a non-expired attempt
+    concerns Prefect, not the event: it is logged, appended to ``errors`` once, and the event
+    is left; once the attempt expires, the usual expiry settles it."""
+    from jerisk.monitoring.flow import reconcile_training
+
+    prefect = FakePrefect()
+    event_id = submitted_event(engine, prefect)
+
+    def denied(flow_run_id):
+        raise http_error(403)
+
+    errors = []
+    reconcile_training(
+        engine,
+        clock=lambda: NOW + timedelta(minutes=5),
+        read_state=denied,
+        find_version=no_version,
+        errors=errors,
+    )
+    assert [type(e) for e in errors] == [httpx.HTTPStatusError]
+    row = event(engine, event_id)
+    assert (row["state"], row["reasons"]) == ("submitted", ["drift_above_threshold"])
+    errors = []
+    reconcile_training(
+        engine,
+        clock=lambda: NOW + CLAIM_EXPIRY,
+        read_state=denied,
+        find_version=no_version,
+        errors=errors,
+    )
+    assert errors == []  # an expired attempt is not read from Prefect
+    assert event(engine, event_id)["reasons"] == ["drift_above_threshold", "claim_expired"]
 
 
 def test_missing_flow_run_counts_as_terminal(engine):
@@ -1760,19 +1820,114 @@ def test_expiry_between_the_last_check_and_registration_ends_trained(training_en
     assert row["reasons"] == ["drift_above_threshold", "claim_expired"]
 
 
+class DeniedPrefect(FakePrefect):
+    """A Prefect API that refuses to read flow runs (a permanent 403)."""
+
+    def state(self, flow_run_id: str) -> str | None:
+        raise http_error(403)
+
+
+def test_permanent_state_read_error_during_registration_ends_trained(training_env, monkeypatch):
+    """R1: a live worker past its final check; one monitoring run whose Prefect state read
+    fails permanently (403) runs meanwhile; the worker registers. The event is not failed by
+    that run, so the worker records ``trained``."""
+    from jerisk.training import flow as training_module
+
+    engine = training_env
+    event_id = claim(engine, W, NOW)
+    seen = {}
+
+    def denied_read_then_registers(data_path, extra, n_trials, *, guard=None, version_tags=None):
+        guard("run-x")
+        guard("run-x", final=True)
+        with pytest.raises(httpx.HTTPStatusError):
+            step(engine, DeniedPrefect(), NOW + timedelta(minutes=5))
+        seen["during"] = dict(event(engine, event_id))
+        return training_module.TrainingOutcome("7", "run-x", True, "", frozenset())
+
+    monkeypatch.setattr(training_module, "_train", denied_read_then_registers)
+    monkeypatch.setattr(training_module, "released_training_lines", fake_lines)
+    retrain(engine, event_id)
+    assert (seen["during"]["state"], seen["during"]["reasons"]) == (
+        "training",
+        ["drift_above_threshold"],
+    )
+    row = event(engine, event_id)
+    assert (row["state"], row["new_version"], row["promoted"]) == ("trained", "7", True)
+    assert row["reasons"] == ["drift_above_threshold"]
+
+
+def test_crashed_worker_past_its_final_check_that_registers_ends_trained(training_env, monkeypatch):
+    """R1: Prefect marks a still-running worker CRASHED after its final check; reconciliation
+    records ``training_lost``, then the worker registers. The late lookup finds the version:
+    ``failed`` -> ``trained``."""
+    from jerisk.monitoring.flow import RegistryOutcome
+    from jerisk.monitoring.rules import RetrainingEventNotClaimed
+    from jerisk.training import flow as training_module
+
+    engine = training_env
+    event_id = claim(engine, W, NOW)
+
+    def crashed_then_registers(data_path, extra, n_trials, *, guard=None, version_tags=None):
+        guard("run-x")
+        guard("run-x", final=True)
+        prefect = FakePrefect()
+        prefect.states[event(engine, event_id)["flow_run_id"]] = "CRASHED"
+        step(engine, prefect, NOW + timedelta(minutes=5))  # no version yet: training_lost
+        return training_module.TrainingOutcome("7", "run-x", True, "", frozenset())
+
+    monkeypatch.setattr(training_module, "_train", crashed_then_registers)
+    monkeypatch.setattr(training_module, "released_training_lines", fake_lines)
+    with pytest.raises(RetrainingEventNotClaimed):
+        retrain(engine, event_id)
+    row = event(engine, event_id)
+    assert (row["state"], row["reasons"]) == ("failed", ["drift_above_threshold", "training_lost"])
+    lookups = []
+
+    def found(eid, claimed_at):
+        lookups.append(eid)
+        return RegistryOutcome("run-x", "7", True)
+
+    step(engine, FakePrefect(), NOW + timedelta(minutes=10), find_version=found)
+    assert lookups == [event_id]
+    row = event(engine, event_id)
+    assert (row["state"], row["new_version"], row["promoted"]) == ("trained", "7", True)
+    assert row["reasons"] == ["drift_above_threshold", "training_lost"]
+
+
+def failed_with_run(engine, window_end, code, *, run_id="run-x"):
+    """A ``failed`` event whose last reason is ``code``, with ``run_id`` set; its id."""
+    with engine.begin() as conn:
+        inserted = conn.execute(
+            tables.retraining_events.insert().values(
+                window_end=window_end,
+                state="claimed",
+                claimed_at=NOW,
+                attempt_started_at=NOW,
+                run_id=run_id,
+                reasons=["drift_above_threshold"],
+            )
+        )
+        event_id = int(inserted.inserted_primary_key[0])
+        assert mark_failed(conn, event_id, code, clock=lambda: NOW)
+    return event_id
+
+
+def test_late_lookup_reasons_are_a_literal_set():
+    assert rules.LATE_LOOKUP_REASONS == ("claim_expired", "training_lost", "reconciliation_failed")
+
+
 def test_expired_lookup_is_bounded_and_needs_an_mlflow_run(engine):
-    """Only ``failed`` events whose last reason is ``claim_expired``, with an MLflow run,
-    claimed within ``EXPIRED_LOOKUP_PERIOD``, are looked up again."""
+    """Only ``failed`` events whose last reason is in ``LATE_LOOKUP_REASONS``, with an MLflow
+    run, claimed within ``EXPIRED_LOOKUP_PERIOD``, are looked up again."""
     from jerisk.monitoring.flow import RegistryOutcome
 
-    e = tables.retraining_events
-    with_run = claim(engine, W, NOW)
-    with engine.begin() as conn:
-        conn.execute(e.update().where(e.c.id == with_run).values(run_id="run-x"))
-        assert mark_failed(conn, with_run, "claim_expired", clock=lambda: NOW)
-    no_run = second_event(engine, state="claimed", flow_run_id=None)
-    with engine.begin() as conn:
-        assert mark_failed(conn, no_run, "claim_expired", clock=lambda: NOW)
+    expired = failed_with_run(engine, W, "claim_expired")
+    lost = failed_with_run(engine, W + timedelta(minutes=5), "training_lost")
+    broken = failed_with_run(engine, W + timedelta(minutes=10), "reconciliation_failed")
+    exhausted = failed_with_run(engine, W + timedelta(minutes=15), "retries_exhausted")
+    closed = failed_with_run(engine, W + timedelta(minutes=20), "registry_lookup_failed")
+    no_run = failed_with_run(engine, W + timedelta(minutes=25), "claim_expired", run_id=None)
     lookups = []
 
     def find(eid, claimed_at):
@@ -1780,34 +1935,44 @@ def test_expired_lookup_is_bounded_and_needs_an_mlflow_run(engine):
 
     late = NOW + rules.EXPIRED_LOOKUP_PERIOD
     step(engine, FakePrefect(), late - timedelta(seconds=1), find_version=find)
-    assert lookups == [with_run]
+    assert lookups == [expired, lost, broken]
     step(engine, FakePrefect(), late, find_version=find)
-    assert lookups == [with_run]
+    assert lookups == [expired, lost, broken]
 
     def found(eid, claimed_at):
         return RegistryOutcome("run-x", "7", False)
 
     step(engine, FakePrefect(), late, find_version=found)  # beyond the bound: never settled
-    assert event(engine, with_run)["state"] == "failed"
-    with engine.begin() as conn:  # another last reason is never moved to trained
-        assert not rules.record_registry_outcome(
+    assert event(engine, expired)["state"] == "failed"
+    outcome = {"run_id": "run-x", "new_version": "7", "promoted": False}
+    with engine.begin() as conn:  # a last reason outside the set is never moved to trained
+        for event_id in (exhausted, closed):
+            assert not rules.record_registry_outcome(
+                conn,
+                event_id,
+                state="failed",
+                attempt=1,
+                last_reasons=rules.LATE_LOOKUP_REASONS,
+                **outcome,
+            )
+        assert rules.record_registry_outcome(
             conn,
-            no_run,
+            lost,
             state="failed",
             attempt=1,
-            run_id="run-x",
-            new_version="7",
-            promoted=False,
-            last_reason="training_lost",
+            last_reasons=rules.LATE_LOOKUP_REASONS,
+            clock=lambda: late,
+            **outcome,
         )
+    assert {event(engine, i)["state"] for i in (exhausted, closed, no_run)} == {"failed"}
+    assert event(engine, lost)["state"] == "trained"
 
 
-def test_permanent_error_in_the_expired_lookup_closes_it(engine):
-    e = tables.retraining_events
-    event_id = claim(engine, W, NOW)
-    with engine.begin() as conn:
-        conn.execute(e.update().where(e.c.id == event_id).values(run_id="run-x"))
-        assert mark_failed(conn, event_id, "claim_expired", clock=lambda: NOW)
+@pytest.mark.parametrize("last_reason", ["claim_expired", "training_lost", "reconciliation_failed"])
+def test_permanent_error_in_the_late_lookup_closes_it(engine, last_reason):
+    """R1: a permanent error in the late lookup closes the event with the literal
+    ``registry_lookup_failed``, outside the looked-up set: one exception, no second lookup."""
+    event_id = failed_with_run(engine, W, last_reason)
     finished_at = event(engine, event_id)["finished_at"]
     lookups = []
 
@@ -1820,7 +1985,7 @@ def test_permanent_error_in_the_expired_lookup_closes_it(engine):
     assert step(engine, FakePrefect(), NOW + timedelta(minutes=10), find_version=broken) is None
     assert lookups == [event_id]
     row = event(engine, event_id)
-    assert row["reasons"] == ["drift_above_threshold", "claim_expired", "reconciliation_failed"]
+    assert row["reasons"] == ["drift_above_threshold", last_reason, "registry_lookup_failed"]
     assert row["finished_at"] == finished_at  # the cooldown is not restarted
 
 
@@ -1846,6 +2011,62 @@ def test_transient_error_during_the_matrix_resubmits(training_env, monkeypatch):
     row = event(engine, event_id)
     assert (row["state"], row["attempt"], to_utc(row["claimed_at"])) == ("submitted", 2, NOW)
     assert [c.attempt for c in prefect.calls] == [2]
+
+
+def test_transient_error_in_the_final_fit_with_its_release_lost_resubmits(
+    training_env, monkeypatch
+):
+    """Finding M3: a transient error after the first check (``run_id`` recorded) but before
+    the final one, with the release lost, registered nothing (``registering_at`` empty): the
+    next monitoring run resubmits the event instead of recording ``training_lost``."""
+    from jerisk.training import flow as training_module
+
+    engine = training_env
+    event_id = claim(engine, W, NOW)
+
+    def final_fit_outage(data_path, extra, n_trials, *, guard=None, version_tags=None):
+        guard("run-x")
+        raise TRANSIENT_DB
+
+    def down(*args, **kwargs):
+        raise TRANSIENT_DB
+
+    monkeypatch.setattr(training_module, "_train", final_fit_outage)
+    monkeypatch.setattr(training_module, "released_training_lines", fake_lines)
+    monkeypatch.setattr(training_module, "release_ownership", down)
+    with pytest.raises(sa.exc.OperationalError):
+        retrain(engine, event_id)
+    row = event(engine, event_id)
+    assert (row["state"], row["run_id"], row["registering_at"]) == ("training", "run-x", None)
+    prefect = FakePrefect()
+    prefect.states[row["flow_run_id"]] = "FAILED"
+    step(engine, prefect, NOW + timedelta(minutes=5))
+    row = event(engine, event_id)
+    assert (row["state"], row["attempt"], row["run_id"]) == ("submitted", 2, None)
+    assert row["reasons"] == ["drift_above_threshold"]
+    assert to_utc(row["claimed_at"]) == NOW
+
+
+def test_final_check_records_registering_at(training_env, monkeypatch):
+    """The final check before registration stamps ``registering_at`` (the worker's clock);
+    the first check does not."""
+    from jerisk.training import flow as training_module
+
+    engine = training_env
+    event_id = claim(engine, W, NOW)
+    stamps = []
+
+    def checks(data_path, extra, n_trials, *, guard=None, version_tags=None):
+        guard("run-x")
+        stamps.append(event(engine, event_id)["registering_at"])
+        guard("run-x", final=True)
+        stamps.append(to_utc(event(engine, event_id)["registering_at"]))
+        return training_module.TrainingOutcome("7", "run-x", False, "", frozenset())
+
+    monkeypatch.setattr(training_module, "_train", checks)
+    monkeypatch.setattr(training_module, "released_training_lines", fake_lines)
+    retrain(engine, event_id)
+    assert stamps == [None, WORKER_AT]
 
 
 def test_sustained_outage_resubmits_with_the_same_cutoff(training_env, monkeypatch):
@@ -2166,6 +2387,11 @@ def test_pg_per_attempt_expiry_and_the_expired_lookup(pg):
         assert rules.resubmit(conn, event_id, "submitted", 1, clock=lambda: minutes(55))
         assert take_ownership(conn, event_id, base, 2, "run-2", clock=lambda: minutes(65))
         assert rules.confirm_ownership(conn, event_id, "run-2", "run-x", clock=lambda: minutes(65))
+        assert rules.read_event(conn, event_id).registering_at is None
+        assert rules.confirm_ownership(
+            conn, event_id, "run-2", "run-x", final=True, clock=lambda: minutes(66)
+        )
+        assert to_utc(rules.read_event(conn, event_id).registering_at) == minutes(66)
         assert event_id in [b.id for b in rules.blocking_events(conn, minutes(70))]
         assert event_id not in [b.id for b in rules.blocking_events(conn, minutes(115))]
         assert mark_failed(
@@ -2177,17 +2403,47 @@ def test_pg_per_attempt_expiry_and_the_expired_lookup(pg):
         assert event_id not in [r.id for r in later]
         outcome = {"run_id": "run-x", "new_version": "7", "promoted": False}
         assert not rules.record_registry_outcome(
-            conn, event_id, state="failed", attempt=2, last_reason="training_lost", **outcome
+            conn, event_id, state="failed", attempt=2, last_reasons=("training_lost",), **outcome
         )
+        lost = conn.execute(
+            tables.retraining_events.insert().values(
+                window_end=minutes(5),
+                state="training",
+                claimed_at=base,
+                attempt_started_at=base,
+                run_id="run-y",
+                reasons=["drift_above_threshold"],
+            )
+        ).inserted_primary_key[0]
+        assert mark_failed(
+            conn, lost, "training_lost", states=("training",), clock=lambda: minutes(116)
+        )
+        found = rules.expired_registrations(conn, clock=lambda: minutes(120))
+        assert {event_id, lost} <= {r.id for r in found}
+        assert mark_failed(
+            conn,
+            lost,
+            "registry_lookup_failed",
+            states=("failed",),
+            last_reasons=rules.LATE_LOOKUP_REASONS,
+            clock=lambda: minutes(121),
+        )
+        found = rules.expired_registrations(conn, clock=lambda: minutes(122))
+        assert lost not in [r.id for r in found]
         assert rules.record_registry_outcome(
             conn,
             event_id,
             state="failed",
             attempt=2,
-            last_reason="claim_expired",
+            last_reasons=rules.LATE_LOOKUP_REASONS,
             clock=lambda: minutes(120),
             **outcome,
         )
     row = event(engine, event_id)
     assert (row["state"], row["new_version"]) == ("trained", "7")
     assert row["reasons"] == ["drift_above_threshold", "claim_expired"]
+    assert event(engine, lost)["reasons"] == [
+        "drift_above_threshold",
+        "training_lost",
+        "registry_lookup_failed",
+    ]

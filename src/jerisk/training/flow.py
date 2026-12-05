@@ -564,16 +564,17 @@ def _retrain(
 
     Registration: once the matrix has selected its run, and again just before registration
     (``guard(..., final=True)``), the worker checks it still owns the event and records the
-    MLflow run on it (``confirm_ownership``); if not, nothing is registered and
-    ``retraining_event_superseded`` is raised. The run and the registered version are tagged
-    ``retraining_event_id`` and ``retraining_claimed_at``, so the monitoring flow can find the
-    version if the final write is lost.
+    MLflow run on it (``confirm_ownership``; the last check also stamps ``registering_at``); if
+    not, nothing is registered and ``retraining_event_superseded`` is raised. The run and the
+    registered version are tagged ``retraining_event_id`` and ``retraining_claimed_at``, so the
+    monitoring flow can find the version if the final write is lost.
 
     Training errors, all re-raised:
 
     - before the last check, a transient error (``_is_transient``) gives the event back
-      (``release_ownership``), so the monitoring flow resubmits the next attempt; any other
-      error marks it ``failed`` with ``training_failed``;
+      (``release_ownership``), so the monitoring flow resubmits the next attempt (also when
+      that release is lost: ``registering_at`` is still empty); any other error marks it
+      ``failed`` with ``training_failed``;
     - once the last check has passed, a version may already be registered, so the event is
       left ``training`` whatever the error: the monitoring flow records ``trained`` from the
       tagged version, or ``training_lost`` when there is none.
@@ -644,7 +645,8 @@ def _retrain(
     def guard(run_id: str, *, final: bool = False) -> None:
         nonlocal registering
         confirmed = write_retrying_once(
-            engine, lambda conn: confirm_ownership(conn, event_id, own, run_id, clock=clock)
+            engine,
+            lambda conn: confirm_ownership(conn, event_id, own, run_id, final=final, clock=clock),
         )
         if not confirmed:
             logger.warning("retraining event %d: ownership lost, not registering", event_id)

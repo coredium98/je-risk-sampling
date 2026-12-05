@@ -94,12 +94,12 @@ from jerisk.monitoring.metrics import (
     window_features,
 )
 from jerisk.monitoring.rules import (
-    CLAIM_EXPIRED,
     CLAIM_EXPIRY,
     CLAIMED,
     CLAIMED_AT_TAG,
     EVENT_TAG,
     FAILED,
+    LATE_LOOKUP_REASONS,
     MAX_ATTEMPTS,
     SUBMITTED,
     TRAINING,
@@ -1417,17 +1417,19 @@ def _reconcile_isolated(
     e,
     settle: Callable[[], None],
     *,
+    code: str,
     clock,
     errors: list,
-    last_reason: str | None = None,
+    last_reasons: tuple[str, ...] | None = None,
 ) -> None:
     """``settle()`` for one event, so that one event's error never stops the others.
 
     A transient error (``_is_dependency_transient``) leaves the event for the next run. Any
-    other error marks the event ``failed`` with the literal code ``reconciliation_failed``,
-    conditional on the state and attempt read (and ``last_reason``, when given), logs the
+    other error marks the event ``failed`` with ``code``, the literal its caller writes
+    (``reconciliation_failed``, or ``registry_lookup_failed`` for the late registry lookup),
+    conditional on the state and attempt read (and ``last_reasons``, when given), logs the
     error type, and is appended to ``errors``, so the run ends Failed once. A later run no
-    longer selects the event, so the same error fails one run only.
+    longer selects the event for that step, so the same error fails one run only.
     """
     try:
         settle()
@@ -1440,9 +1442,10 @@ def _reconcile_isolated(
             )
             return
         logger.error(
-            "retraining event %d: reconciliation failed permanently (%s); marking it failed",
+            "retraining event %d: reconciliation failed permanently (%s); marking it failed (%s)",
             e.id,
             type(exc).__name__,
+            code,
             exc_info=exc,
         )
         errors.append(exc)
@@ -1452,17 +1455,15 @@ def _reconcile_isolated(
                 lambda conn: mark_failed(
                     conn,
                     e.id,
-                    "reconciliation_failed",
+                    code,
                     states=(e.state,),
                     attempt=e.attempt,
-                    last_reason=last_reason,
+                    last_reasons=last_reasons,
                     clock=clock,
                 ),
             )
         except Exception:
-            logger.exception(
-                "retraining event %d could not be marked failed (reconciliation_failed)", e.id
-            )
+            logger.exception("retraining event %d could not be marked failed (%s)", e.id, code)
 
 
 def _settle_training(
@@ -1472,13 +1473,32 @@ def _settle_training(
     clock,
     read_state: Callable[[str], str | None],
     find_version: Callable[[int, datetime], RegistryOutcome | None],
+    errors: list,
 ) -> None:
     """``reconcile_training`` for one ``submitted`` or ``training`` event."""
     with engine.connect() as conn:
         expired = is_expired(conn, expiry_anchor(e), clock)
-    running = not expired and e.flow_run_id is not None
-    if running and not _flow_run_terminal(read_state(e.flow_run_id)):
-        return
+    if not expired and e.flow_run_id is not None:
+        try:
+            state = read_state(e.flow_run_id)
+        except Exception as exc:
+            if _is_dependency_transient(exc):
+                raise  # left for the next run by _reconcile_isolated
+            # The error concerns Prefect, not the event, whose worker may be alive: the event
+            # is left, and its attempt's expiry bounds how long.
+            logger.error(
+                "retraining event %d: flow run %s state unreadable (%s); left %s until its "
+                "attempt expires",
+                e.id,
+                e.flow_run_id,
+                type(exc).__name__,
+                e.state,
+                exc_info=exc,
+            )
+            errors.append(exc)
+            return
+        if not _flow_run_terminal(state):
+            return
     found = find_version(e.id, to_utc(e.claimed_at))
     if found is not None:
         done = write_retrying_once(
@@ -1496,16 +1516,24 @@ def _settle_training(
         )
         logger.info("retraining event %d recorded trained from the registry: %s", e.id, done)
         return
-    # No MLflow run recorded: the worker never passed its first ownership check, so nothing
-    # was selected or registered and the attempt can be run again.
-    restartable = e.state == SUBMITTED or e.run_id is None
+    # The worker never passed its final check before registration (``registering_at``
+    # empty), so nothing was registered and the attempt can be run again.
+    restartable = e.registering_at is None
     if expired:
         code = "claim_expired"
     elif restartable and e.attempt < MAX_ATTEMPTS:
-        write_retrying_once(
+        done = write_retrying_once(
             engine, lambda conn: resubmit(conn, e.id, e.state, e.attempt, clock=clock)
         )
-        logger.info("retraining event %d: attempt %d resubmitted", e.id, e.attempt + 1)
+        if done:
+            logger.info("retraining event %d: attempt %d resubmitted", e.id, e.attempt + 1)
+        else:
+            logger.warning(
+                "retraining event %d: attempt %d not resubmitted (the event changed since it "
+                "was read); settled again next run",
+                e.id,
+                e.attempt + 1,
+            )
         return
     elif restartable:
         code = "retries_exhausted"
@@ -1527,7 +1555,8 @@ def _settle_expired_registration(
     clock,
     find_version: Callable[[int, datetime], RegistryOutcome | None],
 ) -> None:
-    """``reconcile_training`` for one ``failed``/``claim_expired`` event with an MLflow run."""
+    """``reconcile_training`` for one ``failed`` event with an MLflow run and a last reason in
+    ``LATE_LOOKUP_REASONS``."""
     found = find_version(e.id, to_utc(e.claimed_at))
     if found is None:
         return
@@ -1541,14 +1570,16 @@ def _settle_expired_registration(
             run_id=found.run_id,
             new_version=found.version,
             promoted=found.promoted,
-            last_reason=CLAIM_EXPIRED,
+            last_reasons=LATE_LOOKUP_REASONS,
             clock=clock,
         ),
     )
     logger.warning(
-        "retraining event %d registered version %s after its claim expired; recorded trained: %s",
+        "retraining event %d registered version %s after it was marked failed (%s); "
+        "recorded trained: %s",
         e.id,
         found.version,
+        e.reasons[-1],
         done,
     )
 
@@ -1571,17 +1602,25 @@ def reconcile_training(
     - found: the event is ``trained`` from that version (``run_id``, ``new_version``,
       ``promoted``), whatever happened to the worker's own final write;
     - else, an expired attempt: ``failed`` with ``claim_expired``;
-    - else, no MLflow run recorded (``submitted``: released by the worker after a transient
-      failure, or never started; ``training`` with ``run_id`` null: the worker stopped before
-      its first ownership check, its release lost): resubmitted with the next attempt
-      (``resubmit``), or ``failed`` with ``retries_exhausted`` after ``MAX_ATTEMPTS``;
-    - else (``training`` with an MLflow run, the run ended): ``failed`` with ``training_lost``.
+    - else, the worker never passed its final check before registration (``registering_at``
+      null: ``submitted``, released by the worker after a transient failure or never started;
+      ``training``, the worker stopped before registering, its release lost): resubmitted with
+      the next attempt (``resubmit``), or ``failed`` with ``retries_exhausted`` after
+      ``MAX_ATTEMPTS``;
+    - else (``training`` past the final check, the run ended): ``failed`` with
+      ``training_lost``.
 
-    Then every ``failed`` event whose last reason is ``claim_expired`` and that recorded an
+    A permanent error reading a non-expired attempt's flow run state concerns Prefect, not the
+    event: it is logged and appended to ``errors`` once, and the event is left (its attempt's
+    expiry bounds this). A transient one leaves the event for the next run.
+
+    Then every ``failed`` event whose last reason is in ``LATE_LOOKUP_REASONS``
+    (``claim_expired``, ``training_lost``, ``reconciliation_failed``) and that recorded an
     MLflow run, claimed within ``EXPIRED_LOOKUP_PERIOD`` (``expired_registrations``), is looked
-    up again: its worker may have registered after the expiry was recorded. A version found
+    up again: its worker may have registered after the failure was recorded. A version found
     moves it ``failed`` -> ``trained`` (``record_registry_outcome``, conditional on that state,
-    attempt and last reason).
+    attempt and last reasons). A permanent error in that lookup closes the event with
+    ``registry_lookup_failed``, which is not in the set, so it is not looked up again.
 
     A running or queued flow run is left alone. Every update is conditional on the state and
     attempt read here, so a worker that moves the event meanwhile wins. Each event is settled
@@ -1595,8 +1634,14 @@ def reconcile_training(
             engine,
             e,
             lambda e=e: _settle_training(
-                engine, e, clock=clock, read_state=read_state, find_version=find_version
+                engine,
+                e,
+                clock=clock,
+                read_state=read_state,
+                find_version=find_version,
+                errors=errors,
             ),
+            code="reconciliation_failed",
             clock=clock,
             errors=errors,
         )
@@ -1607,9 +1652,10 @@ def reconcile_training(
             lambda e=e: _settle_expired_registration(
                 engine, e, clock=clock, find_version=find_version
             ),
+            code="registry_lookup_failed",
             clock=clock,
             errors=errors,
-            last_reason=CLAIM_EXPIRED,
+            last_reasons=LATE_LOOKUP_REASONS,
         )
 
 
@@ -1698,6 +1744,7 @@ def reconcile_submissions(
             engine,
             e,
             lambda e=e: _submit_claimed(engine, e, submit, clock=clock, errors=errors),
+            code="reconciliation_failed",
             clock=clock,
             errors=errors,
         )

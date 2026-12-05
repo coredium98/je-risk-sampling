@@ -34,8 +34,9 @@ the flow run of this ``attempt``) -> ``training`` (a worker owns the event) -> `
 ``failed``. A worker owns an event only for its ``claimed_at`` and ``attempt`` and only while
 its attempt has not expired; the monitoring flow reconciles the other cases
 (``jerisk.monitoring.flow.retraining_step``). ``failed`` is final except for one case: an
-event failed with ``claim_expired`` after its worker passed its last ownership check becomes
-``trained`` when reconciliation finds its registered version (``record_registry_outcome``).
+event failed with a reason in ``LATE_LOOKUP_REASONS`` (``claim_expired``, ``training_lost``,
+``reconciliation_failed``) whose worker had recorded an MLflow run becomes ``trained`` when
+reconciliation finds its registered version (``record_registry_outcome``).
 
 Training data: ``released_training_lines`` rebuilds the stored entries whose ground truth was
 released by the event's ``claimed_at``, one row per stored line, with the entry's label and
@@ -68,9 +69,9 @@ ALERT_PREVIOUS_WINDOW = timedelta(minutes=5)
 COOLDOWN = timedelta(minutes=15)
 CLAIM_EXPIRY = timedelta(minutes=60)
 MAX_ATTEMPTS = 3  # submissions of one event, the first included
-# A failed event whose last reason is claim_expired and that recorded an MLflow run is looked
-# up in the registry again while it was claimed less than this long ago (a worker past its
-# last ownership check may still register its version).
+# A failed event whose last reason is in LATE_LOOKUP_REASONS and that recorded an MLflow run
+# is looked up in the registry again while it was claimed less than this long ago (a worker
+# past its last ownership check may still register its version).
 EXPIRED_LOOKUP_PERIOD = timedelta(hours=24)
 # pg_advisory_xact_lock key serialising claims across monitoring runs ("jerisk" in ASCII).
 CLAIM_LOCK_KEY = 0x6A657269736B
@@ -87,6 +88,10 @@ CLAIMED, SUBMITTED, TRAINING, TRAINED, FAILED = (
 ACTIVE = (CLAIMED, SUBMITTED, TRAINING)
 DECISION_FAILED = "decision_failed"
 CLAIM_EXPIRED = "claim_expired"
+# Last reasons of a failed event whose worker may still have registered a version: the late
+# registry lookup (expired_registrations) covers them. Its own permanent failure writes
+# "registry_lookup_failed", which is not in this set, so an event is not looked up forever.
+LATE_LOOKUP_REASONS = (CLAIM_EXPIRED, "training_lost", "reconciliation_failed")
 UNKNOWN_MODEL_VERSION = "unknown"  # jerisk.monitoring.flow.UNKNOWN_MODEL_VERSION
 LINE_COLUMNS = [*TRAINING_COLUMNS, "label", "marking"]
 # Tags identifying a retraining on its MLflow run and registered version.
@@ -474,9 +479,10 @@ def active_events(conn: Connection) -> list:
 
 
 def expired_registrations(conn: Connection, clock: Clock = None) -> list:
-    """``failed`` events whose last reason is ``claim_expired`` and that recorded an MLflow
-    run (their worker passed its first ownership check, so it may have registered after the
-    expiry), claimed less than ``EXPIRED_LOOKUP_PERIOD`` ago; oldest first."""
+    """``failed`` events whose last reason is in ``LATE_LOOKUP_REASONS`` and that recorded an
+    MLflow run (their worker passed its first ownership check, so it may have passed its final
+    one and registered after the failure was recorded), claimed less than
+    ``EXPIRED_LOOKUP_PERIOD`` ago; oldest first."""
     e = t.retraining_events
     at = reference_time(conn, clock)
     return conn.execute(
@@ -485,7 +491,7 @@ def expired_registrations(conn: Connection, clock: Clock = None) -> list:
             e.c.state == FAILED,
             e.c.run_id.is_not(None),
             e.c.claimed_at > at - EXPIRED_LOOKUP_PERIOD,
-            _last_reason(conn) == CLAIM_EXPIRED,
+            _last_reason(conn).in_(LATE_LOOKUP_REASONS),
         )
         .order_by(e.c.id)
     ).all()
@@ -576,16 +582,29 @@ def refusal_code(
 
 
 def confirm_ownership(
-    conn: Connection, event_id: int, flow_run_id: str, run_id: str, *, clock: Clock = None
+    conn: Connection,
+    event_id: int,
+    flow_run_id: str,
+    run_id: str,
+    *,
+    final: bool = False,
+    clock: Clock = None,
 ) -> bool:
     """Record the MLflow run on the event if this worker still owns it: ``training``, its own
-    ``flow_run_id``, attempt not expired. False otherwise (nothing may be registered)."""
+    ``flow_run_id``, attempt not expired. False otherwise (nothing may be registered).
+
+    ``final``: the last check before registration; it also stamps ``registering_at``, so
+    reconciliation knows a version may have been registered. Without it, an event whose run
+    ended registered nothing and can be resubmitted (``resubmit``)."""
     e = t.retraining_events
+    values = {"run_id": run_id}
+    if final:
+        values["registering_at"] = _clock_value(conn, clock)
     return _update(
         conn,
         event_id,
         [e.c.state == TRAINING, e.c.flow_run_id == flow_run_id, _not_expired(conn, clock)],
-        run_id=run_id,
+        **values,
     )
 
 
@@ -638,18 +657,19 @@ def record_registry_outcome(
     run_id: str,
     new_version: str,
     promoted: bool,
-    last_reason: str | None = None,
+    last_reasons: tuple[str, ...] | None = None,
     clock: Clock = None,
 ) -> bool:
     """Reconciliation: ``state`` -> ``trained`` from a registered version found in MLflow,
-    if the event is still in ``state`` at ``attempt`` (and, when given, its last reason is
-    ``last_reason``). This is the only transition out of ``failed``: reconciliation uses it
-    with ``state="failed"`` and ``last_reason="claim_expired"`` only (``expired_registrations``).
+    if the event is still in ``state`` at ``attempt`` (and, when given, its last reason is one
+    of ``last_reasons``). This is the only transition out of ``failed``: reconciliation uses it
+    with ``state="failed"`` and ``last_reasons=LATE_LOOKUP_REASONS`` only
+    (``expired_registrations``).
     """
     e = t.retraining_events
     where = [e.c.state == state, e.c.attempt == attempt]
-    if last_reason is not None:
-        where.append(_last_reason(conn) == last_reason)
+    if last_reasons is not None:
+        where.append(_last_reason(conn).in_(last_reasons))
     return _update(
         conn,
         event_id,
@@ -666,20 +686,24 @@ def resubmit(
     conn: Connection, event_id: int, state: str, attempt: int, *, clock: Clock = None
 ) -> bool:
     """Reconciliation: a ``submitted`` or ``training`` event, still in ``state`` at
-    ``attempt`` and with no MLflow run recorded (nothing was selected or registered), whose
-    run ended goes back to ``claimed`` with the next attempt. ``claimed_at`` (the cutoff) is
-    kept; ``attempt_started_at`` is the reference time, the new attempt's expiry anchor."""
+    ``attempt`` and whose worker never passed its final check before registration
+    (``registering_at`` empty: nothing was registered), whose run ended goes back to
+    ``claimed`` with the next attempt. ``claimed_at`` (the cutoff) is kept;
+    ``attempt_started_at`` is the reference time, the new attempt's expiry anchor; ``run_id``
+    (an MLflow run selected but not registered) and ``flow_run_id`` are cleared, so a worker
+    still running that attempt is refused at its next check."""
     e = t.retraining_events
     if state not in (SUBMITTED, TRAINING):
         raise ValueError(f"cannot resubmit a {state} event")
     return _update(
         conn,
         event_id,
-        [e.c.state == state, e.c.attempt == attempt, e.c.run_id.is_(None)],
+        [e.c.state == state, e.c.attempt == attempt, e.c.registering_at.is_(None)],
         state=CLAIMED,
         attempt=attempt + 1,
         attempt_started_at=_clock_value(conn, clock),
         flow_run_id=None,
+        run_id=None,
         submitted_at=None,
         started_at=None,
     )
@@ -693,11 +717,11 @@ def mark_failed(
     states: tuple[str, ...] = (CLAIMED,),
     attempt: int | None = None,
     flow_run_id: str | None = None,
-    last_reason: str | None = None,
+    last_reasons: tuple[str, ...] | None = None,
     clock: Clock = None,
 ) -> bool:
     """Move an event in one of ``states`` (and at ``attempt`` / owned by ``flow_run_id`` /
-    with the last reason ``last_reason`` when given) to ``failed``, appending the literal
+    with its last reason in ``last_reasons`` when given) to ``failed``, appending the literal
     ``code`` to its reasons; False otherwise. ``finished_at`` comes from the claim's clock; an
     event already ``failed`` keeps its ``finished_at``, so its cooldown does not restart."""
     e = t.retraining_events
@@ -706,8 +730,8 @@ def mark_failed(
         where.append(e.c.attempt == attempt)
     if flow_run_id is not None:
         where.append(e.c.flow_run_id == flow_run_id)
-    if last_reason is not None:
-        where.append(_last_reason(conn) == last_reason)
+    if last_reasons is not None:
+        where.append(_last_reason(conn).in_(last_reasons))
     row = conn.execute(sa.select(e.c.state, e.c.reasons).where(e.c.id == event_id, *where)).first()
     if row is None:
         return False
