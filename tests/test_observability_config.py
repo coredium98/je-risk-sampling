@@ -385,8 +385,12 @@ def test_retraining_alert_is_linked_to_the_events_panel(rules):
     assert data["datasourceUid"] == POSTGRES_UID
     assert rule["condition"] == condition["refId"]
     assert condition["model"]["expression"] == "$A > 0"
-    assert "FROM retraining_events" in data["model"]["rawSql"]
-    assert "AS triggered" in data["model"]["rawSql"]
+    sql = data["model"]["rawSql"]
+    assert "FROM retraining_events" in sql
+    assert "AS triggered" in sql
+    assert "state = 'failed'" in sql
+    assert "finished_at" in sql
+    assert sql.count("interval '10 minutes'") == 2
 
 
 def test_population_queries_exclude_unknown_except_in_window_status():
