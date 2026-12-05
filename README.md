@@ -4,7 +4,11 @@ The goal: an MLOps system that will score journal entries for audit risk, build 
 
 ## Problem
 
-_To be completed._
+An audit team can score every journal entry in a ledger, but inspecting the supporting documents for each entry takes staff time. If the team can examine K entries, which selection gives it the best chance of finding an exception worth investigating? This project compares three ways to spend the same review budget: a random selection, conventional journal entry tests (JET), and a model that ranks entries by risk.
+
+The benchmark uses the DIB synthetic general ledger. The 2023 entries supply training data and a separate holdout; the simulator replays 2024 in posting order. Success is measured by top-K hit rate: the share of selected entries carrying the generator’s anomaly label. A default budget of 1% makes the methods comparable. In **Build a sample**, the auditor can change K to suit the engagement objective and the time available. [Data attribution](#data-attribution) · [Evaluation design](docs/field-journal.md?plain=1#L16-L45)
+
+A high score gives the auditor a reason to request evidence. For example, an unusual posting date warrants checking the transaction against the invoice and the period in which the goods were received. Conclusions depend on that work and apply to the items examined. A change in the wider ledger population also deserves investigation: the system monitors drift and restricts retraining to released audit outcomes. [PCAOB AS 1105, paragraphs .22–.27](https://pcaobus.org/oversight/standards/auditing-standards/details/AS1105) · [Retraining](#retraining)
 
 ## Architecture
 
@@ -136,7 +140,22 @@ _To be completed._
 
 ## Results
 
-_To be completed._
+At the same review budget, LightGBM with entry and contextual features returned about **39 more labelled anomalies per 100 entries reviewed** than JET on the synthetic 2023 holdout. That is the difference between two hit rates, scaled to 100 reviews. The actual budget was 102 of 10,213 entries. The evaluation averages over ties at the selection boundary. [Experiment record](docs/field-journal.md?plain=1#L16-L45) · [Top-K calculation](src/jerisk/evaluation/topk.py)
+
+| Method | Hit rate at K | Recall at K | PR-AUC |
+|---|---:|---:|---:|
+| Random baseline | 0.0083 | 0.0100 | 0.0083 |
+| JET rules | 0.2165 | 0.2598 | 0.1419 |
+| Isolation Forest, R+T | 0.1078 | 0.1294 | 0.0767 |
+| LightGBM, R | 0.4020 | 0.4824 | 0.2537 |
+| **LightGBM, R+T (selected)** | **0.6078** | **0.7294** | **0.6495** |
+| LightGBM, R+T+J (excluded for leakage) | 0.6667 | 0.8000 | 0.7911 |
+
+R describes the entry, including its amount percentile against the account reference. T adds timing, including the entry hour and the delay between document and posting dates. J includes flags from the tests used to generate the labels. Including J gave the highest hit rate, but agreement with those rules is circular evidence. Selection used cross-validated hit rate among eligible ML runs, with PR-AUC breaking ties. The frozen holdout was used for final reporting. Reloading the selected model from MLflow reproduced the 0.6078 hit rate. Isolation Forest learned its scores without labels and ranked below JET. The random PR-AUC cell reports label prevalence as the no-skill reference. [Field journal](docs/field-journal.md?plain=1#L23-L63)
+
+In the 2024 drift evaluation, from late April to December, no clean 600-entry window exceeded the calibrated drift threshold; every evaluated window with 30% injection did. The separate first-digit test flagged 8 of 63 unmodified windows (12.7%), above the 5% limit specified before the study. It remains visible on the dashboard without triggering an alert. [Drift and first-digit studies](#monitoring) · [Threshold decision](https://github.com/coredium98/je-risk-sampling/pull/24)
+
+These results show how well the ranking recovers anomalies produced by this generator. They establish no fraud-detection rate for client ledgers. An engagement trial would need independently investigated outcomes from multiple periods, including entries outside the top K, and a comparison against existing selection procedures at the same budget. The frontend risk bands are demonstration thresholds; engagement use would require calibration. In a live check on the full Compose stack on 2026-12-05, drift was switched on at 10:33 UTC. The 10:35 window crossed its threshold (drift share 13.6% against 9.1%), the manipulation alert fired and a retraining event was claimed at 10:39. Training took about seven minutes, the event ended `trained` on its first attempt, and the promotion gate promoted the retrained model as version 2. [Retraining](#retraining)
 
 ## Monitoring screenshots
 
@@ -153,6 +172,22 @@ Roles:
 Review rule, adopted after PR #1: no PR is reviewed only by its author, and no PR is merged before an agent review **and** Zacharie's approval. PR #1 was merged without independent teammate review or recorded GitHub approval (only Claude's own internal review ran) — a recorded exception (see `docs/field-journal.md`, 2026-12-03, and [PR #1](https://github.com/coredium98/je-risk-sampling/pull/1)). GitHub states that "pull request authors cannot approve their own pull requests"; every PR here is opened from Zacharie's account `coredium98`, so Zacharie, acting from that account, cannot use GitHub's Approve. His approval is recorded as his own comment ("Approved — Zacharie") on the PR. Squash merges are disabled.
 
 Solo work was approved by the instructor. Zacharie is the only human on the team.
+
+### Reflection
+
+When I decided to treat Claude and Codex as two teammates, I underestimated how much of my time would go into the handoff between them. I had to decide what evidence would change my mind, read what the reviewer had actually reproduced, and send the work back when the answer fell short. A fix could take a few minutes to explain and still mean another push, another CI run and another review. The timing comparison on PR #30 captures a real part of that cost. [CI timings](https://github.com/coredium98/je-risk-sampling/pull/30#issuecomment-7433544516)
+
+The first-digit decision felt familiar to me as a CPA. When our audit team receives an alert, my first question is whether the evidence warrants asking the client about the entries. If I do follow up, I should be able to explain why I selected them. We had set a limit on how often unmodified traffic could trigger an alert. Once the study missed that limit, I kept the chart and withheld the alert. I could defend showing an auditor a change in the population. I could not defend asking the client to explain every crossing on the strength of that study. [First-digit decision](https://github.com/coredium98/je-risk-sampling/pull/24)
+
+I would use cross-review again. What I would change is the first handoff: I would ask the author and reviewer to agree on the observation that distinguishes success from failure before either declares a fix complete. On retraining, “the worker ran” answers a different question from “the registry promoted this version.” With a client, I would want the same discipline in the working paper: which entry we selected, why we selected it, what support we examined, and how that evidence affected our conclusion. [Retraining re-review](https://github.com/coredium98/je-risk-sampling/pull/31#issuecomment-7435341813)
+
+## Exploration findings
+
+**An independent reproduction changed the review outcome.** On the retraining PR, Codex created two claims an hour apart, then ran the worker wrappers sequentially with a stand-in for fitting. Both reached the fit. This gave the team a concrete acceptance test: the expired worker had to refuse the old claim even if the workers never ran at the same time. [Original reproduction](https://github.com/coredium98/je-risk-sampling/pull/31#issuecomment-7434021502)
+
+**Turnaround depended on the whole CI run.** When the team parallelized CI, the first warm-cache monitoring image built in 26 seconds. Building and testing that image together still took 330 seconds, up from 234 seconds in the serial baseline. Yet the required verdict arrived in 11 minutes 56 seconds, down from 20 minutes 2 seconds. The last figure measures what the next reviewer was waiting for. [Measured CI runs](https://github.com/coredium98/je-risk-sampling/pull/30#issuecomment-7433544516)
+
+**Review roles followed the change.** On PR #31, Codex first reviewed Claude’s implementation, then wrote the fixes requested in its own re-review. Claude reviewed that specific fix commit, and Zacharie recorded the final approval. With a shared GitHub account, the commit, review comments and approval together show who challenged whose work. The PR author field alone would miss that handoff. [Fix report](https://github.com/coredium98/je-risk-sampling/pull/31#issuecomment-7435482601) · [Claude’s review](https://github.com/coredium98/je-risk-sampling/pull/31#issuecomment-7435585513) · [Zacharie’s approval](https://github.com/coredium98/je-risk-sampling/pull/31#issuecomment-7435719146)
 
 ## Data attribution
 
