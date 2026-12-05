@@ -308,8 +308,9 @@ be calibrated, the row is written once as `unavailable` with its reason: the hol
 (for example `holdout_mismatch`), `threshold_unavailable` when the calibration refuses the
 holdout's amounts, or `processing_failed` for an unexpected error (the run then ends
 **Failed**, as above). Only a transient failure is retried. Every later window of that version
-has an `unavailable` digit status (`threshold_unavailable`) and keeps its drift and performance
-passes; other versions are not affected. A digit profile in the bundle that is not nine finite
+with at least 300 entries has an `unavailable` digit status (`threshold_unavailable`) and keeps
+its drift and performance passes (a smaller window stays `insufficient_data`, as above); other
+versions are not affected. A digit profile in the bundle that is not nine finite
 non-negative shares summing to one is refused when the bundle is loaded (`bundle_invalid`).
 
 The study behind this decision (2026-12-04, full DIB data) observed a year-over-year shift in
