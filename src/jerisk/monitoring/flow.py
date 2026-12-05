@@ -170,8 +170,12 @@ def _is_transient_database_error(exc: BaseException) -> bool:
 
     Transient: a connection SQLAlchemy invalidated (a DBAPI disconnect), a SQLSTATE in
     ``TRANSIENT_SQLSTATE_CLASSES`` or ``TRANSIENT_SQLSTATES``, or an ``OperationalError`` /
-    ``InterfaceError`` that carries no SQLSTATE at all: psycopg sets none when the server never
-    answered (connection refused, reset or timed out before a session existed). The SQLSTATE is
+    ``InterfaceError`` that carries no SQLSTATE at all: psycopg sets none when no session was
+    established, whether the server never answered (refused, reset, timed out) or refused the
+    connection (a wrong password or a missing database also arrive this way). It is retried
+    because, without a connection, nothing can be written, not even an ``unavailable`` row; a
+    configuration error therefore shows as the same error on every run, not as a recorded
+    window. The SQLSTATE is
     read from the driver error (``orig.sqlstate``, psycopg 3), never from a message.
     """
     if not isinstance(exc, sa.exc.DBAPIError):

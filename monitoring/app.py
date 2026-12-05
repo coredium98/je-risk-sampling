@@ -313,8 +313,12 @@ TRANSIENT_SQLSTATES = ("57P01", "57P02", "57P03", "40001", "40P01")
 def _is_transient_database_error(exc: BaseException) -> bool:
     """True for a SQLAlchemy driver error that may clear on its own: a connection SQLAlchemy
     marked invalidated (a disconnect), a SQLSTATE listed above, or an ``OperationalError`` or
-    ``InterfaceError`` without any SQLSTATE (the client never reached the server). Decided on
-    the error's type, flag and ``orig.sqlstate`` only, never on a message."""
+    ``InterfaceError`` without any SQLSTATE: psycopg sets none when no session was established,
+    whether the server was unreachable or refused the connection (a wrong password or a missing
+    database also arrive this way). Such a failure is retried because, without a connection,
+    nothing can be written, not even an ``unavailable`` row; a configuration error therefore
+    shows as the same error logged on every run, not as a recorded window. Decided on the
+    error's type, flag and ``orig.sqlstate`` only, never on a message."""
     if not isinstance(exc, sa.exc.DBAPIError):
         return False
     if exc.connection_invalidated:
