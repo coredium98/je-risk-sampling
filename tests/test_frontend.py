@@ -395,6 +395,94 @@ def test_malformed_success_response_shows_unavailable_banner(body):
     assert not re.search(r"\d%", response.text.split("<main")[1].split("<form")[0])
 
 
+def contribution(label="Entry amount", value=1500.5, amount=0.8, feature="amount_total"):
+    return {
+        "feature": feature,
+        "label": label,
+        "indicator": feature.startswith(("user_", "is_")),
+        "value": value,
+        "contribution": amount,
+    }
+
+
+def with_contributions(contributions, user_factors_withheld=False):
+    body = {"posting_id": "JE-1", "score": 0.9, "band": "high", "model_version": "v1"}
+    if contributions is not ...:
+        body["contributions"] = contributions
+    if isinstance(contributions, list):
+        body["user_factors_withheld"] = user_factors_withheld
+    return score_api(body)
+
+
+def test_contributions_are_listed_in_words():
+    items = [
+        contribution(),
+        contribution("Round amount (a multiple of 100)", 1, 0.5, "is_round_100"),
+        contribution("Entered on a weekday", 0, 0.2, "is_weekend"),
+    ]
+    html = post_form(with_contributions(items), VALID_FORM).text
+    assert "Selected upward factors" in html
+    assert "Entry amount: 1,500.5" in html
+    assert "Round amount (a multiple of 100): yes" in html
+    assert "Entered on a weekday" in html
+    assert "Entered on a weekday: no" not in html
+    assert (
+        "These factors increased the model’s score relative to its baseline. Other factors can offset them."
+        in html
+    )
+
+
+def test_empty_contributions_say_nothing_raised_the_score():
+    html = post_form(with_contributions([]), VALID_FORM).text
+    assert "Selected upward factors" in html and "No upward factors available to display." in html
+    assert "Model explanation (SHAP)" not in html
+
+
+@pytest.mark.parametrize("contributions", [None, ...], ids=["null", "absent"])
+def test_no_contributions_shows_nothing_about_explanations(contributions):
+    html = post_form(with_contributions(contributions), VALID_FORM).text
+    assert "Risk score" in html
+    assert "Selected upward factors" not in html and "SHAP" not in html
+    assert ("scaled ranking score" in html) == (contributions is None)
+
+
+def test_training_user_factor_is_rejected_by_frontend():
+    items = [contribution("Entered by user <script>x</script>\n", 1, 0.3, "user_<script>")]
+    response = post_form(with_contributions(items), VALID_FORM)
+    assert UNAVAILABLE in response.text
+    assert 'id="result-title"' not in response.text
+
+
+def test_withheld_user_factor_is_disclosed_without_an_identity():
+    html = post_form(with_contributions([contribution()], True), VALID_FORM).text
+    assert "Factors specific to the entry's user are not shown." in html
+
+
+@pytest.mark.parametrize(
+    "contributions",
+    [
+        [contribution()] * 4,
+        [contribution(amount=-0.1)],
+        [contribution(amount=0)],
+        [contribution(value=True)],
+        [contribution(amount=True)],
+        [contribution(amount="0.5")],
+        [contribution(value=10**309)],
+        [{"feature": "amount_total", "value": 1.0, "contribution": 0.5}],
+        [contribution(label="")],
+        [contribution(label=7)],
+        ["junk"],
+        {"label": "x"},
+        "junk",
+    ],
+)
+def test_malformed_contributions_show_unavailable_banner(contributions):
+    response = post_form(with_contributions(contributions), VALID_FORM)
+    assert response.status_code == 200
+    assert UNAVAILABLE in response.text
+    assert 'id="result-title"' not in response.text
+
+
 def test_310_digit_account_is_sent_to_the_api_not_a_server_error(app_with_contract_stub):
     seen = []
 
@@ -690,3 +778,11 @@ def test_feedback_reason_maxlength():
         .post("/feedback", data={"reason": "Retained"})
     )
     assert re.search(r'<textarea[^>]*maxlength="1000"', page.text)
+
+
+def test_factor_values_preserve_units_and_numeric_one():
+    from app import shown_value
+
+    assert shown_value("amount_pct_in_account", 0.975) == "97.5%"
+    assert shown_value("posting_hour", 2) == "02:00"
+    assert shown_value("n_lines", 1) == "1"

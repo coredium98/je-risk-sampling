@@ -23,6 +23,7 @@ DEFAULT_API_URL = "http://api:8000"
 TIMEOUT_SECONDS = 5.0
 HEADER_FIELDS = ("posting_id", "posting_date", "document_date", "entered_date", "user", "text")
 BAND_LABELS = {"low": "Low risk", "review": "Review", "high": "High risk"}
+MAX_CONTRIBUTIONS = 3
 LINE_KEYS = ("gl_account", "amount", "cd_flag", "tax_rate")
 DEFAULT_LINES = [
     {"gl_account": "", "amount": "", "cd_flag": "D", "tax_rate": "0"},
@@ -96,6 +97,51 @@ def _is_score(value) -> bool:
     is_number = isinstance(value, int | float) and not isinstance(value, bool)
     # Range first: math.isfinite(10**309) raises OverflowError converting it to float.
     return is_number and 0 <= value <= 1 and math.isfinite(value)
+
+
+def _is_number(value) -> bool:
+    is_number = isinstance(value, int | float) and not isinstance(value, bool)
+    try:
+        return is_number and math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def shown_value(feature: str, value: float, indicator: bool = False) -> str | None:
+    """A positive indicator or a number in words; zero indicators already use fact labels."""
+    if indicator:
+        return "yes" if value == 1 else None
+    if feature == "amount_pct_in_account":
+        return f"{value:.1%}"
+    if feature == "posting_hour":
+        return f"{int(value):02d}:00"
+    return f"{value:,.2f}".rstrip("0").rstrip(".")
+
+
+def valid_contributions(raw) -> list[dict] | None:
+    """The ``contributions`` of a 200 answer: ``None`` (absent or null) or at most 3 items, each
+    with a label, a number and a positive contribution; anything else is unavailable."""
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or len(raw) > MAX_CONTRIBUTIONS:
+        raise ServiceUnavailable
+    shown = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ServiceUnavailable
+        feature, label = item.get("feature"), item.get("label")
+        value, contribution = item.get("value"), item.get("contribution")
+        if not (isinstance(feature, str) and isinstance(label, str) and label.strip()):
+            raise ServiceUnavailable
+        if feature.startswith("user_") and feature != "user_unknown":
+            raise ServiceUnavailable
+        if not (_is_number(value) and _is_number(contribution) and contribution > 0):
+            raise ServiceUnavailable
+        indicator = item.get("indicator")
+        if type(indicator) is not bool or (indicator and value not in (0, 1)):
+            raise ServiceUnavailable
+        shown.append({"label": label, "value": shown_value(feature, value, indicator)})
+    return shown
 
 
 def valid_paper(body) -> dict:
@@ -178,16 +224,23 @@ def create_app(api_url: str | None = None, transport: httpx.BaseTransport | None
         posting_id = body["posting_id"]
         if not isinstance(posting_id, str) or not posting_id.strip():
             raise ServiceUnavailable
+        contributions = valid_contributions(body.get("contributions"))
+        user_factors_withheld = body.get("user_factors_withheld", False)
+        if isinstance(body.get("contributions"), list) and type(user_factors_withheld) is not bool:
+            raise ServiceUnavailable
         return {
             "posting_id": posting_id,
             "score": float(value),
             "band": band,
             "model_version": body.get("model_version"),
+            "has_explanation_field": "contributions" in body,
+            "contributions": contributions,
+            "user_factors_withheld": user_factors_withheld,
         }
 
     def score(payload: dict) -> tuple[dict | None, list[dict]]:
         try:
-            response = http.post("/score", json=payload)
+            response = http.post("/score", params={"explain": "true"}, json=payload)
         except httpx.HTTPError:
             raise ServiceUnavailable from None
         if response.status_code == 503:

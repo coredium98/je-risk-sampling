@@ -39,6 +39,20 @@
   <section class="result" aria-labelledby="result-title">
     <h2 id="result-title">Risk score</h2>
     <p><strong>{{ result.percent }}</strong> &mdash; {{ result.label }}</p>
+    {% if result.contributions is not none %}
+      <h3>Selected upward factors</h3>
+      {% if result.contributions %}
+        <ol id="contributions">
+          {% for item in result.contributions %}<li>{{ item.label|visible }}{% if item.value is not none %}: {{ item.value }}{% endif %}</li>{% endfor %}
+        </ol>
+        <p class="small">These factors increased the model’s score relative to its baseline. Other factors can offset them.</p>
+      {% else %}
+        <p>No upward factors available to display.</p>
+      {% endif %}
+      {% if result.user_factors_withheld %}<p>Factors specific to the entry's user are not shown.</p>{% endif %}
+    {% elif result.has_explanation_field %}
+      <p class="small">Isolation Forest provides a scaled ranking score. Feature contributions are unavailable.</p>
+    {% endif %}
     {% if result.model_version %}<p class="small">Model version {{ result.model_version }}</p>{% endif %}
     {% with posting_id=result.posting_id, reason="" %}{% include "feedback_form.html" %}{% endwith %}
   </section>

@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import mlflow
+import numpy as np
 import pandas as pd
 import pytest
 import sqlalchemy as sa
@@ -178,7 +179,176 @@ def rows(database_url: str, table: str, posting_id: str) -> list:
 
 def test_score_valid_entry(client):
     r = client.post("/score", json=VALID)
-    assert r.status_code == 200 and 0 <= r.json()["score"] <= 1
+    body = r.json()
+    assert r.status_code == 200 and 0 <= body["score"] <= 1
+    assert "contributions" not in body
+
+
+def test_score_returns_positive_contributions(client):
+    body = client.post("/score?explain=true", json=VALID).json()
+    contributions = body["contributions"]
+    assert isinstance(contributions, list) and len(contributions) <= 3
+    values = [c["contribution"] for c in contributions]
+    assert all(v > 0 for v in values) and values == sorted(values, reverse=True)
+    assert all(
+        set(c) == {"feature", "label", "indicator", "value", "contribution"} for c in contributions
+    )
+    assert all(c["label"] for c in contributions)
+
+
+def test_contributions_are_not_stored(client, database_url):
+    client.post("/score?explain=true", json=VALID)
+    engine = sa.create_engine(database_url)
+    with engine.connect() as conn:
+        columns = [
+            column["name"]
+            for table in sa.inspect(conn).get_table_names()
+            for column in sa.inspect(conn).get_columns(table)
+        ]
+    engine.dispose()
+    assert not any("contribution" in name for name in columns)
+
+
+def test_incapable_package_keeps_previous_version(registry, rt_model, monkeypatch):
+    from jerisk.api.model_holder import ModelHolder
+
+    previous = register(rt_model)
+    holder = ModelHolder(60)
+    assert holder.refresh()
+    register(ConstantModel(0.5))
+    monkeypatch.setattr(ConstantModel, "explain_features", None)
+    assert not holder.refresh()
+    assert holder.version == previous
+
+
+def test_incapable_package_is_downloaded_and_counted_once(registry, rt_model, monkeypatch):
+    from prometheus_client import CollectorRegistry
+
+    from jerisk.api.model_holder import ModelHolder
+
+    previous = register(rt_model)
+    holder = ModelHolder(60, registry=CollectorRegistry())
+    assert holder.refresh()
+    register(ConstantModel(0.5))
+    monkeypatch.setattr(ConstantModel, "explain_features", None)
+    original_load = mlflow.pyfunc.load_model
+    loads = 0
+
+    def counted_load(*args, **kwargs):
+        nonlocal loads
+        loads += 1
+        return original_load(*args, **kwargs)
+
+    monkeypatch.setattr(mlflow.pyfunc, "load_model", counted_load)
+    assert not holder.refresh()
+    assert not holder.refresh()
+    assert loads == 1
+    assert holder.refresh_failures._value.get() == 1
+    assert holder.version == previous
+
+
+def test_score_form_uses_reloaded_model(client):
+    import httpx
+    from test_frontend import VALID_FORM, make_app, post_form
+
+    answers = []
+
+    def forward(request):
+        response = client.request(request.method, str(request.url), content=request.content)
+        if request.url.path == "/score":
+            assert request.url.params["explain"] == "true"
+            answers.append(response.json())
+        return httpx.Response(response.status_code, json=response.json())
+
+    page = post_form(make_app(forward), VALID_FORM)
+    assert page.status_code == 200
+    assert len(answers) == 1
+    body = answers[0]
+    assert body["contributions"]
+    assert "Selected upward factors" in page.text
+    assert f"Model version {body['model_version']}" in page.text
+    for factor in body["contributions"]:
+        assert factor["label"] in page.text
+        assert str(factor["contribution"]) not in page.text
+
+
+def test_training_user_identity_is_withheld_through_score_page(client, rt_model, monkeypatch):
+    import httpx
+    from lightgbm import LGBMClassifier
+    from test_frontend import make_app, make_form, post_form
+
+    original_predict = LGBMClassifier.predict
+
+    def controlled_predict(estimator, features, *args, **kwargs):
+        if not kwargs.get("pred_contrib"):
+            return original_predict(estimator, features, *args, **kwargs)
+        raw = np.zeros((len(features), len(features.columns) + 1))
+        private_feature = next(
+            column
+            for column in features.columns
+            if column.startswith("user_")
+            and column != "user_unknown"
+            and features.iloc[0][column] == 1
+        )
+        raw[:, features.columns.get_loc(private_feature)] = 100
+        raw[:, features.columns.get_loc("n_lines")] = 1
+        return raw
+
+    monkeypatch.setattr(LGBMClassifier, "predict", controlled_predict)
+    body = client.post("/score?explain=true", json=VALID).json()
+    assert body["user_factors_withheld"] is True
+    public_factors = json.dumps(body["contributions"])
+    assert all(name not in public_factors for name in rt_model.reference.users)
+    assert not any(
+        item["feature"].startswith("user_") and item["feature"] != "user_unknown"
+        for item in body["contributions"]
+    )
+
+    def forward(request):
+        response = client.request(request.method, str(request.url), content=request.content)
+        return httpx.Response(response.status_code, json=response.json())
+
+    form = make_form(
+        ("3400", "100.00", "D", "0"),
+        ("1600", "100.00", "C", "0"),
+        posting_id="t-page",
+        posting_date="2024-03-05",
+        document_date="2024-03-05",
+        entered_date="2024-03-05T10:00",
+        user="David",
+    )
+    page = post_form(make_app(forward), form)
+    result = page.text.split('<section class="result"', 1)[1].split("</section>", 1)[0]
+    assert "Factors specific to the entry's user are not shown." in result
+    assert all(name not in result for name in rt_model.reference.users)
+
+
+def test_contributions_are_null_for_an_isolation_forest(registry, make_client, sample_ledger):
+    train, _holdout, _ = holdout_split(split_by_year(sample_ledger)[0])
+    register(fit_risk_model(train, "iforest", "RT", {}, seed=42))
+    body = make_client().post("/score?explain=true", json=VALID).json()
+    assert 0 <= body["score"] <= 1 and body["contributions"] is None
+
+
+def test_an_explain_failure_is_not_swallowed(client, monkeypatch, database_url):
+    def boom(self, lines, top=3):
+        raise RuntimeError("explain broke")
+
+    monkeypatch.setattr("jerisk.training.risk_model.RiskModel.explain_features", boom)
+    assert "contributions" not in client.post("/score", json=VALID).json()
+    with pytest.raises(RuntimeError, match="explain broke"):
+        client.post("/score?explain=true", json=VALID)
+    engine = sa.create_engine(database_url)
+    with engine.connect() as conn:
+        assert conn.scalar(sa.select(sa.func.count()).select_from(db.predictions)) == 1
+    engine.dispose()
+
+
+def test_invalid_explanation_option(client_no_model):
+    response = client_no_model.post("/score?explain=maybe", json=VALID)
+    assert response.status_code == 422
+    issue = response.json()["errors"][0]
+    assert (issue["code"], issue["field"]) == ("field_invalid", "explain")
 
 
 def test_posting_id_generated_when_omitted(client):
@@ -958,3 +1128,30 @@ def test_duplicate_keys_rejected(client, path, raw):
     assert [(e["code"], e["field"]) for e in response.json()["errors"]] == [
         ("field_invalid", "body")
     ]
+
+
+def test_swap_between_prediction_and_attribution_keeps_one_model(
+    registry, rt_model, database_url, monkeypatch
+):
+    from jerisk.api.model_holder import ModelHolder
+    from jerisk.training.risk_model import RiskModel
+
+    version = register(rt_model)
+    holder = ModelHolder(60)
+    with TestClient(create_app(database_url=database_url, holder=holder)) as api:
+        wait_until(lambda: is_ready(api))
+        expected = api.post("/score?explain=true", json=VALID).json()
+        replacement = register(ConstantModel(0.77))
+        original = RiskModel.explain_features
+
+        def swap_then_explain(model, features):
+            assert holder.refresh() and holder.version == replacement
+            return original(model, features)
+
+        monkeypatch.setattr(RiskModel, "explain_features", swap_then_explain)
+        observed = api.post("/score?explain=true", json=VALID).json()
+        assert expected["contributions"] and expected["model_version"] == version
+        assert observed == expected
+        following = api.post("/score?explain=true", json=VALID).json()
+        assert following["model_version"] == replacement
+        assert following["score"] == 0.77 and following["contributions"] is None

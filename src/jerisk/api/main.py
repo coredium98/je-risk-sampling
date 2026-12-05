@@ -4,9 +4,12 @@ Endpoints:
 
 - ``POST /score``: validates one entry (``schemas.JournalEntryIn``, then the Task 1b serving
   rules), scores it, stores the raw entry and the prediction, and answers
-  ``{"posting_id", "score", "band", "model_version"}``. Validation failures answer 422 with the
-  contract body ``{"errors": [{"code", "field", "message"}]}``; no served model answers 503
-  ``{"code": "model_not_ready", "detail": "model not ready"}``.
+  ``{"posting_id", "score", "band", "model_version", "contributions"}``. ``contributions`` holds
+  up to 3 positive TreeSHAP contributions (log-odds, ``{"feature", "label", "indicator", "value",
+  "contribution"}``) when requested with ``?explain=true``. No eligible upward factors gives
+  ``[]``. Isolation Forest gives ``null``; ordinary requests omit the field. Validation failures
+  answer 422 with the contract body ``{"errors": [{"code", "field", "message"}]}``; no
+  served model answers 503 ``{"code": "model_not_ready", "detail": "model not ready"}``.
 - ``POST /feedback``: append an accept/overrule decision and reason for a scored posting ID.
   Answers 201 after commit, 404 for an unknown posting ID or 422 for invalid input.
 - ``POST /sample``: Build-a-sample mode (``jerisk.sampling.working_paper``). The body
@@ -58,6 +61,7 @@ from starlette.concurrency import run_in_threadpool
 from jerisk.api import db
 from jerisk.api.model_holder import ModelHolder
 from jerisk.api.schemas import (
+    ContributionOut,
     EntryRejected,
     FeedbackIn,
     HealthOut,
@@ -256,7 +260,7 @@ def create_app(
         conflict = error("posting_id_conflict", "posting_id", str(exc))
         return JSONResponse(status_code=409, content={"errors": [conflict]})
 
-    def score_entry(entry: JournalEntryIn) -> ScoreOut | None:
+    def score_entry(entry: JournalEntryIn, explain: bool) -> ScoreOut | None:
         posting_id = entry.posting_id or f"api-{uuid.uuid4()}"
         header, lines = entry_record(entry, posting_id)
         frame = db.ledger_lines(header, lines)
@@ -268,29 +272,45 @@ def create_app(
         if served is None:
             return None
         start = time.perf_counter()
-        out = served.model.predict(frame)
+        contributions = None
+        if explain:
+            model = served.model.unwrap_python_model()
+            out, features = model.score_with_features(frame)
+        else:
+            out = served.model.predict(frame)
         latency_ms = (time.perf_counter() - start) * 1000
+        if explain:
+            explanation = model.explain_features(features)[posting_id]
+            if explanation.factors is not None:
+                contributions = [ContributionOut(**item) for item in explanation.factors]
         score = float(out.loc[out["posting_id"] == posting_id, "score"].iloc[0])
+        result_fields = {
+            "posting_id": posting_id,
+            "score": score,
+            "band": band_for(score),
+            "model_version": served.version,
+        }
+        if explain:
+            result_fields["contributions"] = contributions
+            if explanation.factors is not None:
+                result_fields["user_factors_withheld"] = explanation.user_factors_withheld
+        result = ScoreOut(**result_fields)
         db.store_scoring(engine, posting_id, header, lines, served.version, score, latency_ms)
-        return ScoreOut(
-            posting_id=posting_id,
-            score=score,
-            band=band_for(score),
-            model_version=served.version,
-        )
+        return result
 
     @app.exception_handler(EntryRejected)
     async def on_entry_rejected(request: Request, exc: EntryRejected):
         return JSONResponse(status_code=422, content={"errors": exc.errors})
 
-    def parse_and_score(raw: bytes) -> ScoreOut | None:
-        return score_entry(parse_entry(raw))
+    def parse_and_score(raw: bytes, explain: bool) -> ScoreOut | None:
+        return score_entry(parse_entry(raw), explain)
 
     # The body is read raw and validated by ``parse_entry`` (exact decimals, contract errors for
     # undecodable bodies) rather than by FastAPI's float-based JSON parsing.
     @app.post(
         SCORE_PATH,
         response_model=ScoreOut,
+        response_model_exclude_unset=True,
         openapi_extra={
             "requestBody": {
                 "required": True,
@@ -303,8 +323,10 @@ def create_app(
             503: {"description": "Model not ready"},
         },
     )
-    async def score(request: Request):
-        result = await run_in_threadpool(parse_and_score, await request.body())
+    async def score(request: Request, explain: str = "false"):
+        if explain not in {"true", "false"}:
+            raise EntryRejected([error("field_invalid", "explain", "Use true or false.")])
+        result = await run_in_threadpool(parse_and_score, await request.body(), explain == "true")
         if result is None:
             return JSONResponse(status_code=503, content=NOT_READY)
         return result

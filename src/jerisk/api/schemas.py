@@ -285,11 +285,31 @@ class SampleIn(BaseModel):
         return value
 
 
+class ContributionOut(BaseModel):
+    """One feature that raised a score: its TreeSHAP contribution, in log-odds (not a percent)."""
+
+    feature: str
+    label: str
+    indicator: bool
+    value: float = Field(allow_inf_nan=False)
+    contribution: float = Field(gt=0, allow_inf_nan=False)
+
+
 class ScoreOut(BaseModel):
+    """Up to three displayable upward factors in descending order when requested.
+
+    An empty list means none qualified. Null means the requested model family has no
+    attributions. The field is unset when no explanation was requested. For supported
+    explanations, ``user_factors_withheld`` says whether a private user factor was in the raw
+    top list.
+    """
+
     posting_id: str
     score: float
     band: Literal["low", "review", "high"]
     model_version: str
+    contributions: Annotated[list[ContributionOut], Field(max_length=3)] | None = None
+    user_factors_withheld: bool | None = None
 
 
 class HealthOut(BaseModel):
