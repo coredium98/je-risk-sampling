@@ -2,7 +2,7 @@
   "id": null,
   "uid": "je-risk-population",
   "title": "Population monitoring",
-  "description": "Scored journal entries in closed five-minute windows, by model version.",
+  "description": "Request rate, latency and error rate of the model API (Prometheus) above scored journal entries in closed five-minute windows, by model version (drift and performance, Postgres).",
   "tags": [
     "je-risk",
     "population-monitoring"
@@ -27,13 +27,221 @@
   "links": [],
   "panels": [
     {
+      "id": 8,
+      "type": "row",
+      "title": "API traffic",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "panels": []
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Request rate",
+      "description": "Requests per second to the model API, by endpoint and status (Prometheus scrapes and health probes included).",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 8,
+        "x": 0,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "custom": {},
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum by (endpoint, status) (rate(api_requests_total[$__rate_interval]))",
+          "legendFormat": "{{endpoint}} {{status}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Latency p50 / p95",
+      "description": "Request latency quantiles from api_request_latency_seconds, by endpoint. The red line is the 1 s p95 threshold of the API degraded alert, which watches /score.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 8,
+        "x": 8,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.50, sum by (le, endpoint) (rate(api_request_latency_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "p50 {{endpoint}}",
+          "range": true,
+          "editorMode": "code"
+        },
+        {
+          "refId": "B",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "histogram_quantile(0.95, sum by (le, endpoint) (rate(api_request_latency_seconds_bucket[$__rate_interval])))",
+          "legendFormat": "p95 {{endpoint}}",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Error rate",
+      "description": "Share of /score responses with status 5xx over the last 5 minutes: the query of the API degraded alert. 0 when idle; no line when the API exports no /score telemetry. The red line is the alert's 5% threshold.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "prometheus"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 8,
+        "x": 16,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "custom": {
+            "thresholdsStyle": {
+              "mode": "line"
+            }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 0.05
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "none"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "prometheus"
+          },
+          "expr": "sum(increase(api_score_outcomes_total{outcome=\"error\"}[5m])) / clamp_min(sum(increase(api_score_outcomes_total[5m])), 1)",
+          "legendFormat": "/score",
+          "range": true,
+          "editorMode": "code"
+        }
+      ]
+    },
+    {
       "id": 1,
       "title": "Population drift",
       "type": "timeseries",
       "description": "Share of features Evidently flags in each closed five-minute window, compared with the scoring version’s threshold. Purple points mark measured windows below 600 entries or without that version in the preceding window.",
       "gridPos": {
         "x": 0,
-        "y": 0,
+        "y": 7,
         "w": 14,
         "h": 8
       },
@@ -153,7 +361,7 @@
       "description": "Current Grafana state of the rule linked to this dashboard.",
       "gridPos": {
         "x": 14,
-        "y": 0,
+        "y": 7,
         "w": 10,
         "h": 8
       },
@@ -181,7 +389,7 @@
       "description": "Mean absolute deviation from the model’s first-digit profile. Dashboard signal only.",
       "gridPos": {
         "x": 0,
-        "y": 8,
+        "y": 15,
         "w": 12,
         "h": 7
       },
@@ -278,7 +486,7 @@
       "description": "Precision and recall use a score cutoff of 0.5. Top-K hit rate uses the top 1% of labelled entries in the window.",
       "gridPos": {
         "x": 12,
-        "y": 8,
+        "y": 15,
         "w": 12,
         "h": 7
       },
@@ -330,7 +538,7 @@
       "description": "Each prepared pass, plus individual metrics that could not be computed. Unknown identifies a window that failed before its version was established.",
       "gridPos": {
         "x": 0,
-        "y": 15,
+        "y": 22,
         "w": 15,
         "h": 7
       },
@@ -425,7 +633,7 @@
       "description": "Recorded events for the selected period. Task 9b will supply the event writer.",
       "gridPos": {
         "x": 15,
-        "y": 15,
+        "y": 22,
         "w": 9,
         "h": 7
       },
@@ -459,7 +667,7 @@
       "description": "Latest reviewed decision for each entry in the selected period. An empty result means there were no decisions.",
       "gridPos": {
         "x": 0,
-        "y": 22,
+        "y": 29,
         "w": 8,
         "h": 4
       },
