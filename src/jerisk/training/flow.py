@@ -784,6 +784,18 @@ def _train(
         client = mlflow.MlflowClient()
         for key, value in version_tags.items():
             client.set_tag(best.run_id, key, value)
+    # The audit trail of what entered training, on the run that carries the model and logged
+    # before registration, so every registered version has it.
+    mlflow.MlflowClient().log_dict(
+        best.run_id,
+        {
+            "training_ids": sorted(set(fit_lines["posting_id"])),
+            "extra_audited_ids": (
+                [] if extra_audited_lines is None else sorted(set(extra["posting_id"]))
+            ),
+        },
+        "training_ids.json",
+    )
     model = fit_risk_model(fit_lines, best.family, best.tiers, best_params(best.run_id), SEED)
     bundle = build_reference_bundle(fit_lines, holdout, model)
     random_rate = results["baseline_random"].holdout_topk_hit_rate
