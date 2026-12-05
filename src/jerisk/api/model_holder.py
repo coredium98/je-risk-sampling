@@ -121,6 +121,12 @@ class ModelHolder:
                 f"but this API runs {self.running_digest!r}; refusing to serve it"
             )
         model = mlflow.pyfunc.load_model(f"models:/{REGISTERED_MODEL}/{version}")
+        package = model.unwrap_python_model()
+        if not all(
+            callable(getattr(package, name, None))
+            for name in ("score_with_features", "explain_features")
+        ):
+            raise TypeError(f"version {version} lacks the interactive scoring interface")
         now = str(client.get_model_version_by_alias(REGISTERED_MODEL, PRODUCTION_ALIAS).version)
         if now != version:  # production moved while the files downloaded (e.g. a rollback)
             logger.info(
