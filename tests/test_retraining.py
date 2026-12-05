@@ -241,9 +241,18 @@ def test_newer_unmeasured_window_is_skipped(engine):
 
 
 def test_unknown_version_and_missing_threshold_do_not_trigger(engine):
+    from jerisk.monitoring import flow as flow_module
+    from jerisk.monitoring import rules
+
+    assert rules.UNKNOWN_MODEL_VERSION == flow_module.UNKNOWN_MODEL_VERSION
     seed_window(engine, W - timedelta(minutes=5), version="unknown")
     seed_window(engine, W, version="unknown")
     assert decide(engine).reasons == ["version_unknown"]
+    # Two later windows of version 1, which has no drift_share threshold row.
+    seed_window(engine, W + timedelta(minutes=5))
+    seed_window(engine, W + timedelta(minutes=10))
+    later = decide(engine, now=W + timedelta(minutes=12))
+    assert (later.trigger, later.reasons) == (False, ["threshold_unavailable"])
 
 
 @pytest.mark.parametrize(

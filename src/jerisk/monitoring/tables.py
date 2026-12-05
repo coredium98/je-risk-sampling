@@ -19,6 +19,11 @@ Prepared data, read by the ``monitoring`` container (Evidently, pandas 2, no ``j
   for an ``insufficient_data`` window), written with the data pass;
   ``monitoring_window_labels``: the labels released by the performance pass.
 
+Written by the retraining rule (``jerisk.monitoring.rules``):
+
+- ``retraining_events``: one row per claimed window (``UNIQUE(window_end)``), ``state``
+  ``claimed`` then ``trained`` or ``failed``, with literal reason codes in ``reasons``.
+
 Features are stored as one JSON object per entry: the feature columns depend on the model
 version (its account and user vocabularies), so a fixed relational layout cannot hold them, and
 one row per entry keeps the labels a plain join on ``(window_end, posting_id)``.
@@ -174,6 +179,26 @@ monitoring_window_labels = sa.Table(
     sa.Column("window_end", _TS, primary_key=True),
     sa.Column("posting_id", sa.Text, primary_key=True),
     sa.Column("label", sa.Integer, nullable=False),
+)
+
+retraining_events = sa.Table(
+    "retraining_events",
+    metadata,
+    sa.Column(
+        "id",
+        sa.BigInteger().with_variant(sa.Integer(), "sqlite"),  # SQLite autoincrements INTEGER
+        sa.Identity(always=True),
+        primary_key=True,
+    ),
+    sa.Column("window_end", _TS, nullable=False, unique=True),
+    sa.Column("state", sa.Text, nullable=False),
+    sa.Column("claimed_at", _TS, nullable=False),
+    sa.Column("finished_at", _TS),
+    sa.Column("reasons", _JSON, nullable=False),
+    sa.Column("run_id", sa.Text),
+    sa.Column("new_version", sa.Text),
+    sa.Column("promoted", sa.Boolean),
+    sa.CheckConstraint("state IN ('claimed', 'trained', 'failed')", name="retraining_state"),
 )
 
 
