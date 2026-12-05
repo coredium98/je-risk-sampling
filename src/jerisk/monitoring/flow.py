@@ -5,8 +5,11 @@
 1. lists the closed windows after the last data pass (``tumbling_windows``) and, for each one,
    picks the version that scored most of its entries (ties: the latest version), loads that
    version's model and reference bundle, and writes in one transaction: the version's reference
-   table (once per version), the data pass, the window's entries with their score and their
-   features as that model sees them, and the ``data`` metrics (``n_entries``, ``digit_mad``);
+   table and calibration windows (once per version), its first-digit threshold row
+   (``monitoring_thresholds``, metric ``digit_mad``, ``alerts`` false; once per version), the
+   data pass, the window's entries with their score and their features as that model sees
+   them, and the ``data`` metrics (``n_entries``, ``digit_mad`` judged against that stored
+   threshold, not the bundle's ``mad_threshold``, which stays the registry's record);
 2. for each data pass whose labels are mature and that has no performance pass yet, joins the
    entries of that data pass with the labels released by then and writes, in one transaction,
    the performance pass, the released labels and the ``performance`` metrics
@@ -64,6 +67,7 @@ from jerisk.features.digits import (
     CALIBRATION_Q,
     CALIBRATION_SEED,
     CALIBRATION_WINDOW,
+    calibrate_mad_threshold,
     calibration_windows,
     clean_entry_amounts,
 )
@@ -107,6 +111,14 @@ UNAVAILABLE = "unavailable"
 # refuses anything else, so this value never names a real version; nothing loads a model,
 # a bundle or a reference under it.
 UNKNOWN_MODEL_VERSION = "unknown"
+
+# First-digit threshold (study 2026-12-04, full DIB data, 2024 replay in 600-entry windows): no
+# candidate kept its alarm rate on unmodified 2024 evaluation windows (which contain native DIB
+# label-1 entries) at or below the pre-set 5%; the best, the MAD calibration of Task 4b, alarmed
+# on 12.7%. The digit test is therefore recorded with its threshold, available to the
+# dashboard, but does not alert. The decision is stored literally on the threshold row.
+DIGIT_ALERTS = False
+DIGIT_DECISION = "false_alarm_rate_above_bound"
 
 
 @dataclass
@@ -421,7 +433,8 @@ def _is_transient(exc: BaseException) -> bool:
     error as ``__cause__`` for a timeout, as the implicit ``__context__`` otherwise), so the
     chain is followed rather than the outer type alone. A permanent TLS failure
     (``_tls_failure``) is never transient, checked first because requests reports it as a
-    ``ConnectionError``. An ``Unavailable`` ends the walk: it is a decision already made, and
+    ``ConnectionError``. An ``Unavailable`` or a ``RegistryRunMissing`` ends the walk: it is a
+    decision already made, and
     a registry refusal is raised from MLflow's exception, whose code can look temporary (a JSON
     405 whose ``error_code`` is ``INTERNAL_ERROR``). Types, codes and statuses decide, never a
     message.
@@ -483,8 +496,8 @@ def _registry_read(read: Callable[[], object], missing: str | None = None):
     - a permanent TLS failure is ``tls_untrusted`` or ``tls_failed`` (``_raise_if_tls_failed``);
     - an HTTP answer, plain text or JSON, is classified by its real status alone
       (``REGISTRY_STATUS_TABLE``): transient raises ``RegistryTransientAnswer``; 401 and 403
-      are ``registry_denied``; 404 is ``missing`` when the caller names one, and propagates
-      otherwise (``processing_failed``); any other 4xx, and a 2xx or 3xx answer the client
+      are ``registry_denied``; 404 is ``missing`` when the caller names one, and otherwise raises
+      ``RegistryRunMissing`` from the original exception (``processing_failed``); any other 4xx, and a 2xx or 3xx answer the client
       cannot use, is ``registry_unusable``. A JSON 500 is a server failure even though its
       ``error_class`` is ``CLIENT_INTERNAL_ERROR``: the MLflow server wraps any unexpected
       exception as ``INTERNAL_ERROR`` (``mlflow/store/db/utils.py:189-191``) and serializes it
@@ -630,8 +643,8 @@ def load_version_bundle(version: str) -> ReferenceBundle:
         if _is_missing_artifact(exc):
             raise Unavailable("bundle_missing") from exc
         # Anything else is permanent: invalid JSON (nested too deep included), a missing key, a
-        # value out of range or beyond float range, a wrong digit-profile layout, an unreadable
-        # parquet, an artifact the store refuses for good.
+        # value out of range or beyond float range, a digit profile of the wrong layout or not a
+        # distribution, an unreadable parquet, an artifact the store refuses for good.
         raise Unavailable("bundle_invalid") from exc
 
 
@@ -824,14 +837,70 @@ def _unavailable_data_pass(engine, window, version, n, details, reason, now) -> 
     return True
 
 
-def _digit_metric(window: Window, metrics, bundle, details: dict) -> dict:
+@dataclass(frozen=True)
+class DigitThreshold:
+    """A version's first-digit MAD threshold as monitoring uses it, or why there is none."""
+
+    value: float | None
+    reason: str | None  # literal code when unavailable
+
+
+def prepare_digit_threshold(bundle: ReferenceBundle, holdout_lines: pd.DataFrame) -> DigitThreshold:
+    """``calibrate_mad_threshold`` on the label-0 entries of the holdout's calibration half, as
+    Task 4b's bundle does (same population, 200 windows of 300, q 0.99, seed 0).
+
+    A calibration that cannot be computed from this data (no usable entry amounts, a profile
+    that is not a distribution) is permanent: only the digit threshold is unavailable
+    (``threshold_unavailable``), and the window keeps its drift and performance passes.
+    """
+    try:
+        amounts = clean_entry_amounts(calibration_half(holdout_lines))
+        return DigitThreshold(calibrate_mad_threshold(amounts, bundle.digit_profile), None)
+    except ValueError:
+        return DigitThreshold(None, "threshold_unavailable")
+
+
+def _digit_threshold_row(conn, version: str):
+    th = t.monitoring_thresholds
+    return conn.execute(
+        sa.select(th.c.value, th.c.status).where(
+            th.c.model_version == version, th.c.metric == "digit_mad"
+        )
+    ).first()
+
+
+def _insert_digit_threshold(conn, version: str, threshold: DigitThreshold, now) -> bool:
+    """The version's ``digit_mad`` threshold row, written once; True when written."""
+    reason = DIGIT_DECISION if threshold.reason is None else threshold.reason
+    th = t.monitoring_thresholds
+    inserted = conn.execute(
+        t.insert_ignoring_conflicts(conn, th).returning(th.c.model_version),
+        {
+            "model_version": version,
+            "metric": "digit_mad",
+            "value": threshold.value,
+            "status": "ok" if threshold.reason is None else UNAVAILABLE,
+            "alerts": DIGIT_ALERTS,
+            "q": CALIBRATION_Q,
+            "n_windows": CALIBRATION_N_WINDOWS,
+            "window_size": CALIBRATION_WINDOW,
+            "seed": CALIBRATION_SEED,
+            "details": {"reason": reason, "source": "calibrate_mad_threshold"},
+            "created_at": now,
+        },
+    ).first()
+    return inserted is not None
+
+
+def _digit_metric(window: Window, metrics, threshold: float | None, details: dict) -> dict:
     digit = metrics.digit
+    details = {**details, "alerts": DIGIT_ALERTS}
     if digit is None:
         reason = {"reason": metrics.digit_reason}
         return _metric(window, DATA, "digit_mad", None, UNAVAILABLE, {**details, **reason})
-    threshold = {} if bundle is None else {"mad_threshold": bundle.mad_threshold}
+    used = {} if threshold is None else {"mad_threshold": threshold}
     return _metric(
-        window, DATA, "digit_mad", digit.mad, digit.status, {**details, "n": digit.n, **threshold}
+        window, DATA, "digit_mad", digit.mad, digit.status, {**details, "n": digit.n, **used}
     )
 
 
@@ -891,8 +960,9 @@ def data_pass(
         details = {**details, "versions": {str(k): int(v) for k, v in counts}}
         with engine.connect() as conn:
             reference_exists = _reference_exists(conn, version)
+            stored_digit = _digit_threshold_row(conn, version)
         return _prepare_data_pass(
-            engine, window, now, data, version, reference_exists, details, loaders
+            engine, window, now, data, version, (reference_exists, stored_digit), details, loaders
         )
     except FailureWritten:
         raise
@@ -914,19 +984,30 @@ def _prepare_data_pass(
     now: datetime,
     data: WindowData,
     version: str,
-    reference_exists: bool,
+    stored: tuple,
     details: dict,
     loaders: tuple,
 ) -> bool:
-    """The body of ``data_pass`` once the scoring version is known."""
+    """The body of ``data_pass`` once the scoring version is known.
+
+    ``stored`` is what the database already holds for the version: whether its reference
+    exists, and its ``digit_mad`` threshold row (None when there is none yet). The holdout is
+    loaded only when one of them is missing. A permanent failure while loading it or
+    calibrating from it makes only the missing calibration ``unavailable`` (its literal code,
+    or ``processing_failed``, which then raises ``FailureWritten`` once that row is written);
+    the window itself is still measured, and later windows read the stored row.
+    """
     load_model, load_bundle, load_holdout = loaders
+    reference_exists, stored_digit = stored
     n = len(data.entries)
     scores = data.entries.set_index("posting_id")["score"]
 
     calibration_error: Exception | None = None
+    digit_error: Exception | None = None
+    digit_threshold = None  # prepared in this pass when the version has no stored row yet
     if n < MIN_ENTRIES:
-        metrics = compute_data_metrics(data, None)
-        bundle, model, features, calibration = None, None, None, None
+        metrics = compute_data_metrics(data, None, None)
+        bundle, model, features, calibration, mad_threshold = None, None, None, None, None
     else:
         try:
             bundle, model = load_bundle(version), load_model(version)
@@ -939,20 +1020,52 @@ def _prepare_data_pass(
         except Unavailable as exc:
             logger.warning("window %s unavailable: %s", window.end, exc.code)
             return _unavailable_data_pass(engine, window, version, n, details, exc.code, now)
-        metrics = compute_data_metrics(data, bundle)
         calibration = None
-        if not reference_exists:
+        if not reference_exists or stored_digit is None:
+            holdout, holdout_reason, holdout_error = None, None, None
             try:
-                calibration = prepare_calibration(model, load_holdout(version))
+                holdout = load_holdout(version)
             except Unavailable as exc:
-                calibration = Calibration(None, [], exc.code)
+                holdout_reason = exc.code
             except Exception as exc:
                 if _is_transient(exc):
                     raise
-                # The window itself is measured; only the version's calibration is unavailable.
-                logger.exception("calibration of version %s failed permanently", version)
-                calibration = Calibration(None, [], PROCESSING_FAILED)
-                calibration_error = exc
+                # The window itself is measured; only the version's calibrations are unavailable.
+                logger.exception("holdout of version %s failed permanently", version)
+                holdout_reason, holdout_error = PROCESSING_FAILED, exc
+            if not reference_exists:
+                calibration_error = holdout_error
+                if holdout is None:
+                    calibration = Calibration(None, [], holdout_reason)
+                else:
+                    try:
+                        calibration = prepare_calibration(model, holdout)
+                    except Exception as exc:
+                        if _is_transient(exc):
+                            raise
+                        logger.exception("calibration of version %s failed permanently", version)
+                        calibration = Calibration(None, [], PROCESSING_FAILED)
+                        calibration_error = exc
+            if stored_digit is None:
+                digit_error = holdout_error
+                if holdout is None:
+                    digit_threshold = DigitThreshold(None, holdout_reason)
+                else:
+                    try:
+                        digit_threshold = prepare_digit_threshold(bundle, holdout)
+                    except Exception as exc:
+                        if _is_transient(exc):
+                            raise
+                        logger.exception(
+                            "first-digit calibration of version %s failed permanently", version
+                        )
+                        digit_threshold = DigitThreshold(None, PROCESSING_FAILED)
+                        digit_error = exc
+        if digit_threshold is not None:
+            mad_threshold = digit_threshold.value
+        else:
+            mad_threshold = stored_digit.value if stored_digit.status == "ok" else None
+        metrics = compute_data_metrics(data, bundle, mad_threshold)
 
     with engine.begin() as conn:
         reference_written = bundle is not None and _insert_reference(
@@ -960,6 +1073,10 @@ def _prepare_data_pass(
         )
         if reference_written and calibration is not None:
             _insert_calibration(conn, version, calibration, now)
+        # After the calibration row: monitoring_thresholds references monitoring_calibrations.
+        digit_written = digit_threshold is not None and _insert_digit_threshold(
+            conn, version, digit_threshold, now
+        )
         written = _insert_pass(
             conn, window, DATA, version, metrics.drift_status, metrics.n_entries, now
         )
@@ -988,12 +1105,15 @@ def _prepare_data_pass(
                     _metric(
                         window, DATA, "n_entries", metrics.n_entries, metrics.drift_status, details
                     ),
-                    _digit_metric(window, metrics, bundle, details),
+                    _digit_metric(window, metrics, mad_threshold, details),
                 ],
             )
+    # A calibration written processing_failed: the window stands, the run fails. Raised once,
+    # by the pass that wrote that row (a row already stored by another pass raises nothing).
     if calibration_error is not None and reference_written:
-        # The calibration was written processing_failed: the window stands, the run fails.
         raise FailureWritten(written) from calibration_error
+    if digit_error is not None and digit_written:
+        raise FailureWritten(written) from digit_error
     return written
 
 

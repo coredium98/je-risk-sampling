@@ -25,7 +25,8 @@ pandas 2, apart from ``jerisk``; this module never imports ``jerisk``. The flows
 Each row's ``status`` is the pass's status, copied: a pass that is not ``ok`` (an
 ``insufficient_data`` or ``unavailable`` window, a ``single_class`` performance pass) gets its
 rows with a null value, the pass's ``reason`` code in ``details`` when it has one, and Evidently
-is not run. Each
+is not run. The one exception: an ``ok`` pass whose stored rows are fewer than its recorded
+count gets ``unavailable`` rows with ``window_rows_incomplete``, and Evidently is not run. Each
 ``(window_end, kind)`` is written once (``ON CONFLICT DO NOTHING``, one transaction). When no
 entry is predicted positive, precision is undefined: an ``ok`` performance pass then has a null
 precision with ``details.reason = "no_predicted_positive"`` (scikit-learn would otherwise report
@@ -151,6 +152,7 @@ monitoring_thresholds = sa.Table(
     sa.Column("metric", sa.Text, primary_key=True),
     sa.Column("value", sa.Float),
     sa.Column("status", sa.Text, nullable=False),
+    sa.Column("alerts", sa.Boolean, nullable=False),
     sa.Column("q", sa.Float, nullable=False),
     sa.Column("n_windows", sa.Integer, nullable=False),
     sa.Column("window_size", sa.Integer, nullable=False),
@@ -710,6 +712,7 @@ def _write_threshold(engine, calibration, value, status: str, details: dict) -> 
         "metric": "drift_share",
         "value": value,
         "status": status,
+        "alerts": True,  # drift-share study of 2026-12-04: alert strictly above the value
         "q": calibration.q,
         "n_windows": calibration.n_windows,
         "window_size": calibration.window_size,

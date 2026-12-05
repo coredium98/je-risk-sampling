@@ -371,6 +371,12 @@ def test_a_run_is_registered_at_most_once(mlflow_tmp, tiny_parts):
         {"digits": list(range(9)), "profile": [1 / 9] * 9},
         {"digits": list(range(1, 10)), "profile": [1 / 8] * 8},
         {"profile": [1 / 9] * 9},
+        {"digits": list(range(1, 10)), "profile": [0.0] * 9},
+        {"digits": list(range(1, 10)), "profile": [0.2] * 9},
+        {"digits": list(range(1, 10)), "profile": [-0.1, 0.3] + [0.8 / 7] * 7},
+        {"digits": list(range(1, 10)), "profile": [float("nan")] + [1 / 8] * 8},
+        {"digits": list(range(1, 10)), "profile": [float("inf")] + [0.0] * 8},
+        {"digits": list(range(1, 10)), "profile": [10**309] + [0] * 8},  # PR #24 review round 2
     ],
 )
 def test_digit_profile_layout_is_checked(payload):

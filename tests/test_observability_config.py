@@ -326,7 +326,7 @@ def test_promtool_test_file_loads_the_mirror_rules():
 
 
 def test_ci_runs_the_promtool_tests_with_the_pinned_image():
-    steps = load_yaml(ROOT / ".github" / "workflows" / "ci.yml")["jobs"]["ci"]["steps"]
+    steps = load_yaml(ROOT / ".github" / "workflows" / "ci.yml")["jobs"]["unit"]["steps"]
     runs = [step.get("run", "") for step in steps]
     [command] = [run for run in runs if "promtool" in run]
     assert PROMETHEUS_IMAGE in command

@@ -35,6 +35,7 @@ from jerisk.features.digits import (
     CALIBRATION_Q,
     CALIBRATION_SEED,
     CALIBRATION_WINDOW,
+    calibrate_mad_threshold,
     calibration_windows,
     clean_entry_amounts,
     digit_profile_test,
@@ -312,7 +313,7 @@ def test_small_window_insufficient(engine, stream, bundle):
 def test_window_of_300_entries_is_measured(engine, stream, bundle):
     ids = fill_window(engine, stream[:MIN_ENTRIES], T0)
     data = window_data(engine, T0, T0 + timedelta(minutes=6))
-    m = compute_data_metrics(data, bundle)
+    m = compute_data_metrics(data, bundle, bundle.mad_threshold)
     assert m.n_entries == MIN_ENTRIES and m.drift_status == "ok"
     amounts = entry_amounts(entry_lines(data.entries)).loc[ids]
     expected = digit_profile_test(amounts, bundle.digit_profile, bundle.mad_threshold)
@@ -1068,7 +1069,7 @@ def large_entry(template: pd.DataFrame, posting_id: str) -> pd.DataFrame:
 def test_an_entry_above_ten_million_keeps_every_detector(engine, stream, run_once, bundle):
     fill_window(engine, [*stream[: MIN_ENTRIES - 1], large_entry(stream[0], "big-1")], T0, label=0)
     data = window_data(engine, T0, T0 + timedelta(minutes=6))
-    m = compute_data_metrics(data, bundle)
+    m = compute_data_metrics(data, bundle, bundle.mad_threshold)
     assert m.drift_status == "ok" and m.digit.status in ("pass", "fail") and m.digit.n == 300
     run_once(engine, T0 + timedelta(minutes=6))
     (prepared,) = _passes(engine).values()
@@ -1101,6 +1102,8 @@ _PROFILE = [0.301, 0.176, 0.125, 0.097, 0.079, 0.067, 0.058, 0.051, 0.046]
     [
         ("digit_profile.json", json.dumps({"profile": [0.1] * 9})),  # a missing key
         ("digit_profile.json", "[]"),  # a JSON root that is not an object
+        # PR #24: values that are not a distribution (nine zeros)
+        ("digit_profile.json", json.dumps({"digits": list(range(1, 10)), "profile": [0.0] * 9})),
         ("mad_threshold.json", '{"mad_threshold": 1' + "0" * 400 + "}"),  # F1
         (
             "digit_profile.json",
@@ -1112,6 +1115,7 @@ _PROFILE = [0.301, 0.176, 0.125, 0.097, 0.079, 0.067, 0.058, 0.051, 0.046]
     ids=[
         "missing_digits",
         "list_root",
+        "zero_profile",
         "threshold_beyond_float",
         "share_beyond_float",
         "nested_too_deep",
@@ -2512,3 +2516,177 @@ def test_missing_run_artifact_uri_refused_before_bundle_access(monkeypatch, uri)
         with pytest.raises(Unavailable) as refused:
             load_version_bundle("1")
         assert refused.value.code == "registry_unusable"
+
+
+# --- first-digit threshold per version (study 2026-12-04) -----------------------------------
+
+
+def _digit_threshold(engine):
+    return _rows(engine, tables.monitoring_thresholds, metric="digit_mad")
+
+
+def test_digit_threshold_is_calibrated_once_per_version(engine, stream, run_once, parts, bundle):
+    fill_window(engine, stream[:300], T0)
+    fill_window(engine, stream[300:600], T0 + timedelta(minutes=5))
+    run_once(engine, T0 + timedelta(minutes=6))
+    run_once(engine, T0 + timedelta(minutes=11))
+    (row,) = _digit_threshold(engine)
+    expected = calibrate_mad_threshold(
+        clean_entry_amounts(calibration_half(parts[1])), bundle.digit_profile
+    )
+    assert row["value"] == pytest.approx(expected) == pytest.approx(bundle.mad_threshold)
+    assert (row["model_version"], row["status"], row["alerts"]) == ("1", "ok", False)
+    assert (row["q"], row["n_windows"], row["window_size"], row["seed"]) == (0.99, 200, 300, 0)
+    assert row["details"]["reason"] == "false_alarm_rate_above_bound"
+
+
+def test_digit_status_uses_the_stored_threshold_not_the_bundle(engine, stream, run_once, bundle):
+    fill_window(engine, stream[:300], T0)
+    run_once(engine, T0 + timedelta(minutes=6))
+    with engine.begin() as conn:
+        conn.execute(
+            tables.monitoring_thresholds.update()
+            .where(tables.monitoring_thresholds.c.metric == "digit_mad")
+            .values(value=0.0)
+        )
+    fill_window(engine, stream[300:600], T0 + timedelta(minutes=5))
+    run_once(engine, T0 + timedelta(minutes=11))
+    second = _rows(
+        engine, tables.monitoring_metrics, metric="digit_mad", window_end=T0 + timedelta(minutes=10)
+    )
+    (digit,) = second
+    assert digit["status"] == "fail" and digit["details"]["mad_threshold"] == 0.0
+    assert digit["details"]["alerts"] is False
+    assert bundle.mad_threshold > 0  # the registry's record is untouched
+
+
+def test_digit_threshold_unavailable_with_its_calibration(engine, stream, run_once):
+    fill_window(engine, stream[:300], T0)
+
+    def other_population(version):
+        raise Unavailable("holdout_mismatch")
+
+    run_once(engine, T0 + timedelta(minutes=6), load_holdout=other_population)
+    (row,) = _digit_threshold(engine)
+    assert (row["value"], row["status"], row["alerts"]) == (None, "unavailable", False)
+    assert row["details"]["reason"] == "holdout_mismatch"
+    (digit,) = _rows(engine, tables.monitoring_metrics, metric="digit_mad")
+    assert (digit["value"], digit["status"]) == (None, "unavailable")
+    assert digit["details"]["reason"] == "threshold_unavailable"
+
+
+def test_digit_calibration_failure_keeps_drift_and_later_versions(engine, stream, run_once, bundle):
+    # A profile that bypassed the loader's checks: calibrate_mad_threshold refuses it.
+    broken = dataclasses.replace(bundle, digit_profile=np.zeros(9))
+    fill_window(engine, stream[:MIN_ENTRIES], T0, version="1", label=0)
+    fill_window(
+        engine,
+        stream[MIN_ENTRIES : 2 * MIN_ENTRIES],
+        T0 + timedelta(minutes=5),
+        version="2",
+        label=0,
+    )
+    result = run_once(
+        engine,
+        T0 + timedelta(minutes=10, seconds=30),
+        load_bundle=lambda version: broken if version == "1" else bundle,
+    )
+    first, second = T0 + timedelta(minutes=5), T0 + timedelta(minutes=10)
+    assert result.data_passes == [first, second]
+    assert first in result.performance_passes  # labels of the first window are mature
+    data = _passes(engine)
+    assert data[first]["status"] == "ok" and data[second]["status"] == "ok"
+    rows = {r["model_version"]: r for r in _digit_threshold(engine)}
+    assert (rows["1"]["value"], rows["1"]["status"]) == (None, "unavailable")
+    assert rows["1"]["details"]["reason"] == "threshold_unavailable"
+    assert rows["2"]["status"] == "ok" and rows["2"]["value"] is not None
+    digits = {
+        r["window_end"].replace(tzinfo=UTC): r
+        for r in _rows(engine, tables.monitoring_metrics, metric="digit_mad")
+    }
+    assert (digits[first]["value"], digits[first]["status"]) == (None, "unavailable")
+    assert digits[first]["details"]["reason"] == "threshold_unavailable"
+    assert digits[second]["status"] in ("pass", "fail")
+
+
+def test_digit_statistic_needs_a_threshold(engine, stream, bundle):
+    fill_window(engine, stream[:MIN_ENTRIES], T0)
+    m = compute_data_metrics(window_data(engine, T0, T0 + timedelta(minutes=6)), bundle, None)
+    assert m.drift_status == "ok"
+    assert (m.digit, m.digit_reason) == (None, "threshold_unavailable")
+
+
+def test_permanent_holdout_error_writes_the_digit_row_once_and_fails_the_run(
+    engine, stream, run_once
+):
+    """PR #24 merged onto #20's rules: the holdout's permanent error makes the digit row
+    ``processing_failed`` too; written once with the calibration row, the run ends Failed once."""
+    fill_window(engine, stream[:300], T0)
+
+    def broken(version):
+        raise KeyError("bug")
+
+    with pytest.raises(KeyError):
+        run_once(engine, T0 + timedelta(minutes=6), load_holdout=broken)
+    (row,) = _digit_threshold(engine)
+    assert (row["value"], row["status"], row["alerts"]) == (None, "unavailable", False)
+    assert row["details"]["reason"] == "processing_failed"
+    (data,) = _passes(engine).values()
+    assert data["status"] == "ok"
+    fill_window(engine, stream[300:600], T0 + timedelta(minutes=5))
+    result = run_once(engine, T0 + timedelta(minutes=11), load_holdout=broken)  # not reloaded
+    assert result.data_passes == [T0 + timedelta(minutes=10)]
+    (digit,) = _rows(
+        engine, tables.monitoring_metrics, metric="digit_mad", window_end=T0 + timedelta(minutes=10)
+    )
+    assert digit["details"]["reason"] == "threshold_unavailable"
+
+
+def test_unexpected_digit_calibration_error_is_processing_failed_once(
+    engine, stream, run_once, monkeypatch
+):
+    """An unexpected error in the digit calibration alone: the digit row is written once as
+    ``processing_failed``, the drift calibration and the window stand, the run ends Failed, and
+    later windows of the version read the stored row without calibrating again."""
+    calls = []
+
+    def broken(bundle, holdout):
+        calls.append(1)
+        raise RuntimeError("bug")
+
+    monkeypatch.setattr(flow_module, "prepare_digit_threshold", broken)
+    fill_window(engine, stream[:300], T0)
+    fill_window(engine, stream[300:600], T0 + timedelta(minutes=5))
+    with pytest.raises(RuntimeError):
+        run_once(engine, T0 + timedelta(minutes=11))
+    assert len(calls) == 1
+    (row,) = _digit_threshold(engine)
+    assert (row["status"], row["details"]["reason"]) == ("unavailable", "processing_failed")
+    (calibration,) = _rows(engine, tables.monitoring_calibrations)
+    assert calibration["status"] == "ok"
+    assert [p["status"] for p in _passes(engine).values()] == ["ok", "ok"]
+    assert run_once(engine, T0 + timedelta(minutes=12)).data_passes == []
+
+
+def test_digit_row_is_calibrated_for_a_version_whose_reference_predates_it(
+    engine, stream, run_once
+):
+    """A volume migrated from #20 (reference and calibration stored, no digit row): the next
+    window loads the holdout for the digit row only and leaves the reference as it is."""
+    fill_window(engine, stream[:300], T0)
+    run_once(engine, T0 + timedelta(minutes=6))
+    with engine.begin() as conn:
+        conn.execute(
+            tables.monitoring_thresholds.delete().where(
+                tables.monitoring_thresholds.c.metric == "digit_mad"
+            )
+        )
+    fill_window(engine, stream[300:600], T0 + timedelta(minutes=5))
+    run_once(engine, T0 + timedelta(minutes=11))
+    (row,) = _digit_threshold(engine)
+    assert row["status"] == "ok" and row["value"] is not None
+    assert len(_rows(engine, tables.monitoring_calibrations)) == 1
+    (digit,) = _rows(
+        engine, tables.monitoring_metrics, metric="digit_mad", window_end=T0 + timedelta(minutes=10)
+    )
+    assert digit["status"] in ("pass", "fail")
