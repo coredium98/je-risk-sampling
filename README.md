@@ -205,7 +205,11 @@ unexpected error, logged with its traceback), and monitoring moves on to the nex
 window that fails before its scoring version is known is written the same way, as
 `window_load_failed` under the reserved model version `unknown`. Registry versions are always
 integers, so `unknown` never names a real version, and no model, bundle or reference is
-loaded for it. Training runs one at a time and never holds monitoring up.
+loaded for it. A run that wrote any `processing_failed` or `window_load_failed` window (an
+error in our own code rather than bad input) still writes every window, then ends **Failed**
+in Prefect; the next run does not retry those windows. If writing the `unavailable` rows
+itself fails, that window stays pending and is retried, and the run stops preparing windows
+there. Training runs one at a time and never holds monitoring up.
 
 The `monitoring` container runs Evidently 0.7.23 on pandas 2. Evidently does not support
 pandas 3 yet ([evidently#1974](https://github.com/evidentlyai/evidently/issues/1974)), so it
@@ -220,7 +224,10 @@ The same rule holds here: only a database that cannot be reached leaves a window
 the next run. Prepared data that can never give a metric (for example `features_invalid`,
 `columns_invalid`, `calibration_invalid`) and any other error, Evidently's included
 (`processing_failed`), are written once as `unavailable` with that reason code and never
-retried, so they hold up neither the next window nor a later run.
+retried, so they hold up neither the next window nor a later run. A run that wrote any
+`processing_failed` row ends with one ERROR log line counting them; the container keeps
+running. If writing the `unavailable` rows itself fails, that item stays pending and is
+retried by the next run, and the other items carry on.
 
 For each model version it also calibrates the drift-share threshold on normal traffic, the
 same way the first-digit threshold is calibrated. It takes 200 windows of 300 label-0 entries

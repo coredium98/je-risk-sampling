@@ -875,3 +875,30 @@ def test_window_under_the_reserved_unknown_version_is_unavailable_without_a_refe
     assert classification["recall"]["details"]["reason"] == "data_pass_unavailable"
     assert thresholds(engine) == []
     assert app.run_once(engine) == (0, 0, 0)
+
+
+def test_processing_failures_of_a_run_are_summarised_as_one_error(
+    engine, frames, kinds, monkeypatch, caplog
+):
+    """Follow-up 2 (R3): a run that wrote any processing_failed row ends with one ERROR summary,
+    so a bug in this code is visible in the logs even though the loop keeps going. Bad-input
+    codes add nothing to it, and the next run neither retries nor repeats the summary."""
+    prepare(engine, kinds, frames["reference"], frames["clean"])
+    later = WINDOW_END + timedelta(minutes=5)
+    prepare(engine, kinds, frames["reference"], frames["clean"], end=later, status="garbage")
+
+    def broken(*args, **kwargs):
+        raise ValueError("Evidently cannot compute this window")
+
+    monkeypatch.setattr(app, "drift_result", broken)
+    with caplog.at_level("ERROR", logger="monitoring"):
+        assert app.run_once(engine) == (2, 0, 0)
+    summaries = [r for r in caplog.records if r.getMessage().startswith("run summary:")]
+    assert [r.getMessage() for r in summaries] == [
+        "run summary: 1 item(s) written as processing_failed; see the tracebacks above"
+    ]
+    assert summaries[0].levelname == "ERROR"
+    caplog.clear()
+    with caplog.at_level("ERROR", logger="monitoring"):
+        assert app.run_once(engine) == (0, 0, 0)
+    assert not [r for r in caplog.records if r.getMessage().startswith("run summary:")]

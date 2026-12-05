@@ -111,6 +111,17 @@ class Unavailable(Exception):
         self.code = code
 
 
+class FailureWritten(Exception):
+    """A pass written ``unavailable`` because of an error in this code rather than bad input
+    (``processing_failed``, ``window_load_failed``). Raised ``from`` that error once its rows
+    are written; ``run_monitoring_once`` counts the pass, carries on, and raises the original
+    error after both loops so the Prefect run ends Failed. ``written`` is the pass's result."""
+
+    def __init__(self, written: bool):
+        super().__init__(written)
+        self.written = written
+
+
 # Failures that may clear on their own (database or MLflow server unreachable): nothing is
 # written, the run stops preparing windows and the next run retries from the same window.
 # ``RetryError``: MLflow retries HTTP 5xx answers itself and raises it once its retries are
@@ -410,8 +421,10 @@ def data_pass(
     permanent failure writes the pass as ``unavailable``: with its literal code for an
     ``Unavailable``, as ``processing_failed`` for any other permanent error once the scoring
     version is known, and as ``window_load_failed`` under ``UNKNOWN_MODEL_VERSION`` for one
-    raised before (reading the window, choosing its version). A transient failure
-    (``_is_transient``) propagates and nothing is written.
+    raised before (reading the window, choosing its version); for those two codes
+    ``FailureWritten`` is raised once the rows are written, as for a calibration written
+    ``processing_failed``. A transient failure (``_is_transient``) propagates and nothing is
+    written.
     """
     try:
         with engine.connect() as conn:
@@ -431,7 +444,7 @@ def data_pass(
             UNKNOWN_MODEL_VERSION,
         )
         details = {"model_version": UNKNOWN_MODEL_VERSION}
-        return _unavailable_data_pass(
+        written = _unavailable_data_pass(
             engine,
             window,
             UNKNOWN_MODEL_VERSION,
@@ -440,19 +453,25 @@ def data_pass(
             "window_load_failed",
             now,
         )
+        raise FailureWritten(written) from exc
     details = {"model_version": version, "versions": versions}
     loaders = (load_model, load_bundle, load_holdout)
     try:
         return _prepare_data_pass(
             engine, window, now, data, version, reference_exists, details, loaders
         )
+    except FailureWritten:
+        raise
     except Exception as exc:
         if _is_transient(exc):
             raise
         logger.exception(
             "data pass of window %s failed permanently; written unavailable", window.end
         )
-        return _unavailable_data_pass(engine, window, version, n, details, PROCESSING_FAILED, now)
+        written = _unavailable_data_pass(
+            engine, window, version, n, details, PROCESSING_FAILED, now
+        )
+        raise FailureWritten(written) from exc
 
 
 def _prepare_data_pass(
@@ -470,6 +489,7 @@ def _prepare_data_pass(
     n = len(data.entries)
     scores = data.entries.set_index("posting_id")["score"]
 
+    calibration_error: Exception | None = None
     if n < MIN_ENTRIES:
         metrics = compute_data_metrics(data, None)
         bundle, features, calibration = None, None, None
@@ -498,43 +518,47 @@ def _prepare_data_pass(
                 # The window itself is measured; only the version's calibration is unavailable.
                 logger.exception("calibration of version %s failed permanently", version)
                 calibration = Calibration(None, [], PROCESSING_FAILED)
+                calibration_error = exc
 
     with engine.begin() as conn:
         reference_written = bundle is not None and _insert_reference(conn, version, bundle, now)
         if reference_written and calibration is not None:
             _insert_calibration(conn, version, calibration, now)
-        if not _insert_pass(
+        written = _insert_pass(
             conn, window, DATA, version, metrics.drift_status, metrics.n_entries, now
-        ):
-            return False
-        if features is None:
-            rows = [
-                {
-                    "window_end": window.end,
-                    "posting_id": str(pid),
-                    "score": float(score),
-                    "features": {},
-                }
-                for pid, score in scores.items()
-            ]
-            conn.execute(t.monitoring_window_rows.insert(), rows)
-        else:
-            _insert_features(
-                conn,
-                t.monitoring_window_rows,
-                features,
-                lambda pid: {"window_end": window.end, "score": float(scores.loc[pid])},
-            )
-        conn.execute(
-            t.monitoring_metrics.insert(),
-            [
-                _metric(
-                    window, DATA, "n_entries", metrics.n_entries, metrics.drift_status, details
-                ),
-                _digit_metric(window, metrics, bundle, details),
-            ],
         )
-    return True
+        if written:
+            if features is None:
+                rows = [
+                    {
+                        "window_end": window.end,
+                        "posting_id": str(pid),
+                        "score": float(score),
+                        "features": {},
+                    }
+                    for pid, score in scores.items()
+                ]
+                conn.execute(t.monitoring_window_rows.insert(), rows)
+            else:
+                _insert_features(
+                    conn,
+                    t.monitoring_window_rows,
+                    features,
+                    lambda pid: {"window_end": window.end, "score": float(scores.loc[pid])},
+                )
+            conn.execute(
+                t.monitoring_metrics.insert(),
+                [
+                    _metric(
+                        window, DATA, "n_entries", metrics.n_entries, metrics.drift_status, details
+                    ),
+                    _digit_metric(window, metrics, bundle, details),
+                ],
+            )
+    if calibration_error is not None and reference_written:
+        # The calibration was written processing_failed: the window stands, the run fails.
+        raise FailureWritten(written) from calibration_error
+    return written
 
 
 def _pending_performance(conn) -> list:
@@ -553,7 +577,8 @@ def performance_pass(engine: Engine, prepared, now: datetime) -> bool:
 
     The performance pass of an ``unavailable`` data pass is ``unavailable`` too
     (``data_pass_unavailable``): there are no prepared entries to measure. Any other permanent
-    error is written as ``unavailable`` with ``processing_failed``; a transient one propagates.
+    error is written as ``unavailable`` with ``processing_failed`` and then raised as
+    ``FailureWritten``; a transient one propagates.
     """
     window = Window(to_utc(prepared.window_start), to_utc(prepared.window_end), prepared.n_entries)
     if prepared.status == UNAVAILABLE:
@@ -566,7 +591,8 @@ def performance_pass(engine: Engine, prepared, now: datetime) -> bool:
         logger.exception(
             "performance pass of window %s failed permanently; written unavailable", window.end
         )
-        return _unavailable_performance_pass(engine, window, prepared, PROCESSING_FAILED, now)
+        written = _unavailable_performance_pass(engine, window, prepared, PROCESSING_FAILED, now)
+        raise FailureWritten(written) from exc
 
 
 def _unavailable_performance_pass(engine, window: Window, prepared, reason: str, now) -> bool:
@@ -680,10 +706,14 @@ def run_monitoring_once(
     failure is permanent: the pass writes it as ``unavailable``, with the literal code of an
     ``Unavailable`` or as ``processing_failed`` (logged with its traceback), and the cursor
     moves on. A permanent error raised before the window's scoring version is known is written
-    the same way under ``UNKNOWN_MODEL_VERSION`` (``window_load_failed``). An exception that
-    escapes a pass anyway (only while writing the ``unavailable`` pass itself) stops that loop
-    and writes nothing; the performance loop still runs, and the exception is raised at the end
-    so the Prefect run is marked failed.
+    the same way under ``UNKNOWN_MODEL_VERSION`` (``window_load_failed``). Bad-input codes leave
+    the run Completed. A ``processing_failed`` or ``window_load_failed`` pass points at an
+    error in this code: every window is still written and the cursor still moves, but the
+    first such error is raised after both loops so the Prefect run ends Failed; those passes
+    are not retried by the next run. An exception that escapes a pass anyway (only while
+    writing the ``unavailable`` pass itself) stops that loop and writes nothing, so that
+    window stays pending and is retried; the performance loop still runs, and the exception is
+    raised at the end too.
     """
     now = datetime.now(UTC) if now is None else to_utc(now)
     delay = _label_delay_sec() if label_delay_sec is None else label_delay_sec
@@ -698,6 +728,10 @@ def run_monitoring_once(
         """``step()``; None when it failed and the loop must stop."""
         try:
             return step()
+        except FailureWritten as failure:
+            # Written unavailable and counted; the error fails the run after both loops.
+            unexpected.append(failure.__cause__)
+            return failure.written
         except Exception as exc:
             if _is_transient(exc):
                 logger.warning(

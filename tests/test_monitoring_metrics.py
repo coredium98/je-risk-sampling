@@ -735,7 +735,8 @@ def test_permanent_error_is_unavailable_once_and_later_windows_continue(
     engine, stream, run_once, model
 ):
     """PR #20 round 5: an error that is neither transient nor ``Unavailable`` is written once
-    as ``processing_failed``; the next window (a healthy version) is prepared in the same run."""
+    as ``processing_failed``; the next window (a healthy version) is prepared in the same run,
+    which then ends Failed (follow-up 2, R3); the next run neither retries nor fails."""
     fill_window(engine, stream[:300], T0, version="2", label=0)
     fill_window(engine, stream[300:600], T0 + timedelta(minutes=5), version="1", label=0)
     calls = []
@@ -747,9 +748,10 @@ def test_permanent_error_is_unavailable_once_and_later_windows_continue(
         return model
 
     first, second = T0 + timedelta(minutes=5), T0 + timedelta(minutes=10)
-    result = run_once(engine, T0 + timedelta(minutes=11), load_model=load)
-    assert result.data_passes == [first, second]
+    with pytest.raises(KeyError):
+        run_once(engine, T0 + timedelta(minutes=11), load_model=load)
     data = _passes(engine)
+    assert set(data) == {first, second}
     assert (data[first]["status"], data[first]["details"]) == (
         "unavailable",
         {"reason": "processing_failed"},
@@ -794,16 +796,17 @@ def test_error_before_the_scoring_version_is_known_is_unavailable_once(
         return model
 
     mature = second + timedelta(seconds=LABEL_DELAY + 60)
-    result = run_monitoring_once(
-        engine,
-        now=mature,
-        load_model=load_model,
-        load_bundle=lambda version: bundle,
-        load_holdout=lambda version: parts[1],
-        label_delay_sec=LABEL_DELAY,
-    )
-    assert result.data_passes == [first, second]
+    with pytest.raises(KeyError):  # follow-up 2 (R3): the run ends Failed
+        run_monitoring_once(
+            engine,
+            now=mature,
+            load_model=load_model,
+            load_bundle=lambda version: bundle,
+            load_holdout=lambda version: parts[1],
+            label_delay_sec=LABEL_DELAY,
+        )
     data = _passes(engine)
+    assert set(data) == {first, second}
     assert (data[first]["status"], data[first]["model_version"], data[first]["details"]) == (
         "unavailable",
         UNKNOWN_MODEL_VERSION,
@@ -833,8 +836,8 @@ def test_permanent_performance_error_is_unavailable_once(engine, stream, run_onc
 
     monkeypatch.setattr("jerisk.monitoring.flow.compute_performance_metrics", broken)
     mature = T0 + timedelta(minutes=5, seconds=LABEL_DELAY + 60)
-    result = run_once(engine, mature)
-    assert result.performance_passes == [T0 + timedelta(minutes=5)]
+    with pytest.raises(KeyError):  # follow-up 2 (R3): the run ends Failed
+        run_once(engine, mature)
     (performance,) = _passes(engine, "performance").values()
     assert (performance["status"], performance["details"]) == (
         "unavailable",
@@ -849,12 +852,14 @@ def test_permanent_calibration_error_keeps_the_window_measured(engine, stream, r
     def broken(version):
         raise KeyError("bug")
 
-    run_once(engine, T0 + timedelta(minutes=6), load_holdout=broken)
+    with pytest.raises(KeyError):  # follow-up 2 (R3): the run ends Failed
+        run_once(engine, T0 + timedelta(minutes=6), load_holdout=broken)
     (calibration,) = _rows(engine, tables.monitoring_calibrations)
     assert calibration["status"] == "unavailable"
     assert calibration["details"] == {"reason": "processing_failed"}
     (data,) = _passes(engine).values()
     assert data["status"] == "ok"
+    assert run_once(engine, T0 + timedelta(minutes=7)).data_passes == []
 
 
 # --- review fix 2: normal windows to calibrate the drift-share threshold --------------------

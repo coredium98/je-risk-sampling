@@ -727,44 +727,53 @@ def _pending_thresholds(conn) -> list:
     return conn.execute(sa.select(c).where(~sa.exists(written)).order_by(c.c.model_version)).all()
 
 
-def _process(item, step, unavailable) -> bool:
-    """Run ``step(item)``; True when the item is written (``unavailable`` included).
+# Outcomes of one item in a run, written literally here and compared as such.
+WRITTEN, FAILED_WRITTEN, LEFT_PENDING = "written", "processing_failed_written", "left_pending"
+
+
+def _process(item, step, unavailable) -> str:
+    """Run ``step(item)`` and return its outcome: ``WRITTEN`` (``unavailable`` rows with a
+    bad-input code included), ``FAILED_WRITTEN`` or ``LEFT_PENDING``.
 
     A transient failure leaves the item pending for the next run. Any other failure is
     permanent: it is logged with its traceback and the item is written once through
-    ``unavailable(item, "processing_failed")``, so it is never retried.
+    ``unavailable(item, "processing_failed")``, so it is never retried. If writing those rows
+    fails too, the item stays pending and the next run tries it again.
     """
     key = tuple(item)[:2]
     try:
         step(item)
-        return True
+        return WRITTEN
     except Exception as exc:
         if is_transient(exc):
             logger.warning("Evidently step for %s failed transiently; retrying next run", key)
-            return False
+            return LEFT_PENDING
         logger.exception("Evidently step for %s failed permanently; written unavailable", key)
     try:
         unavailable(item, PROCESSING_FAILED)
-        return True
+        return FAILED_WRITTEN
     except Exception as exc:
         # Writing the unavailable rows failed too: the item stays pending and is retried.
         if is_transient(exc):
             logger.warning("could not write %s as unavailable; retrying next run", key)
         else:
             logger.exception("could not write %s as unavailable; retrying next run", key)
-        return False
+        return LEFT_PENDING
 
 
 def run_once(engine) -> tuple[int, int, int]:
     """Process every pending pass, then every pending calibration.
 
     Returns ``(drift passes, classification passes, thresholds)`` written, ``unavailable`` rows
-    included. Only a transient failure (``is_transient``) leaves an item pending for the next
-    run; every permanent one is written as ``unavailable`` once (see ``_process``) and the loop
-    moves on to the next item.
+    included. Only a transient failure (``is_transient``), or a failure writing the
+    ``unavailable`` rows themselves, leaves an item pending for the next run; every other
+    permanent failure is written as ``unavailable`` once (see ``_process``) and the loop moves
+    on to the next item. A run that wrote any ``processing_failed`` row (an error in this code
+    or in Evidently, not bad input) ends with one ERROR summary; the loop itself never stops.
     """
     references: dict = {}
     done = [0, 0, 0]
+    failed = 0
     with engine.connect() as conn:
         drift_pending = _pending(conn, DATA_PASS, DRIFT)
         classification_pending = _pending(conn, PERFORMANCE_PASS, CLASSIFICATION)
@@ -788,8 +797,16 @@ def run_once(engine) -> tuple[int, int, int]:
     )
     for i, (pending, step, unavailable) in enumerate(steps):
         for item in pending:
-            if _process(item, step, unavailable):
+            outcome = _process(item, step, unavailable)
+            if outcome != LEFT_PENDING:
                 done[i] += 1
+            if outcome == FAILED_WRITTEN:
+                failed += 1
+    if failed:
+        logger.error(
+            "run summary: %d item(s) written as processing_failed; see the tracebacks above",
+            failed,
+        )
     return done[0], done[1], done[2]
 
 
